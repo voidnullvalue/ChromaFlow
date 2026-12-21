@@ -1,0 +1,481 @@
+"""Pydantic domain models and validation for ChromaFlow.
+
+All persisted entities are plain JSON documents validated through these models.
+The coordinate convention is right-handed, meters: +X right, +Y up, +Z front to back.
+"""
+
+from __future__ import annotations
+
+import ipaddress
+import re
+import secrets
+from typing import Any, Literal
+
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+
+HEX_RE = re.compile(r"^#[0-9a-fA-F]{6}$")
+HOST_RE = re.compile(r"^[A-Za-z0-9]([A-Za-z0-9\-\.]{0,253}[A-Za-z0-9])?$")
+
+
+class ValidationError(ValueError):
+    """Domain validation failed. Carries a human readable message."""
+
+
+def new_id(prefix: str) -> str:
+    return f"{prefix}-{secrets.token_hex(4)}"
+
+
+class StrictModel(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+
+# --------------------------------------------------------------------------- devices
+
+# Built-in fixture profiles. Custom wiring must be verified per receiver firmware;
+# ChromaFlow ships only profiles whose channel layout is unambiguous RGB/RGBW.
+PROFILES: dict[str, dict[str, Any]] = {
+    "pixel-rgb": {
+        "name": "Addressable RGB pixel array",
+        "channels": "RGB",
+        "single_emitter": False,
+        "description": "Generic 3-channel-per-pixel stream (WS281x, SK6812 RGB, DDP/sACN pixel streams).",
+    },
+    "pixel-rgbw": {
+        "name": "Addressable RGBW pixel array",
+        "channels": "RGBW",
+        "single_emitter": False,
+        "description": "Generic 4-channel-per-pixel stream. Verify receiver white handling before use.",
+    },
+    "point-rgb": {
+        "name": "Single RGB emitter (wash/par)",
+        "channels": "RGB",
+        "single_emitter": True,
+        "description": "One independently controllable color point built from one RGB pixel.",
+    },
+    "point-rgbw": {
+        "name": "Single RGBW emitter (wash/par)",
+        "channels": "RGBW",
+        "single_emitter": True,
+        "description": "One independently controllable color point built from one RGBW pixel.",
+    },
+    "custom-rgb": {
+        "name": "Custom RGB fixture",
+        "channels": "RGB",
+        "single_emitter": False,
+        "description": "Explicit custom fixture; channel layout must match verified receiver wiring.",
+    },
+    "custom-rgbw": {
+        "name": "Custom RGBW fixture",
+        "channels": "RGBW",
+        "single_emitter": False,
+        "description": "Explicit custom RGBW fixture; channel layout and white handling must be verified.",
+    },
+}
+
+
+def _validate_host(host: str) -> str:
+    host = host.strip()
+    if not host or len(host) > 253:
+        raise ValueError("host must be a non-empty hostname or IP address")
+    try:
+        ipaddress.ip_address(host)
+        return host
+    except ValueError:
+        pass
+    if not HOST_RE.match(host) or ".." in host:
+        raise ValueError("host must be a valid hostname or IP address")
+    return host
+
+
+class Device(StrictModel):
+    """A physical network endpoint. Fixtures are logical outputs patched within it."""
+
+    id: str = ""
+    name: str = Field(min_length=1, max_length=120)
+    protocol: Literal["ddp", "sacn"]
+    host: str
+    port: int | None = Field(default=None, ge=1, le=65535)
+    channels: Literal["RGB", "RGBW"] = "RGB"
+    pixel_count: int = Field(default=1, ge=1, le=60000)
+    output_enabled: bool = True
+    tags: list[str] = Field(default_factory=list)
+
+    # DDP
+    offset_pixels: int = Field(default=0, ge=0)
+    payload_pixels: int = Field(default=0, ge=0, le=480)  # 0 = auto (480 RGB / 360 RGBW)
+    destination_id: int = Field(default=1, ge=1, le=255)
+    push: bool = True
+
+    # E1.31 / sACN
+    universe: int = Field(default=1, ge=1, le=63999)
+    universe_size: int = Field(default=510, ge=1, le=512)
+    channel_offset: int = Field(default=0, ge=0, le=511)
+    priority: int = Field(default=100, ge=0, le=200)
+    multicast: bool = True
+    source_name: str = Field(default="ChromaFlow", max_length=63)
+    termination: Literal["release", "terminate"] = "terminate"
+
+    # Calibration and release behaviour
+    gamma: float = Field(default=1.0, ge=0.1, le=4.0)
+    brightness_limit: float = Field(default=1.0, ge=0.0, le=1.0)
+    channel_order: str = "RGB"
+    rgbw_mode: Literal["none", "extract"] = "extract"
+    release_mode: Literal["release", "black", "terminate"] = "release"
+    max_fps: float = Field(default=0.0, ge=0.0, le=240.0)
+
+    @field_validator("host")
+    @classmethod
+    def _host(cls, v: str) -> str:
+        return _validate_host(v)
+
+    @field_validator("channel_order")
+    @classmethod
+    def _order(cls, v: str) -> str:
+        v = v.upper()
+        if sorted(v) != ["B", "G", "R"]:
+            raise ValueError("channel_order must be a permutation of RGB (e.g. RGB or GRB)")
+        return v
+
+    @field_validator("source_name")
+    @classmethod
+    def _source(cls, v: str) -> str:
+        v = v.strip() or "ChromaFlow"
+        if any(ord(c) < 32 for c in v):
+            raise ValueError("source_name must not contain control characters")
+        return v
+
+    @model_validator(mode="after")
+    def _protocol(self) -> "Device":
+        if self.port is None:
+            self.port = 4048 if self.protocol == "ddp" else 5568
+        if self.protocol == "ddp":
+            if self.payload_pixels == 0:
+                self.payload_pixels = 1440 // len(self.channels)
+            # DDP offsets are byte offsets in a 32-bit space.
+            if (self.offset_pixels + self.pixel_count) * len(self.channels) > 2**32 - 1:
+                raise ValueError("DDP offset exceeds 32-bit byte range")
+            if self.payload_pixels * len(self.channels) > 1440:
+                raise ValueError(
+                    f"DDP payload_pixels={self.payload_pixels} with {self.channels} exceeds "
+                    f"1440-byte payload limit (max {1440 // len(self.channels)} pixels)"
+                )
+        else:
+            if self.channel_offset + self.universe_size > 512:
+                raise ValueError(
+                    "sACN channel_offset + universe_size must not exceed 512 DMX slots"
+                )
+            bpp = len(self.channels)
+            total = self.pixel_count * bpp
+            first_room = self.universe_size - self.channel_offset
+            if first_room <= 0:
+                raise ValueError("sACN first universe has no room after channel_offset")
+            universes = 1 + max(0, total - first_room + self.universe_size - 1) // self.universe_size
+            if self.universe + universes - 1 > 63999:
+                raise ValueError(
+                    f"sACN stream needs {universes} universes, exceeding maximum universe 63999"
+                )
+        return self
+
+    def universes_needed(self) -> list[int]:
+        """Ordered universe numbers spanned by this device's pixel stream."""
+        if self.protocol != "sacn":
+            return []
+        bpp = len(self.channels)
+        total = self.pixel_count * bpp
+        first_room = self.universe_size - self.channel_offset
+        n = 1 + max(0, total - first_room + self.universe_size - 1) // self.universe_size
+        return list(range(self.universe, self.universe + n))
+
+
+class Fixture(StrictModel):
+    """An independently controllable logical output patched inside a Device."""
+
+    id: str = ""
+    name: str = Field(min_length=1, max_length=120)
+    device_id: str
+    profile: str = "pixel-rgb"
+    pixel_count: int = Field(default=1, ge=1, le=60000)
+    start_pixel: int = Field(default=0, ge=0)
+    reverse: bool = False
+    notes: str = ""
+
+    @model_validator(mode="after")
+    def _profile(self) -> "Fixture":
+        if self.profile not in PROFILES:
+            raise ValueError(f"unknown fixture profile: {self.profile}")
+        return self
+
+
+# --------------------------------------------------------------------------- spatial
+
+Vec3 = list[float]
+
+
+class Space(StrictModel):
+    """A room volume in meters. Placements are expressed in room coordinates."""
+
+    id: str = ""
+    name: str = Field(min_length=1, max_length=120)
+    width: float = Field(default=5.0, gt=0, le=500)
+    height: float = Field(default=3.0, gt=0, le=500)
+    depth: float = Field(default=4.0, gt=0, le=500)
+    origin: Vec3 = Field(default_factory=lambda: [0.0, 0.0, 0.0])
+    yaw: float = 0.0  # degrees around +Y, applied about the space origin
+    grid_size: float = Field(default=0.25, gt=0, le=10)
+    snap: bool = True
+
+    @field_validator("origin")
+    @classmethod
+    def _origin(cls, v: Vec3) -> Vec3:
+        if len(v) != 3:
+            raise ValueError("origin must be [x, y, z]")
+        return [float(c) for c in v]
+
+
+class Coverage(StrictModel):
+    """Approximate projected coverage of a single-emitter fixture (e.g. a projector)."""
+
+    center: Vec3
+    size: Vec3
+    sampling: Literal["center", "area"] = "center"
+
+    @field_validator("center")
+    @classmethod
+    def _c(cls, v: Vec3) -> Vec3:
+        if len(v) != 3:
+            raise ValueError("coverage.center must be [x, y, z]")
+        return [float(x) for x in v]
+
+    @field_validator("size")
+    @classmethod
+    def _s(cls, v: Vec3) -> Vec3:
+        if len(v) != 3:
+            raise ValueError("coverage.size must be [w, h, d]")
+        if any(x < 0 for x in v):
+            raise ValueError("coverage.size components must be non-negative")
+        return [float(x) for x in v]
+
+
+class Placement(StrictModel):
+    id: str = ""
+    fixture_id: str
+    space_id: str
+    position: Vec3 = Field(default_factory=lambda: [0.0, 0.0, 0.0])
+    rotation: Vec3 = Field(default_factory=lambda: [0.0, 0.0, 0.0])
+    geometry: dict[str, Any] = Field(default_factory=lambda: {"type": "strip", "length": 1.0})
+    coverage: Coverage | None = None
+    visible: bool = True
+
+    @field_validator("position", "rotation")
+    @classmethod
+    def _vec(cls, v: Vec3) -> Vec3:
+        if len(v) != 3:
+            raise ValueError("position/rotation must be [x, y, z]")
+        return [float(x) for x in v]
+
+
+# --------------------------------------------------------------------------- groups
+
+
+class GroupMember(StrictModel):
+    fixture_id: str
+    start: int | None = Field(default=None, ge=0)
+    end: int | None = Field(default=None, ge=0)  # exclusive
+
+    @model_validator(mode="after")
+    def _range(self) -> "GroupMember":
+        if self.start is not None and self.end is not None and self.end <= self.start:
+            raise ValueError("group member end must be greater than start")
+        return self
+
+
+class Group(StrictModel):
+    id: str = ""
+    name: str = Field(min_length=1, max_length=120)
+    members: list[GroupMember] = Field(default_factory=list)
+    tags: list[str] = Field(default_factory=list)
+
+
+# --------------------------------------------------------------------------- effects
+
+
+class PaletteStop(StrictModel):
+    pos: float = Field(ge=0.0, le=1.0)
+    color: str
+
+    @field_validator("color")
+    @classmethod
+    def _hex(cls, v: str) -> str:
+        if not HEX_RE.match(v):
+            raise ValueError("palette color must be #rrggbb")
+        return v.lower()
+
+
+class Keyframe(StrictModel):
+    t: float = Field(ge=0.0, le=86400.0)
+    value: float
+    easing: Literal["linear", "ease_in_out", "step"] = "linear"
+
+
+class Layer(StrictModel):
+    type: str
+    params: dict[str, Any] = Field(default_factory=dict)
+    palette: list[PaletteStop] | None = None
+    blend_mode: Literal["normal", "add", "multiply", "screen", "mix"] = "normal"
+    opacity: float = Field(default=1.0, ge=0.0, le=1.0)
+    enabled: bool = True
+    keyframes: dict[str, list[Keyframe]] = Field(default_factory=dict)
+
+
+class Effect(StrictModel):
+    id: str = ""
+    name: str = Field(min_length=1, max_length=120)
+    description: str = ""
+    version: Literal[1] = 1
+    coordinate_mode: Literal["world", "group", "fixture"] = "group"
+    loop_duration: float = Field(default=10.0, gt=0, le=3600)
+    layers: list[Layer] = Field(min_length=1)
+
+    @field_validator("layers")
+    @classmethod
+    def _layers(cls, v: list[Layer]) -> list[Layer]:
+        if not any(layer.enabled for layer in v):
+            raise ValueError("an effect needs at least one enabled layer")
+        return v
+
+
+# --------------------------------------------------------------------------- scenes
+
+
+class SceneAssignment(StrictModel):
+    group_id: str
+    effect_id: str
+    priority: int = Field(default=0, ge=-100, le=100)
+    brightness: float = Field(default=1.0, ge=0.0, le=1.0)
+    overrides: dict[str, dict[str, Any]] = Field(default_factory=dict)
+
+
+class Transition(StrictModel):
+    type: Literal["none", "fade", "crossfade", "dissolve", "wipe"] = "none"
+    duration: float = Field(default=0.5, ge=0.0, le=60.0)
+
+
+class Scene(StrictModel):
+    id: str = ""
+    name: str = Field(min_length=1, max_length=120)
+    assignments: list[SceneAssignment] = Field(default_factory=list)
+    master_brightness: float = Field(default=1.0, ge=0.0, le=1.0)
+    transition: Transition = Field(default_factory=Transition)
+
+
+class PlaylistItem(StrictModel):
+    scene_id: str
+    duration_s: float = Field(default=10.0, ge=0.1, le=86400)
+
+
+class Playlist(StrictModel):
+    id: str = ""
+    name: str = Field(min_length=1, max_length=120)
+    items: list[PlaylistItem] = Field(default_factory=list)
+    loop: bool = True
+
+
+class Schedule(StrictModel):
+    id: str = ""
+    name: str = Field(min_length=1, max_length=120)
+    enabled: bool = False
+    scene_id: str
+    times: list[str] = Field(default_factory=list)  # "HH:MM" local time
+    days: list[int] = Field(default_factory=list)  # 0=Monday .. 6=Sunday, empty = every day
+    timezone: str = ""  # empty = engine default timezone
+
+    @field_validator("times")
+    @classmethod
+    def _times(cls, v: list[str]) -> list[str]:
+        out = []
+        for t in v:
+            m = re.match(r"^([01]\d|2[0-3]):([0-5]\d)$", t)
+            if not m:
+                raise ValueError("schedule times must be HH:MM (24 hour)")
+            out.append(t)
+        return sorted(set(out))
+
+    @field_validator("days")
+    @classmethod
+    def _days(cls, v: list[int]) -> list[int]:
+        for d in v:
+            if not 0 <= d <= 6:
+                raise ValueError("schedule days must be 0 (Monday) .. 6 (Sunday)")
+        return sorted(set(v))
+
+
+# --------------------------------------------------------------------------- settings
+
+
+class MqttSettings(StrictModel):
+    enabled: bool = False
+    host: str = "127.0.0.1"
+    port: int = Field(default=1883, ge=1, le=65535)
+    username: str = ""
+    password: str = ""
+    topic_prefix: str = Field(default="chromaflow", min_length=1, max_length=64)
+    client_id: str = "chromaflow"
+    publish_hz: float = Field(default=1.0, ge=0.1, le=10.0)
+
+    @field_validator("topic_prefix")
+    @classmethod
+    def _prefix(cls, v: str) -> str:
+        v = v.strip("/")
+        if not v or any(ch in v for ch in "+# ") or "\n" in v or "\t" in v:
+            raise ValueError("topic_prefix must be a non-empty MQTT topic prefix without wildcards")
+        return v
+
+
+class EngineSettings(StrictModel):
+    id: str = "settings"
+    target_fps: float = Field(default=30.0, ge=1.0, le=120.0)
+    keepalive_hz: float = Field(default=1.0, ge=0.0, le=10.0)
+    master_brightness: float = Field(default=1.0, ge=0.0, le=1.0)
+    timezone: str = "UTC"
+    autoplay_scene_id: str | None = None
+    mqtt: MqttSettings = Field(default_factory=MqttSettings)
+    api_token: str = ""
+
+    @field_validator("timezone")
+    @classmethod
+    def _tz(cls, v: str) -> str:
+        from zoneinfo import ZoneInfo
+
+        try:
+            ZoneInfo(v)
+        except Exception as exc:  # noqa: BLE001
+            raise ValueError(f"unknown timezone: {v}") from exc
+        return v
+
+
+ENTITY_MODELS: dict[str, type[BaseModel]] = {
+    "devices": Device,
+    "fixtures": Fixture,
+    "spaces": Space,
+    "placements": Placement,
+    "groups": Group,
+    "effects": Effect,
+    "scenes": Scene,
+    "playlists": Playlist,
+    "schedules": Schedule,
+}
+
+
+def validate_model(kind: str, payload: dict[str, Any]) -> dict[str, Any]:
+    """Validate one entity document and return its normalised dict form."""
+    model = ENTITY_MODELS.get(kind)
+    if model is None:
+        raise ValidationError(f"unknown entity kind: {kind}")
+    try:
+        obj = model.model_validate(payload)
+    except Exception as exc:  # pydantic.ValidationError
+        raise ValidationError(f"{kind}: {exc}") from exc
+    data = obj.model_dump()
+    if not data.get("id"):
+        data["id"] = new_id(kind[:-1])
+    return data

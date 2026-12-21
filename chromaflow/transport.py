@@ -1,0 +1,274 @@
+"""UDP transport for DDP and E1.31/sACN endpoints.
+
+One link owns one device endpoint. Frames are sent without queues; if a
+device is rate limited, the frame is skipped rather than buffered so stale
+output never accumulates. UDP is one-way: a successful sendto() only proves
+the kernel accepted the datagram, never that a receiver displayed it.
+"""
+
+from __future__ import annotations
+
+import logging
+import socket
+import time
+from typing import Any
+
+import numpy as np
+
+from .models import PROFILES
+from .protocols.ddp import DDPFrameEncoder
+from .protocols.sacn import (
+    SACN_PORT,
+    SACNFrameEncoder,
+    make_cid,
+    multicast_group,
+)
+
+_LOGGER = logging.getLogger("chromaflow.transport")
+
+_CHANNELS = {"RGB": 3, "RGBW": 4}
+
+
+def encode_channel_bytes(device: dict[str, Any], buf: np.ndarray) -> bytes:
+    """Flatten a compositor-encoded (pixel_count, channels) buffer to bytes."""
+    bpp = _CHANNELS[device["channels"]]
+    arr = np.asarray(buf, dtype=np.uint8)
+    if arr.shape != (device["pixel_count"], bpp):
+        raise ValueError(
+            f"buffer shape {arr.shape} does not match device {device['id']} "
+            f"({device['pixel_count']} px, {device['channels']})"
+        )
+    return arr.tobytes()
+
+
+class DeviceLink:
+    def __init__(self, device: dict[str, Any]):
+        self.device_id = device["id"]
+        self.device = dict(device)
+        self.protocol = device["protocol"]
+        self.host = device["host"]
+        self.port = int(device["port"])
+        self.address: str | None = None
+        self.resolve_error: str | None = None
+        self.sock: socket.socket | None = None
+
+        self.packets_sent = 0
+        self.bytes_sent = 0
+        self.errors = 0
+        self.consecutive_errors = 0
+        self.last_error: str | None = None
+        self.last_error_at: float | None = None
+        self.last_ok_at: float | None = None
+        self.last_send_at: float | None = None
+        self.frames_skipped = 0
+        self.frames_encoded = 0
+        self.released = False
+
+        self.ddp: DDPFrameEncoder | None = None
+        self.sacn: SACNFrameEncoder | None = None
+        if self.protocol == "ddp":
+            self.ddp = DDPFrameEncoder(
+                channels=_CHANNELS[device["channels"]],
+                payload_pixels=int(device["payload_pixels"]),
+                base_offset_pixels=int(device["offset_pixels"]),
+                destination_id=int(device["destination_id"]),
+                push=bool(device["push"]),
+            )
+        else:
+            self.sacn = SACNFrameEncoder(
+                source_name=device["source_name"] or "ChromaFlow",
+                start_universe=int(device["universe"]),
+                universe_size=int(device["universe_size"]),
+                channel_offset=int(device["channel_offset"]),
+                priority=int(device["priority"]),
+                cid=make_cid(f"{device['id']}|{device['source_name']}"),
+            )
+
+    # ------------------------------------------------------------------ socket
+
+    def open(self) -> None:
+        try:
+            infos = socket.getaddrinfo(self.host, self.port, socket.AF_INET, socket.SOCK_DGRAM)
+            self.address = str(infos[0][4][0])
+        except OSError as exc:
+            self.resolve_error = f"address resolution failed for {self.host}: {exc}"
+            self.address = None
+            return
+        try:
+            sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            sock.setblocking(False)
+            if self.protocol == "sacn" and self.device.get("multicast", True):
+                try:
+                    sock.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_TTL, 16)
+                    sock.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_LOOP, 1)
+                except OSError:
+                    pass
+            self.sock = sock
+        except OSError as exc:
+            self.resolve_error = f"socket creation failed: {exc}"
+            self.sock = None
+
+    def close(self) -> None:
+        if self.sock is not None:
+            try:
+                self.sock.close()
+            except OSError:
+                pass
+            self.sock = None
+
+    # ------------------------------------------------------------------ send
+
+    def destination_for(self, universe: int | None = None) -> tuple[str, int]:
+        if self.protocol == "sacn" and universe is not None and self.device.get("multicast", True):
+            return multicast_group(universe), SACN_PORT if self.device.get("port") is None else self.port
+        return (self.address or self.host), self.port
+
+    def _send_packets(self, packets: list[tuple[str, int, bytes]]) -> bool:
+        if self.sock is None:
+            self._record_error(self.resolve_error or "socket not open")
+            return False
+        ok = True
+        for host, port, data in packets:
+            try:
+                n = self.sock.sendto(data, (host, port))
+                self.packets_sent += 1
+                self.bytes_sent += n
+                self.last_ok_at = time.time()
+                self.consecutive_errors = 0
+            except BlockingIOError:
+                self.frames_skipped += 1
+                ok = False
+            except OSError as exc:
+                self._record_error(f"{host}:{port}: {exc}")
+                ok = False
+        self.last_send_at = time.time()
+        return ok
+
+    def _record_error(self, message: str) -> None:
+        self.errors += 1
+        self.consecutive_errors += 1
+        self.last_error = message
+        self.last_error_at = time.time()
+        if self.consecutive_errors == 1 or self.consecutive_errors % 100 == 0:
+            _LOGGER.warning("device %s send error (%d in a row): %s",
+                            self.device_id, self.consecutive_errors, message)
+
+    def send_buffer(self, buf: np.ndarray) -> bool:
+        """Encode and send a compositor buffer (uint8 pixel x channels)."""
+        raw = encode_channel_bytes(self.device, buf)
+        self.frames_encoded += 1
+        self.released = False
+        if self.ddp is not None:
+            packets = [(self.address or self.host, self.port, p) for p in self.ddp.encode(raw)]
+            return self._send_packets(packets)
+        assert self.sacn is not None
+        encoded = self.sacn.encode(raw)
+        packets = []
+        for universe, pkt in encoded:
+            host, port = self.destination_for(universe)
+            packets.append((host, port, pkt))
+        return self._send_packets(packets)
+
+    def terminate(self) -> None:
+        """Send sACN stream-termination packets (3 per universe); no-op for DDP."""
+        if self.sacn is None:
+            return
+        packets = []
+        for universe, pkt in self.sacn.termination_packets():
+            host, port = self.destination_for(universe)
+            packets.append((host, port, pkt))
+        if packets:
+            self._send_packets(packets)
+        self.released = True
+
+    def stats(self) -> dict[str, Any]:
+        return {
+            "device_id": self.device_id,
+            "protocol": self.protocol,
+            "destination": (f"{self.address or self.host}:{self.port}"),
+            "multicast": bool(self.device.get("multicast", True)) if self.protocol == "sacn" else False,
+            "packets_sent": self.packets_sent,
+            "bytes_sent": self.bytes_sent,
+            "frames_encoded": self.frames_encoded,
+            "frames_skipped": self.frames_skipped,
+            "errors": self.errors,
+            "consecutive_errors": self.consecutive_errors,
+            "last_error": self.last_error,
+            "last_error_at": self.last_error_at,
+            "last_ok_at": self.last_ok_at,
+            "last_send_at": self.last_send_at,
+            "resolve_error": self.resolve_error if self.sock is None else None,
+            "state": "error" if (self.errors and self.consecutive_errors > 0) else "ok",
+        }
+
+
+def _device_signature(device: dict[str, Any]) -> tuple:
+    keys = (
+        "protocol", "host", "port", "channels", "pixel_count", "offset_pixels", "payload_pixels",
+        "destination_id", "push", "universe", "universe_size", "channel_offset", "priority",
+        "multicast", "source_name",
+    )
+    return tuple(device.get(k) for k in keys)
+
+
+class Transport:
+    """Owns the DeviceLink for every output-enabled device."""
+
+    def __init__(self, store):
+        self.store = store
+        self.links: dict[str, DeviceLink] = {}
+        self._signatures: dict[str, tuple] = {}
+        self._seen_revision = -1
+
+    def sync(self) -> None:
+        rev = self.store.revision
+        if rev == self._seen_revision:
+            return
+        self._seen_revision = rev
+        devices = {d["id"]: d for d in self.store.list_entities("devices")}
+        # Drop links for removed, disabled or reconfigured devices
+        for did in list(self.links):
+            dev = devices.get(did)
+            if dev is None or not dev.get("output_enabled", True):
+                self._drop(did)
+            elif self._signatures.get(did) != _device_signature(dev):
+                self._drop(did)
+        for did, dev in devices.items():
+            if not dev.get("output_enabled", True):
+                continue
+            if did not in self.links:
+                link = DeviceLink(dev)
+                link.open()
+                self.links[did] = link
+                self._signatures[did] = _device_signature(dev)
+
+    def _drop(self, device_id: str) -> None:
+        link = self.links.pop(device_id, None)
+        self._signatures.pop(device_id, None)
+        if link is not None:
+            link.close()
+
+    def link(self, device_id: str) -> DeviceLink | None:
+        self.sync()
+        return self.links.get(device_id)
+
+    def send(self, device: dict[str, Any], buf: np.ndarray) -> bool:
+        if not device.get("output_enabled", True):
+            return False
+        self.sync()
+        link = self.links.get(device["id"])
+        if link is None:
+            return False
+        return link.send_buffer(buf)
+
+    def terminate(self, device: dict[str, Any]) -> None:
+        link = self.links.get(device["id"])
+        if link is not None:
+            link.terminate()
+
+    def stats(self) -> dict[str, Any]:
+        return {did: link.stats() for did, link in self.links.items()}
+
+    def close(self) -> None:
+        for did in list(self.links):
+            self._drop(did)

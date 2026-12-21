@@ -1,0 +1,404 @@
+"""Scene compositing: targets, coordinate modes, overlap priority and encoding.
+
+Deterministic rules:
+  * Assignments are applied in (priority ascending, list order) sequence.
+  * A later assignment replaces the color of every pixel it targets.
+  * Pixels not targeted by any assignment render black for the device.
+  * Effects return linear-light RGB; blending, brightness and calibration are
+    linear until sRGB encoding in the device encoder.
+  * Coordinate modes: ``fixture`` normalizes each fixture separately,
+    ``group`` normalizes over all targeted samples of the assignment, and
+    ``world`` normalizes each fixture against its room's world bounds.
+"""
+
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass, field
+from typing import Any
+
+import numpy as np
+
+from . import effects as fx
+from . import geometry as geo
+from .models import PROFILES
+
+BPP = {"RGB": 3, "RGBW": 4}
+
+
+class CompositorError(ValueError):
+    pass
+
+
+@dataclass
+class FixtureTarget:
+    fixture_id: str
+    wire_indices: np.ndarray  # selected wire pixel indices
+    eval_world: np.ndarray  # (K,3) world sample points
+    mode: str  # "per_pixel" | "aggregate"
+    coords: np.ndarray | None = None  # normalized, filled by build_assignment
+
+
+@dataclass
+class AssignmentTargets:
+    assignment_index: int
+    effect: dict[str, Any]
+    targets: list[FixtureTarget] = field(default_factory=list)
+
+
+class Compositor:
+    def __init__(self, store):
+        self.store = store
+        self._cache: dict[tuple, Any] = {}
+        self._cache_revision = -1
+
+    # ------------------------------------------------------------------ geometry helpers
+
+    def _sync_cache(self) -> None:
+        rev = self.store.revision
+        if rev != self._cache_revision:
+            self._cache.clear()
+            self._cache_revision = rev
+
+    def geometry_map(self) -> dict[str, dict[str, Any]]:
+        return {p["fixture_id"]: p for p in self.store.list_entities("placements")}
+
+    def fixture_world_points(self, fixture: dict[str, Any], placement: dict[str, Any] | None,
+                             space: dict[str, Any] | None) -> np.ndarray:
+        """World points ordered by wire index (fixture.reverse already applied)."""
+        self._sync_cache()
+        key = ("pts", fixture["id"], fixture["pixel_count"], fixture["reverse"],
+               placement["id"] if placement else None,
+               space["id"] if space else None, space.get("width") if space else 0)
+        cached = self._cache.get(key)
+        if cached is not None:
+            return cached
+        if placement is not None and space is not None:
+            pts = geo.placement_world_points(placement, fixture["pixel_count"], space,
+                                             reverse_wire=fixture["reverse"])
+        else:
+            pts = geo.unplaced_world_points(fixture["pixel_count"])
+            if fixture["reverse"] and len(pts) > 1:
+                pts = pts[::-1].copy()
+        self._cache[key] = pts
+        return pts
+
+    def coverage_points(self, placement: dict[str, Any], space: dict[str, Any]) -> np.ndarray:
+        self._sync_cache()
+        key = ("cov", placement["id"], space["id"], tuple(placement.get("coverage", {}).get("center", [])),
+               tuple(placement.get("coverage", {}).get("size", [])))
+        cached = self._cache.get(key)
+        if cached is None:
+            cached = geo.coverage_sample_points(placement, space)
+            self._cache[key] = cached
+        return cached
+
+    def coverage_center(self, placement: dict[str, Any], space: dict[str, Any]) -> np.ndarray:
+        self._sync_cache()
+        key = ("covc", placement["id"], space["id"],
+               tuple(placement.get("coverage", {}).get("center", [])))
+        cached = self._cache.get(key)
+        if cached is None:
+            cached = geo.coverage_center_world(placement, space)
+            self._cache[key] = cached
+        return cached
+
+    def space_bounds(self, space: dict[str, Any]) -> tuple[np.ndarray, np.ndarray]:
+        self._sync_cache()
+        key = ("sbounds", space["id"], space["width"], space["height"], space["depth"],
+               tuple(space.get("origin", [0, 0, 0])), space.get("yaw", 0.0))
+        cached = self._cache.get(key)
+        if cached is None:
+            lo, hi = geo.space_world_bounds(space)
+            cached = (lo, hi)
+            self._cache[key] = cached
+        return cached
+
+    # ------------------------------------------------------------------ target building
+
+    def _member_ranges(self, fixture: dict[str, Any], group: dict[str, Any]) -> np.ndarray:
+        indices: set[int] = set()
+        for m in group["members"]:
+            if m["fixture_id"] != fixture["id"]:
+                continue
+            start = 0 if m.get("start") is None else int(m["start"])
+            end = fixture["pixel_count"] if m.get("end") is None else int(m["end"])
+            indices.update(range(start, end))
+        return np.array(sorted(indices), dtype=int)
+
+    def group_fixture_ids(self, group: dict[str, Any]) -> list[str]:
+        seen: list[str] = []
+        for m in group["members"]:
+            if m["fixture_id"] not in seen:
+                seen.append(m["fixture_id"])
+        return seen
+
+    def build_assignment(self, assignment: dict[str, Any], assignment_index: int,
+                         fixtures: dict[str, dict[str, Any]], placements: dict[str, dict[str, Any]],
+                         spaces: dict[str, dict[str, Any]], groups: dict[str, dict[str, Any]],
+                         effects: dict[str, dict[str, Any]]) -> AssignmentTargets:
+        group = groups.get(assignment["group_id"])
+        effect = effects.get(assignment["effect_id"])
+        if group is None:
+            raise CompositorError(f"missing group {assignment['group_id']}")
+        if effect is None:
+            raise CompositorError(f"missing effect {assignment['effect_id']}")
+        result = AssignmentTargets(assignment_index=assignment_index, effect=effect)
+        mode = effect.get("coordinate_mode", "group")
+
+        for fid in self.group_fixture_ids(group):
+            fixture = fixtures.get(fid)
+            if fixture is None:
+                raise CompositorError(f"group {group['id']} references missing fixture {fid}")
+            selected = self._member_ranges(fixture, group)
+            if len(selected) == 0:
+                continue
+            placement = placements.get(fid)
+            space = spaces.get(placement["space_id"]) if placement else None
+            full_world = self.fixture_world_points(fixture, placement, space)
+            profile = PROFILES.get(fixture["profile"], {})
+            single = bool(profile.get("single_emitter")) and fixture["pixel_count"] == 1
+            cov = placement.get("coverage") if placement else None
+
+            if single and cov and placement is not None and space is not None:
+                if cov.get("sampling", "center") == "area":
+                    eval_world = self.coverage_points(placement, space)
+                    mode_fixture = "aggregate"
+                    wire_indices = selected[:1]
+                else:
+                    center = self.coverage_center(placement, space)
+                    eval_world = center if len(center) else full_world[selected]
+                    mode_fixture = "per_pixel"
+                    wire_indices = selected
+            else:
+                eval_world = full_world[selected]
+                mode_fixture = "per_pixel"
+                wire_indices = selected
+
+            result.targets.append(FixtureTarget(
+                fixture_id=fid,
+                wire_indices=np.asarray(wire_indices, dtype=int),
+                eval_world=np.asarray(eval_world, dtype=float),
+                mode=mode_fixture,
+            ))
+
+        if not result.targets:
+            return result
+
+        if mode == "fixture":
+            for t in result.targets:
+                fixture = fixtures[t.fixture_id]
+                placement = placements.get(t.fixture_id)
+                space = spaces.get(placement["space_id"]) if placement else None
+                full = self.fixture_world_points(fixture, placement, space)
+                if t.mode == "aggregate":
+                    bounds = geo.points_bounds([t.eval_world])
+                else:
+                    bounds = geo.points_bounds([full])
+                t.coords, _ = geo.normalize_coords(t.eval_world, bounds)
+        elif mode == "world":
+            for t in result.targets:
+                placement = placements.get(t.fixture_id)
+                space = spaces.get(placement["space_id"]) if placement else None
+                if space is not None:
+                    bounds = self.space_bounds(space)
+                else:
+                    if t.mode == "aggregate":
+                        bounds = geo.points_bounds([t.eval_world])
+                    else:
+                        full = self.fixture_world_points(fixtures[t.fixture_id], placement, space)
+                        bounds = geo.points_bounds([full])
+                t.coords, _ = geo.normalize_coords(t.eval_world, bounds)
+        else:  # group
+            all_points = geo.points_bounds([t.eval_world for t in result.targets])
+            for t in result.targets:
+                t.coords, _ = geo.normalize_coords(t.eval_world, all_points)
+        return result
+
+    # ------------------------------------------------------------------ render
+
+    def render_effect_for_targets(self, target: AssignmentTargets, t: float,
+                                  overrides: dict[str, dict[str, float]] | None = None
+                                  ) -> dict[str, tuple[np.ndarray, np.ndarray]]:
+        """Evaluate an assignment's effect and return linear colors per fixture."""
+        out: dict[str, tuple[np.ndarray, np.ndarray]] = {}
+        if not target.targets:
+            return out
+        coords = np.concatenate([t.coords for t in target.targets if t.coords is not None], axis=0)
+        colors = fx.render_effect(target.effect, coords, t, overrides)
+        offset = 0
+        for tgt in target.targets:
+            k = len(tgt.coords)
+            chunk = colors[offset : offset + k]
+            offset += k
+            if tgt.mode == "aggregate":
+                mean = chunk.mean(axis=0) if len(chunk) else np.zeros(3)
+                out[tgt.fixture_id] = (tgt.wire_indices, mean.reshape(1, 3))
+            else:
+                out[tgt.fixture_id] = (tgt.wire_indices, chunk)
+        return out
+
+    def render_scene(self, scene: dict[str, Any], t: float,
+                     overrides_by_assignment: dict[int, dict[str, dict[str, float]]] | None = None
+                     ) -> dict[str, np.ndarray]:
+        """Render a full scene at time t. Returns fixture_id -> linear colors (N,3).
+
+        Only fixtures targeted by at least one assignment are included.
+        """
+        snap = self.store.view()
+        fixtures = snap["fixtures"]
+        placements = self.geometry_map()
+        spaces = snap["spaces"]
+        groups = snap["groups"]
+        effects = snap["effects"]
+
+        assignments = list(enumerate(scene.get("assignments", [])))
+        # Stable sort by priority ascending (list order preserved for equal priorities).
+        assignments.sort(key=lambda pair: (pair[1].get("priority", 0), pair[0]))
+
+        colors_by_fixture: dict[str, np.ndarray] = {}
+        for original_index, assignment in assignments:
+            built = self.build_assignment(assignment, original_index, fixtures, placements, spaces,
+                                          groups, effects)
+            if not built.targets:
+                continue
+            overrides = None
+            if overrides_by_assignment and original_index in overrides_by_assignment:
+                overrides = overrides_by_assignment[original_index]
+            rendered = self.render_effect_for_targets(built, t, overrides)
+            brightness = float(assignment.get("brightness", 1.0))
+            for fid, (wire_idx, cols) in rendered.items():
+                fixture = fixtures[fid]
+                buf = colors_by_fixture.get(fid)
+                if buf is None:
+                    buf = np.zeros((fixture["pixel_count"], 3), dtype=float)
+                    colors_by_fixture[fid] = buf
+                buf[wire_idx] = np.clip(cols * brightness, 0.0, 1.0)
+        return colors_by_fixture
+
+    # ------------------------------------------------------------------ device encoding
+
+    def encode_device_linear(self, device: dict[str, Any], lin: np.ndarray,
+                             brightness: float = 1.0) -> np.ndarray:
+        """Encode an RGB linear device buffer (pixel_count, 3) through calibration."""
+        lin = np.asarray(lin, dtype=float)
+        if lin.shape != (device["pixel_count"], 3):
+            raise CompositorError(
+                f"linear buffer shape {lin.shape} does not match device {device['id']}"
+            )
+        channels = BPP[device["channels"]]
+        gain = max(0.0, float(brightness) * float(device.get("brightness_limit", 1.0)))
+        lin = np.clip(lin * gain, 0.0, 1.0)
+        srgb = fx.linear_to_srgb(lin)
+        gamma = float(device.get("gamma", 1.0))
+        if abs(gamma - 1.0) > 1e-9:
+            srgb = np.power(np.clip(srgb, 0.0, 1.0), gamma)
+        order = device.get("channel_order", "RGB").upper()
+        index = {"R": 0, "G": 1, "B": 2}
+        reordered = srgb[:, [index[c] for c in order]]
+        if channels == 3:
+            out = np.clip(np.rint(reordered * 255.0), 0, 255).astype(np.uint8)
+            return out
+        if device.get("rgbw_mode", "extract") == "extract":
+            white = reordered.min(axis=1)
+            rgb = reordered - white[:, None]
+        else:
+            white = np.zeros(len(reordered), dtype=float)
+            rgb = reordered
+        out = np.empty((device["pixel_count"], 4), dtype=np.uint8)
+        out[:, :3] = np.clip(np.rint(rgb * 255.0), 0, 255).astype(np.uint8)
+        out[:, 3] = np.clip(np.rint(white * 255.0), 0, 255).astype(np.uint8)
+        return out
+
+    def encode_device(self, device: dict[str, Any], fixture_colors: dict[str, np.ndarray],
+                      brightness: float = 1.0) -> np.ndarray:
+        """Encode fixture linear colors into a uint8 device buffer.
+
+        Returns shape (pixel_count, channels) with RGB or RGBW bytes.
+        """
+        snap = self.store.view()
+        fixtures = [f for f in snap["fixtures"].values() if f["device_id"] == device["id"]]
+        lin = np.zeros((device["pixel_count"], 3), dtype=float)
+        for fix in fixtures:
+            cols = fixture_colors.get(fix["id"])
+            if cols is None:
+                continue
+            start = fix["start_pixel"]
+            end = start + fix["pixel_count"]
+            if end > device["pixel_count"] or cols.shape != (fix["pixel_count"], 3):
+                raise CompositorError(f"fixture {fix['id']} colors do not fit device {device['id']}")
+            lin[start:end] = cols
+        return self.encode_device_linear(device, lin, brightness)
+
+    def preview_colors(self, fixture_colors: dict[str, np.ndarray],
+                       brightness: float = 1.0) -> dict[str, list[int]]:
+        """Per-fixture average commanded color as sRGB bytes (for GUI swatches)."""
+        out: dict[str, list[int]] = {}
+        for fid, cols in fixture_colors.items():
+            if len(cols) == 0:
+                continue
+            avg = np.clip(cols.mean(axis=0) * float(brightness), 0.0, 1.0)
+            srgb = fx.linear_to_srgb(avg)
+            out[fid] = [int(round(float(c) * 255.0)) for c in srgb]
+        return out
+
+    def preview_fixture_samples(self, fixture_colors: dict[str, np.ndarray],
+                                brightness: float = 1.0, max_pixels: int = 1024,
+                                max_total: int = 4096) -> dict[str, list[list[int]]]:
+        """Per-pixel sRGB bytes, bounded per fixture and in total."""
+        out: dict[str, list[list[int]]] = {}
+        total = 0
+        for fid, cols in fixture_colors.items():
+            if len(cols) == 0 or total >= max_total:
+                continue
+            take = min(len(cols), max_pixels, max_total - total)
+            arr = np.clip(cols[:take] * float(brightness), 0.0, 1.0)
+            srgb = fx.linear_to_srgb(arr)
+            out[fid] = np.clip(np.rint(srgb * 255.0), 0, 255).astype(int).tolist()
+            total += take
+        return out
+
+    def render_preview(self, scene: dict[str, Any], t: float,
+                       master_brightness: float = 1.0) -> dict[str, Any]:
+        """Preview render that never touches transport/engine state or devices."""
+        colors = self.render_scene(scene, t)
+        b = float(master_brightness) * float(scene.get("master_brightness", 1.0))
+        return {
+            "t": float(t),
+            "fixtures": self.preview_colors(colors, b),
+            "pixels": self.preview_fixture_samples(colors, b),
+        }
+
+    # ------------------------------------------------------------------ effect preview
+
+    def render_effect_isolated(self, effect: dict[str, Any], group_ids: list[str] | None,
+                               t: float = 0.0) -> dict[str, Any]:
+        """Render one effect against a group (or all fixtures) without a scene."""
+        snap = self.store.view()
+        groups = snap["groups"]
+        if group_ids:
+            members = [groups[g] for g in group_ids if g in groups]
+        else:
+            members = [{"id": "__all__", "members": [{"fixture_id": f["id"]} for f in snap["fixtures"].values()]}]
+        # The draft is always rendered inline; it never needs to exist in the store.
+        return self._render_inline(effect, members, t)
+
+    def _render_inline(self, effect: dict[str, Any], groups: list[dict[str, Any]], t: float
+                       ) -> dict[str, Any]:
+        snap = self.store.view()
+        fixtures = snap["fixtures"]
+        placements = self.geometry_map()
+        spaces = snap["spaces"]
+        colors_by_fixture: dict[str, np.ndarray] = {}
+        for group in groups:
+            built = self.build_assignment(
+                {"group_id": group["id"], "effect_id": "__draft__", "priority": 0, "brightness": 1.0},
+                0, fixtures, placements, spaces, {group["id"]: group}, {"__draft__": effect},
+            )
+            rendered = self.render_effect_for_targets(built, t)
+            for fid, (wire_idx, cols) in rendered.items():
+                fixture = fixtures[fid]
+                buf = colors_by_fixture.setdefault(fid, np.zeros((fixture["pixel_count"], 3)))
+                buf[wire_idx] = np.clip(cols, 0.0, 1.0)
+        return {"t": float(t), "fixtures": self.preview_colors(colors_by_fixture),
+                "pixels": self.preview_fixture_samples(colors_by_fixture)}

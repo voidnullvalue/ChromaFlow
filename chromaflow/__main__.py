@@ -1,0 +1,152 @@
+"""ChromaFlow command line entry point.
+
+Usage:
+  chromaflow serve [--host 127.0.0.1] [--port 8090] [--data-dir DIR]
+  chromaflow demo [--data-dir DIR]
+  chromaflow import-ledfx PATH [--apply] [--data-dir DIR]
+  chromaflow export PATH [--data-dir DIR]
+  chromaflow version
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sys
+from pathlib import Path
+
+
+def _data_dir(value: str | None) -> Path:
+    base = Path(value or os.environ.get("CHROMAFLOW_DATA_DIR") or (Path.home() / ".local" / "share" / "chromaflow"))
+    base.mkdir(parents=True, exist_ok=True)
+    return base
+
+
+def _store(data_dir: str | None):
+    from .storage import Store
+
+    return Store(_data_dir(data_dir) / "chromaflow.db")
+
+
+def cmd_serve(args: argparse.Namespace) -> int:
+    from .api import create_app
+
+    base = _data_dir(args.data_dir)
+    token = args.api_token or os.environ.get("CHROMAFLOW_API_TOKEN")
+    if args.host not in ("127.0.0.1", "localhost", "::1"):
+        # Remote binding requires a token unless one is already stored.
+        from .storage import Store
+        store = Store(base / "chromaflow.db")
+        stored = store.get_settings().get("api_token")
+        if not token and not stored:
+            print(
+                "Refusing to bind non-loopback host without authentication.\n"
+                "Set --api-token or CHROMAFLOW_API_TOKEN (or configure api_token in settings via localhost) first.",
+                file=sys.stderr,
+            )
+            return 2
+        if token:
+            store.set_settings({"api_token": token})
+        store.close()
+        print(f"Remote access enabled on {args.host}:{args.port} with token authentication", file=sys.stderr)
+    app = create_app(db_path=base / "chromaflow.db")
+    import uvicorn
+
+    uvicorn.run(app, host=args.host, port=args.port, log_level=args.log_level)
+    return 0
+
+
+def cmd_demo(args: argparse.Namespace) -> int:
+    from .api import demo_items
+    from .models import ValidationError
+    from .storage import Conflict
+
+    store = _store(args.data_dir)
+    try:
+        items = demo_items()
+        existing = store.view()
+        present = [f"{k}/{d['id']}" for k, d in items if d["id"] in existing[k]]
+        if present:
+            raise Conflict("demo configuration already loaded: " + ", ".join(present[:5]))
+        counts = store.put_many(items)
+        print(json.dumps({"loaded": True, "counts": counts}, indent=2))
+    except (ValidationError, Conflict) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+    finally:
+        store.close()
+    return 0
+
+
+def cmd_import_ledfx(args: argparse.Namespace) -> int:
+    from .ledfx import import_ledfx
+    from .models import ValidationError
+
+    store = _store(args.data_dir)
+    try:
+        raw = Path(args.path).read_text(encoding="utf-8")
+        report = import_ledfx(store, raw, dry_run=not args.apply, confirm=args.apply,
+                              overwrite=args.overwrite)
+        print(json.dumps(report, indent=2))
+        return 0
+    except (OSError, ValidationError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+    finally:
+        store.close()
+
+
+def cmd_export(args: argparse.Namespace) -> int:
+    store = _store(args.data_dir)
+    try:
+        Path(args.path).write_text(json.dumps(store.export_config(), indent=2), encoding="utf-8")
+        print(f"exported configuration to {args.path}")
+    finally:
+        store.close()
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    from . import __version__
+
+    parser = argparse.ArgumentParser(prog="chromaflow", description="Spatially aware lighting engine")
+    parser.add_argument("--version", action="version", version=f"chromaflow {__version__}")
+    sub = parser.add_subparsers(dest="cmd")
+
+    p = sub.add_parser("serve", help="Run the ChromaFlow web UI and engine service")
+    p.add_argument("--host", default="127.0.0.1")
+    p.add_argument("--port", type=int, default=8090)
+    p.add_argument("--data-dir", default=None)
+    p.add_argument("--api-token", default=None)
+    p.add_argument("--log-level", default="info")
+    p.set_defaults(func=cmd_serve)
+
+    p = sub.add_parser("demo", help="Load a preview-only demo room")
+    p.add_argument("--data-dir", default=None)
+    p.set_defaults(func=cmd_demo)
+
+    p = sub.add_parser("import-ledfx", help="Dry-run or apply a LedFx config.json export")
+    p.add_argument("path")
+    p.add_argument("--apply", action="store_true")
+    p.add_argument("--overwrite", action="store_true")
+    p.add_argument("--data-dir", default=None)
+    p.set_defaults(func=cmd_import_ledfx)
+
+    p = sub.add_parser("export", help="Export configuration JSON (no credentials)")
+    p.add_argument("path")
+    p.add_argument("--data-dir", default=None)
+    p.set_defaults(func=cmd_export)
+
+    p = sub.add_parser("version", help="Print version")
+    p.set_defaults(func=lambda a: (print(__version__), 0)[1])
+
+    args = parser.parse_args(argv)
+    if not getattr(args, "func", None):
+        parser.print_help()
+        return 0
+    return int(args.func(args) or 0)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

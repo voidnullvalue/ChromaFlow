@@ -1,0 +1,65 @@
+export class ApiError extends Error {
+  status: number;
+  detail: any;
+  constructor(message: string, status: number, detail?: any) {
+    super(message);
+    this.status = status;
+    this.detail = detail;
+  }
+}
+
+function formatDetail(detail: any): string {
+  if (typeof detail === "string") return detail;
+  if (Array.isArray(detail)) {
+    return detail
+      .map((e: any) => {
+        const loc = Array.isArray(e.loc) ? e.loc.filter((x: any) => x !== "body").join(".") : "";
+        return loc ? `${loc}: ${e.msg}` : e.msg || JSON.stringify(e);
+      })
+      .join("; ");
+  }
+  if (detail && typeof detail === "object") return detail.message || JSON.stringify(detail);
+  return String(detail ?? "request failed");
+}
+
+export async function api<T = any>(
+  path: string,
+  opts: { method?: string; body?: any; query?: Record<string, any> } = {},
+): Promise<T> {
+  let url = "/api" + path;
+  if (opts.query) {
+    const q = new URLSearchParams();
+    for (const [k, v] of Object.entries(opts.query)) {
+      if (v !== undefined && v !== null) q.set(k, String(v));
+    }
+    const s = q.toString();
+    if (s) url += (url.includes("?") ? "&" : "?") + s;
+  }
+  const method = opts.method || (opts.body !== undefined ? "POST" : "GET");
+  const headers: Record<string, string> = {};
+  if (opts.body !== undefined) headers["Content-Type"] = "application/json";
+  let res: Response;
+  try {
+    res = await fetch(url, {
+      method,
+      headers,
+      body: opts.body !== undefined ? JSON.stringify(opts.body) : undefined,
+    });
+  } catch (e: any) {
+    throw new ApiError(`Network error: ${e?.message || "request failed"}`, 0);
+  }
+  const text = await res.text();
+  let data: any = null;
+  if (text) {
+    try {
+      data = JSON.parse(text);
+    } catch {
+      data = text;
+    }
+  }
+  if (!res.ok) {
+    const detail = data && typeof data === "object" ? (data as any).detail ?? data : data;
+    throw new ApiError(formatDetail(detail) || `HTTP ${res.status}`, res.status, data);
+  }
+  return data as T;
+}
