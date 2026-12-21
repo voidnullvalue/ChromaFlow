@@ -1,0 +1,227 @@
+# ChromaFlow: Product and technical specification
+
+Status: proposed initial design, December 2026.
+
+## 1. Purpose
+
+ChromaFlow is a self-hosted, spatially aware lighting engine. It generates configurable effects across heterogeneous networked fixtures, independently of the fixtures' firmware, protocol, physical controller or pixel wiring. The main differentiator is a graphical approximation of the actual physical environment: a wave can roll from ceiling to floor, front to back, or through several rooms, and every mapped light samples the same effect at its position.
+
+### Requirements
+
+- Support DDP and E1.31/sACN output from the first usable release, including WLED and compatible custom firmware.
+- Import supported devices and virtual/segment definitions from existing LedFx configuration exports. Audit the user's actual inventory and report incompatible devices; never claim universal LedFx compatibility without verification.
+- Provide a GUI for device management, fixture patching, spatial mapping, groups, effects, scenes and playback. No code or hand-written configuration required for normal operation.
+- Provide standalone ambient effects, including slow color cycling, gradients, breathing, flowing water, fire simulation and directional waves.
+- Make effects independent of physical devices so they can be reused in any space or group.
+- Run the engine continuously on a Linux host without an open browser, mandatory cloud service or subscription.
+- Support approximate spatial mapping; accurate measurements, CAD drawings and specialized tracking hardware are not required.
+
+### Non-goals for initial releases
+
+Replacing LedFx's audio processing, physically accurate optical illumination modeling, professional moving-head choreography, photogrammetry, and a cloud platform are not initial requirements. Art-Net and LedFx input bridging are extensions, not prerequisites for core DDP/sACN operation.
+
+## 2. Core domain model
+
+| Entity | Responsibility |
+| --- | --- |
+| Device | A physical controller/network endpoint with a protocol address and capabilities. |
+| Fixture profile | Reusable description of logical outputs, channel semantics, supported color formats, defaults and physical geometry options. |
+| Fixture | An independently controllable logical output of a device (strip, panel, wash, projector, ball, etc.). |
+| Patch | Translation from fixture pixels/attributes to protocol slots or DDP offsets. |
+| Space | A room or virtual world volume with a defined coordinate system, optional parent transform and dimensions. |
+| Placement | Position, orientation, extent, pixel geometry and optional projected coverage of a fixture in a space. |
+| Group | Named set of fixtures or pixel subsets; can span devices and spaces. |
+| Effect | Reusable spatial/temporal generator with a parameter schema, palette, layers and optional keyframes. |
+| Effect instance | Effect plus parameter values, playback state, coordinate mode and target group. |
+| Scene | Collection of effect instances plus brightness, blend/priority and transition settings. |
+| Playlist/schedule | Declarative sequence or timed activation of scenes. |
+
+Physical devices may expose several fixtures; fixtures may be members of multiple groups. The default fixture definition for an addressable strip is one pixel array. An RGB wash can be one controllable color point, even when its illuminated surface is large. A multi-effect projector can expose several separate logical fixtures.
+
+Each entity needs a stable ID independent of display name or IP address. Configuration changes must be validated before activation and saved transactionally.
+
+## 3. Protocol and device layer
+
+### DDP
+
+- UDP output, default port 4048; configurable endpoint, pixel count, channel format and patch offsets.
+- Encode and fragment frames, respecting payload limits, byte offsets, sequence and frame completion/PUSH behavior.
+- Pack contiguous device frames and send a final completion indication as required by the receiver.
+- RGB baseline; support RGBW only where the receiver's documented/wire-tested format permits it. A profile may need explicit channel packing for nonstandard receivers.
+- WLED is a first-class target. Its DDP receive mode is separate from its HTTP JSON management API.
+
+### E1.31 / sACN
+
+- UDP output, default port 5568; unicast and multicast.
+- Configure start universe, slot offset, universe size, channel order, packet priority, source name and per-source sequence number.
+- Support multi-universe RGB pixel streams and explicit channel-level patching of RGB/RGBW DMX fixtures; ensure universe boundaries do not accidentally truncate or duplicate pixels.
+- Permit protocol-appropriate termination/release and configurable refresh/keepalive behavior.
+- Validate legal universe/slot ranges and distinguish full-universe DMX slots from conventions such as 510 channels for 170 RGB pixels.
+- Do not assume that the receiver supports synchronization packets or perfectly simultaneous latching across universes.
+
+### WLED and discovery
+
+Discover compatible WLED devices where available on the LAN; allow manual entry and hostnames/IP addresses for all device types. Use WLED JSON API for device information, pixel counts, optional segment metadata and identification/state handling, not as the primary real-time rendering protocol.
+
+A device setup wizard should provide a selectable test pixel, static test colors, channel-order calibration, start/end direction check and a clearly labeled release action. Avoid automatically transmitting while merely discovering or importing devices.
+
+### LedFx migration
+
+Read a user-provided LedFx config.json export and optionally support a read-only API import when compatible with the installed version.
+
+Import compatible endpoint/protocol details, device names, pixel counts, E1.31 settings, virtuals, segment ranges and reversal flags. Provide dry-run review, mapping warnings, duplicate detection and explicit confirmation. Unknown device types or incompatible settings are reported, not silently transformed. Never import credentials unnecessarily or overwrite the LedFx installation. A fixture may start as an unplaced virtual segment until the user maps it.
+
+The user's actual LedFx device inventory and version must be checked before marking migration complete.
+
+### Device ownership
+
+One ChromaFlow output compositor owns each active physical endpoint. All active fixtures for that endpoint are merged into coherent per-device frames. Multiple applications independently transmitting DDP to one target are not reliable arbitration.
+
+States: configured/released, active, and observable error (with diagnostics); DDP/sACN are normally one-way UDP and successful transmission is not proof the physical device received or displayed the frame. Use management-protocol reachability when available and label it accurately.
+
+A released device receives no ongoing frames from ChromaFlow; explicitly configure whether stop means fade to black or release/return to native behavior, since actual receiver timeout behavior varies. Do not black out or take control of unrelated devices on import or service startup. Release all outputs on demand. Future optional input bridging may ingest LedFx output as a compositable layer.
+
+### Custom fixtures and non-color channels
+
+Custom profiles must describe actual wire mappings rather than assuming all outputs are consecutive RGB pixels. Spooboola should expose independently controllable color fixtures (including its water effect, wash, Derby, BeeEye, RGBW ball and extra RGB where supported by the verified firmware). Actual names/mappings and DDP behavior must be verified from firmware and hardware.
+
+Non-color outputs and specialized attributes must be explicitly typed and excluded from generic color/effect rendering. Use profile-defined safe defaults and capability-specific controls; do not treat motors, lasers or other potentially hazardous outputs as ordinary RGB channels. Unknown or unmapped channels must not be driven speculatively. If a receiver needs a full frame, the profile must define appropriate values and ownership for every included channel.
+
+## 4. Spatial editor
+
+### Coordinate system
+
+Use a documented right-handed coordinate convention: +X to the right, +Y up, +Z from front to back, in meters. Store positions, dimensions and rotations in local space with transforms to world coordinates. Rooms may have a parent world/installation transform; default world origin is explicitly defined by the user.
+
+Approximation is sufficient: users may specify an estimated room width, height and depth and place fixtures visually. Unmapped devices can still use fixture-local effects.
+
+### GUI interactions
+
+- Orbitable 3D viewport and orthographic top, front and side views.
+- Add/edit rooms with optional grid, snap-to-grid, dimensions, named orientation and floor/wall/ceiling reference planes.
+- Drag a fixture into position, move/rotate/scale it with gizmos and edit numeric position, rotation and size.
+- Select one or multiple fixtures, duplicate placements, undo/redo, zoom/pan and frame selection.
+- Select a device/virtual from an unplaced inventory. Identify a physical device from its placement using explicit, bounded test playback.
+- Show device name, fixture type, pixel/channel count, placement, orientation and group membership.
+- Preview static and animated effects on geometry in the viewport. Provide a preview-only mode that never sends device packets.
+- Allow approximate projected coverage to be set independently from hardware position. For example, a water projector on the floor may represent a patch on a ceiling. A single controllable emitter still has only one independent output color; sample at its selected representative point or aggregate over its coverage rather than pretending it can render multiple independent pixels.
+
+### Geometry templates
+
+| Template | Mapping behavior |
+| --- | --- |
+| Point / wash | One spatial sample or area-averaged sample per independently controlled light. |
+| Linear strip | Uniform arc-length spacing between endpoints. |
+| Matrix | Rectangular grid with explicit rows, columns, start corner, row/column order and serpentine/reversed wiring. |
+| Ring | Evenly spaced angular samples with rotation/start offset and reversal. |
+| Sphere / decorative fixture | Approximate surface layout when addressable; single emitter if not independently addressable. |
+| Custom polyline | Uniform arc-length spacing along editable waypoints. |
+| Custom points | Optional manually placed/imported pixel coordinates. |
+
+Store geometry parameters and derive ordered pixel coordinates. Cache transformed coordinates; rebuild when placement or patch changes. Mapping from geometry index to wire index is explicit and testable. Validate counts, dimensions, degenerate paths, matrix dimensions and channel overlaps.
+
+## 5. Spatial effect engine
+
+An effect is conceptually a function of position, time and parameters:
+
+    RGB(x, y, z, t, parameters)
+
+Evaluate vectorized arrays of coordinates using NumPy, driven by a monotonic engine clock, not by GUI refreshes. A single frame timestamp is shared by all active effects and output devices. Use stable, documented color and brightness handling; prefer linear-light interpolation/compositing with per-device output calibration.
+
+Coordinate modes:
+
+- **World/room:** physical coordinates normalized over a selected room or world range, with optional absolute scale in meters.
+- **Group:** coordinates normalized to the bounds of the target group.
+- **Fixture:** coordinates normalized separately for each logical fixture.
+
+Provide deterministic behavior for degenerate/zero-width axes and unplaced fixtures. Build effects as functions of a projected direction vector (including arbitrary diagonal direction), distance to an origin, or time. For example, a downward wave samples position along -Y; a front-to-back wipe samples +Z; a radial pulse samples distance to a chosen origin.
+
+### Effect library
+
+| Category | Initial or planned generators |
+| --- | --- |
+| Color | Static color, palette interpolation, HSV cycle, gradients |
+| Spatial | Directional wave, wipe, chase, radial pulse, rotation |
+| Modulation | Sine/breathing, triangle, noise, seeded random, phase offsets |
+| Procedural | Ocean/water, fire, cloud/plasma, lightning simulation |
+| Timing | Looping keyframes, easing, playback speed and phase |
+| Composition | Replace/normal, add, multiply, screen and mix |
+| Transition | Fade, crossfade, dissolve, directional wipe |
+
+Effect definitions should be portable, versioned JSON documents with validation, generator type, parameters, palette, layers, blend mode, timing and coordinate mode. GUI controls are generated from parameter schemas (color pickers, sliders, selectors, curves). Keep parameters bounded and show units. Trusted local Python plugins may be added later; arbitrary uploaded executable code is not part of the initial GUI.
+
+### Visual effect designer
+
+- Select preset or create new effect.
+- Add/edit/reorder/delete layers and choose blend mode and opacity.
+- Configure color stops, keyframes, interpolation, loop duration, phase, direction, origin, wavelength, speed and brightness.
+- Preview immediately in a room or group; edit live without restarting the engine.
+- Save as reusable effect; duplicate, import/export and validate schema versions.
+- Keyframe timeline supports duration and interpolation, with logical looping and smooth wraparound.
+
+Example: Deep Ocean uses a 120-second palette cycle, a downward 20-second spatial wave and a 15-second slow breathing layer. It can target selected water lights, ambient fixtures, or the whole room without rewriting the definition.
+
+## 6. Groups, scenes and automation
+
+Groups are arbitrary selections of fixtures or pixel subsets and may cross device and space boundaries. Provide GUI create/rename/reorder/delete, membership filtering, multi-select and optional nested groups only if cycle validation is implemented.
+
+Scene editing assigns effects and parameters independently to each group. Support scene transitions, global master brightness, group brightness, pause/stop/release, playlists, optional scheduled activation and temporary overrides.
+
+When groups overlap, the compositor must apply a deterministic documented priority/order and blend policy at the pixel/attribute level; do not use last UDP packet as conflict resolution. The GUI should expose overlaps. Defaults should be predictable (explicit z-order/priority, replace) and allow compositing only for compatible attributes.
+
+MQTT topics and REST endpoints expose discovery/status, scene start/stop/pause, effect parameters, brightness and release. Define an explicit, versioned API contract, use configurable topic prefix, and publish state; prevent command/state feedback loops. Scheduling should respect configured local timezone and document missed-run/restart behavior. Persist configuration; automatic playback after restart is opt-in.
+
+## 7. GUI information architecture
+
+| Page | Function |
+| --- | --- |
+| Dashboard | Active scenes, playback, master brightness, status, release controls. |
+| Devices | Discover/import, configure, patch, identify, test and inspect. |
+| Spaces | 3D/orthographic spatial room editor, geometry templates and live preview. |
+| Groups | Create and edit selections; highlight members in spatial editor. |
+| Effects | Preset library, layer editor, palette/keyframe controls, preview/play. |
+| Scenes | Multi-group assignments, priority, transitions and activation. |
+| Automation | MQTT control settings, schedules and playlists. |
+| Diagnostics | Frame rate, timing, packet counters, errors and management reachability where available. |
+
+Desktop-first responsive web interface; normal operations must not require a CLI or editing files. The preview represents commanded output, not camera feedback or receiver confirmation.
+
+## 8. Architecture and technology
+
+- Python 3, asyncio for control plane and transport scheduling; NumPy for vectorized effect evaluation.
+- FastAPI REST API and WebSocket status/live preview; TypeScript frontend with Three.js for spatial visualization.
+- SQLite with migrations for configuration and scene persistence; versioned JSON import/export.
+- Linux service deployment and/or Docker; document network requirements for UDP multicast/discovery and host networking where applicable. No mandatory external DB/Redis/cloud dependencies.
+- Modular transport adapter interface for DDP, sACN and future Art-Net. MQTT is control plane/integration, not mandatory pixel transport.
+
+Pipeline:
+
+    GUI / REST / MQTT
+          -> scene manager and playback clock
+          -> compiled spatial coordinates and fixture masks
+          -> vectorized effect layer generation
+          -> deterministic composition and calibration
+          -> device patch/frame buffers
+          -> DDP or E1.31 transport
+          -> physical receivers
+
+Use a single logical render loop with monotonic timing, configurable target FPS and per-device rate limits. Target 30 FPS initially; 60 FPS is a stretch/optional target subject to benchmarking. Separate device network failures from the engine loop, avoid unbounded send queues, skip stale frames rather than accumulating lag, and surface overruns. Device buffers are independent of group enumeration. Synchronization across UDP/Wi-Fi receivers is best-effort; do not promise hard real-time or exact hardware latch alignment.
+
+Provide gamma, brightness-limit and channel-order calibration per device/fixture. Define a deliberate RGB-to-RGBW conversion policy and avoid applying white-channel conversion twice when receivers already do it.
+
+Validate domain data centrally; keep rendering isolated from web requests and configuration mutation. Apply validated configuration snapshots at frame boundaries. Use bounded preview frame rates and payloads so multiple browser clients do not degrade output.
+
+## 9. Safety, privacy and operational controls
+
+Operate as a local-network service. Bind to loopback or explicitly configured interfaces, add authentication for non-local access/commands, validate all API/import inputs, limit outbound targets to configured authorized LAN devices, and keep credentials out of exports and logs. Do not expose unauthenticated control to the public internet. Provide packet-free preview, explicit activation, master blackout for controlled color outputs, release and clear error states. Guard specialized outputs by profile and keep them outside ordinary color effects. A blackout/release command does not prove hardware response; document receiver timeout and fallback behavior.
+
+A missing device, malformed import, invalid patch or packet delivery error must not crash the engine or corrupt existing configuration. Configuration export/import and backup/restore must be available through the GUI.
+
+## 10. References and verification
+
+- [WLED DDP documentation](https://kno.wled.ge/interfaces/ddp/)
+- [WLED E1.31 and Art-Net documentation](https://kno.wled.ge/interfaces/e1.31-dmx/)
+- [LedFx configuration import/export documentation](https://docs.ledfx.app/en/latest/howto/example_config.html)
+- [LedFx networking and protocol notes](https://docs.ledfx.app/en/latest/troubleshoot/network.html)
+
+Confirm actual receivers, firmware, WLED settings, supported LedFx version and protocol field behavior during implementation. These documents specify intended behavior, not evidence that ChromaFlow already implements it.
