@@ -8,8 +8,10 @@ the kernel accepted the datagram, never that a receiver displayed it.
 
 from __future__ import annotations
 
+import ipaddress
 import logging
 import socket
+import threading
 import time
 from typing import Any
 
@@ -52,6 +54,9 @@ class DeviceLink:
         self.sock: socket.socket | None = None
         self._resolve_retry_at = 0.0
         self._attempt_at = 0.0
+        self._resolve_thread: threading.Thread | None = None
+        self._resolve_result: str | None = None
+        self._resolve_failed: str | None = None
 
         self.packets_sent = 0
         self.bytes_sent = 0
@@ -87,24 +92,54 @@ class DeviceLink:
 
     # ------------------------------------------------------------------ socket
 
-    def open(self) -> None:
-        if self.sock is not None:
-            return
-        now = time.time()
+    def _resolve_worker(self) -> None:
         try:
             infos = socket.getaddrinfo(self.host, self.port, socket.AF_INET, socket.SOCK_DGRAM)
-            self.address = str(infos[0][4][0])
+            self._resolve_result = str(infos[0][4][0])
             self.resolve_error = None
             self._resolve_retry_at = 0.0
         except OSError as exc:
             msg = f"address resolution failed for {self.host}: {exc}"
             self.resolve_error = msg
+            self._resolve_failed = msg
+            self._resolve_retry_at = time.time() + 10.0
+        finally:
+            self._resolve_thread = None
+
+    def open(self) -> None:
+        if self.sock is not None:
+            return
+        now = time.time()
+        if self._resolve_result is not None:
+            self.address = self._resolve_result
+            self._resolve_result = None
+            self.resolve_error = None
+        elif self._resolve_failed is not None:
+            msg = self._resolve_failed
+            self._resolve_failed = None
+            self.resolve_error = msg
             self.address = None
             self._resolve_retry_at = now + 10.0
-            # Do not flood diagnostics: log/record an unresolved host once per minute.
+            # Do not flood diagnostics: record an unresolved host at most once per minute.
             if self.last_error != msg or self.last_error_at is None or (now - self.last_error_at) >= 60.0:
                 self._record_error(msg)
             return
+        elif self.address is None:
+            if self._resolve_thread is not None:
+                return
+            if now < self._resolve_retry_at:
+                return
+            try:
+                ipaddress.IPv4Address(self.host)
+                self.address = self.host
+                self.resolve_error = None
+            except ValueError:
+                # Never block the render loop on DNS/mDNS: resolve on a daemon thread.
+                self._resolve_thread = threading.Thread(
+                    target=self._resolve_worker, name=f"resolve-{self.device_id}", daemon=True
+                )
+                self._resolve_thread.start()
+                return
         try:
             sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
             sock.setblocking(False)
