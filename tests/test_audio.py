@@ -1,0 +1,764 @@
+from __future__ import annotations
+
+import dataclasses
+import threading
+import time
+import types
+import wave
+
+import numpy as np
+import pytest
+from fastapi.testclient import TestClient
+
+from chromaflow import effects as fx
+from chromaflow.api import create_app
+from chromaflow.audio import (
+    BAND_NAMES,
+    BEAT_NEVER,
+    HISTORY_ROWS,
+    SILENT,
+    SPECTRUM_BINS,
+    WAVEFORM_SAMPLES,
+    AudioAnalysis,
+    AudioAnalyzer,
+    AudioSnapshot,
+    synth_block,
+)
+from chromaflow.engine import Engine
+from chromaflow.models import AudioSettings, EngineSettings
+from chromaflow.storage import Store
+
+SR = 44100
+BLOCK = 980
+
+
+def run_analysis(pattern="music", seconds=6.0, *, settings=None, sr=SR, **kw):
+    """Feed a synthetic pattern through the pure core; returns (core, list of snapshots)."""
+    core = AudioAnalysis(sr, settings)
+    pos, snaps = 0, []
+    for _ in range(int(seconds * sr / BLOCK)):
+        snaps.append(core.process(synth_block(pattern, pos, BLOCK, sr, **kw)))
+        pos += BLOCK
+    return core, snaps
+
+
+def band_peak(snap: AudioSnapshot) -> str:
+    return max(snap.bands, key=lambda k: snap.bands[k])
+
+
+# --------------------------------------------------------------------------- synthetic signal
+
+
+def test_synth_block_is_deterministic_and_block_size_independent():
+    for pattern in ("music", "pulse", "tone", "sweep"):
+        whole = synth_block(pattern, 1234, 4000, SR, bpm=128.0)
+        parts = np.concatenate([synth_block(pattern, 1234, 1500, SR, bpm=128.0),
+                                synth_block(pattern, 2734, 2500, SR, bpm=128.0)])
+        assert whole.shape == (4000, 2) and whole.dtype == np.float32
+        assert np.array_equal(whole, parts), pattern
+        assert np.abs(whole).max() <= 1.0 and np.isfinite(whole).all()
+        assert np.array_equal(whole, synth_block(pattern, 1234, 4000, SR, bpm=128.0))
+
+
+# --------------------------------------------------------------------------- analysis: level/spectrum/bands
+
+
+@pytest.mark.parametrize("hz,band", [(80, "bass"), (300, "low_mid"), (1000, "mid"),
+                                     (3500, "high_mid"), (9000, "treble")])
+def test_tone_dominant_band_spectrum_and_level(hz, band):
+    _, snaps = run_analysis("tone", 2.5, tone_hz=hz)
+    s = snaps[-1]
+    assert band_peak(s) == band
+    assert s.bands[band] > 0.8
+    others = [v for k, v in s.bands.items() if k != band]
+    assert max(others) < 0.5 * s.bands[band] + 0.05
+    assert s.spectrum.shape == (SPECTRUM_BINS,) and SPECTRUM_BINS >= 32
+    assert 0.0 <= s.spectrum.min() and s.spectrum.max() <= 1.0
+    # the spectrum's peak bin sits at the tone's log-frequency position (within ~2 bins)
+    expected = np.log(hz / 30.0) / np.log(16000.0 / 30.0) * (SPECTRUM_BINS - 1)
+    assert abs(int(np.argmax(s.spectrum)) - expected) <= 3
+    assert 0.6 < s.level <= 1.0 and 0.6 < s.peak <= 1.0
+    assert s.active and s.waveform.shape == (WAVEFORM_SAMPLES,)
+    assert np.abs(s.waveform).max() > 0.2
+    assert not s.beat and s.beat_count == 0 and s.bpm == 0.0
+
+
+def test_silence_is_all_zero_and_never_beats():
+    core = AudioAnalysis(SR)
+    for _ in range(100):
+        s = core.process(np.zeros(BLOCK))
+    assert s.level == 0.0 and s.peak == 0.0 and not s.beat and s.beat_count == 0
+    assert max(s.bands.values()) == 0.0 and float(s.spectrum.max()) == 0.0
+    assert s.balance == 0.0 and s.bpm == 0.0
+
+
+def test_levels_track_amplitude_and_agc_boosts_quiet_sources():
+    def level_of(amp, agc):
+        core = AudioAnalysis(SR, {"agc": agc})
+        s = None
+        for i in range(120):
+            idx = np.arange(i * BLOCK, (i + 1) * BLOCK)
+            s = core.process(amp * np.sin(2 * np.pi * 500 * idx / SR))
+        return s.level
+
+    assert level_of(0.5, False) > level_of(0.05, False) > level_of(0.005, False)
+    # AGC lifts a very quiet source far above the un-normalised reading
+    assert level_of(0.01, True) > level_of(0.01, False) + 0.2
+    assert level_of(0.5, True) == pytest.approx(level_of(0.5, False), abs=0.02)
+
+
+def test_gain_offset_and_sensitivity_calibration():
+    def final(settings):
+        core = AudioAnalysis(SR, settings)
+        s = None
+        for i in range(80):
+            idx = np.arange(i * BLOCK, (i + 1) * BLOCK)
+            s = core.process(0.02 * np.sin(2 * np.pi * 1000 * idx / SR))
+        return s
+
+    base = final({"agc": False, "gain": 1.0})
+    assert final({"agc": False, "gain": 4.0}).level > base.level + 0.05
+    assert final({"agc": False, "offset": 0.2}).level == pytest.approx(min(1.0, base.level + 0.2), abs=0.02)
+    assert final({"agc": False, "sensitivity": 1.0}).level > final({"agc": False, "sensitivity": 0.0}).level
+
+
+def test_smoothing_decay_release_is_monotonic_and_decay_param_slows_it():
+    def release_curve(decay):
+        core = AudioAnalysis(SR, {"decay": decay, "agc": False})
+        for i in range(60):
+            idx = np.arange(i * BLOCK, (i + 1) * BLOCK)
+            core.process(0.5 * np.sin(2 * np.pi * 100 * idx / SR))
+        return [core.process(np.zeros(BLOCK)).bands["bass"] for _ in range(30)]
+
+    fast, slow = release_curve(0.0), release_curve(1.0)
+    assert fast[0] > 0.5 and slow[0] > 0.5
+    assert all(b <= a + 1e-9 for a, b in zip(slow, slow[1:], strict=False))
+    assert slow[10] > fast[10] + 0.15  # larger decay holds the level longer
+    assert fast[-1] < 0.05
+
+
+def test_stereo_balance_and_channel_levels():
+    def final(left, right):
+        core = AudioAnalysis(SR)
+        s = None
+        for i in range(60):
+            idx = np.arange(i * BLOCK, (i + 1) * BLOCK)
+            tone = 0.5 * np.sin(2 * np.pi * 440 * idx / SR)
+            s = core.process(np.stack([tone * left, tone * right], axis=1))
+        return s
+
+    l_only, r_only, centre = final(1, 0), final(0, 1), final(1, 1)
+    assert l_only.balance < -0.95 and l_only.left > 0.6 and l_only.right < 0.05
+    assert r_only.balance > 0.95 and r_only.right > 0.6 and r_only.left < 0.05
+    assert abs(centre.balance) < 0.02
+    assert l_only.stereo["balance"] == l_only.balance
+    # a mono (1-D) block counts as centred
+    core = AudioAnalysis(SR)
+    assert abs(core.process(0.3 * np.sin(np.arange(BLOCK) * 0.1)).balance) < 0.02
+
+
+def test_core_is_deterministic_and_robust_to_bad_input():
+    a, b = AudioAnalysis(SR), AudioAnalysis(SR)
+    for i in range(50):
+        blk = synth_block("music", i * BLOCK, BLOCK, SR)
+        sa, sb = a.process(blk), b.process(blk.copy())
+    assert sa.to_dict() == sb.to_dict()
+    assert np.array_equal(sa.spectrum, sb.spectrum) and sa.beat_count == sb.beat_count
+    bad = np.full((BLOCK, 2), np.nan, dtype=np.float32)
+    bad[::7] = np.inf
+    s = AudioAnalysis(SR).process(bad)
+    assert np.isfinite(s.spectrum).all() and np.isfinite(s.level)
+    assert AudioAnalysis(SR).process(np.zeros((0, 2))).seq == 0  # empty block is a no-op
+    tiny = AudioAnalysis(SR).process(np.ones(3) * 0.2)  # blocks shorter than the FFT are fine
+    assert tiny.active and tiny.waveform.shape == (WAVEFORM_SAMPLES,)
+    low_sr = AudioAnalysis(8000)  # high bands clamp to Nyquist
+    for i in range(30):
+        s = low_sr.process(0.4 * np.sin(2 * np.pi * 440 * np.arange(i * 180, (i + 1) * 180) / 8000))
+    assert np.isfinite(s.spectrum).all() and s.bands["low_mid"] > 0.5
+
+
+def test_snapshot_is_immutable():
+    _, snaps = run_analysis("music", 1.5)
+    s = snaps[-1]
+    with pytest.raises(dataclasses.FrozenInstanceError):
+        s.level = 0.3  # type: ignore[misc]
+    for arr in (s.spectrum, s.waveform, s.history):
+        with pytest.raises(ValueError):
+            arr[0] = 1.0
+    with pytest.raises(TypeError):
+        s.bands["bass"] = 1.0  # type: ignore[index]
+    assert s.history.shape[0] == HISTORY_ROWS and set(s.bands) == set(BAND_NAMES)
+    assert SILENT.level == 0.0 and not SILENT.active and SILENT.since_beat == BEAT_NEVER
+
+
+# --------------------------------------------------------------------------- onset / beat / bpm
+
+
+def beat_times(snaps):
+    out = []
+    for s in snaps:
+        if s.last_beat_at is not None and (not out or s.last_beat_at != out[-1]):
+            out.append(s.last_beat_at)
+    return out
+
+
+def test_pulse_train_triggers_one_beat_per_kick():
+    _, snaps = run_analysis("pulse", 8.0, bpm=120.0)
+    times = beat_times(snaps)
+    assert 13 <= len(times) <= 16  # 16 kicks, the first few are swallowed by warm-up
+    gaps = np.diff(times)
+    assert np.all(gaps > 0.4) and np.all(gaps < 0.62)
+    assert abs(float(np.mean(gaps)) - 0.5) < 0.03
+    assert snaps[-1].beat_count == len(times)
+    flagged = [s for s in snaps if s.beat]
+    assert flagged and all(0.0 < s.beat_strength <= 1.0 for s in flagged)
+    # `beat` is only true shortly after an onset, and since_beat measures from it
+    assert all(s.since_beat <= 0.0601 for s in flagged)
+    assert any(not s.beat for s in snaps) and snaps[-1].last_beat_at == times[-1]
+
+
+def test_steady_tone_and_noise_do_not_beat():
+    _, tone = run_analysis("tone", 6.0, tone_hz=440)
+    assert tone[-1].beat_count == 0
+    rng = np.random.default_rng(3)
+    core = AudioAnalysis(SR)
+    for _ in range(200):
+        s = core.process(rng.uniform(-0.3, 0.3, BLOCK))
+    assert s.beat_count <= 1
+
+
+def test_beat_sensitivity_changes_detection():
+    _, strict = run_analysis("music", 8.0, bpm=120.0, settings={"beat_sensitivity": 0.0})
+    _, loose = run_analysis("music", 8.0, bpm=120.0, settings={"beat_sensitivity": 1.0})
+    assert strict[-1].beat_count <= loose[-1].beat_count
+    assert loose[-1].beat_count >= 10
+
+
+@pytest.mark.parametrize("bpm", [90.0, 120.0, 150.0])
+def test_bpm_estimate_pulse_and_music(bpm):
+    for pattern in ("pulse", "music"):
+        _, snaps = run_analysis(pattern, 12.0, bpm=bpm)
+        assert snaps[-1].bpm == pytest.approx(bpm, abs=4.0), (pattern, bpm, snaps[-1].bpm)
+    assert run_analysis("tone", 3.0)[1][-1].bpm == 0.0
+
+
+def test_beat_envelope_helper():
+    _, snaps = run_analysis("pulse", 4.0, bpm=120.0)
+    flagged = next(s for s in snaps if s.beat)
+    assert 0.0 < flagged.beat_envelope(0.2) <= 1.0
+    assert SILENT.beat_envelope(0.2) == 0.0
+    later = snaps[-1]
+    assert later.beat_envelope(0.01) <= later.beat_envelope(0.5)
+
+
+# --------------------------------------------------------------------------- settings validation
+
+
+def test_audio_settings_defaults_validation_and_backward_compat():
+    d = AudioSettings()
+    assert d.enabled is False and d.source == "synthetic" and d.gain == 1.0
+    assert EngineSettings().audio == d
+    legacy = EngineSettings().model_dump()
+    legacy.pop("audio")  # a database written before audio existed
+    assert EngineSettings.model_validate(legacy).audio.enabled is False
+    for bad in ({"gain": 0.0}, {"gain": 99}, {"sensitivity": 1.5}, {"decay": -0.1},
+                {"beat_sensitivity": 2}, {"source": "microphone"}, {"synthetic_bpm": 10},
+                {"offset": 0.9}, {"bogus": 1}, {"enabled": True, "source": "file"},
+                {"file_path": "a\x00b"}):
+        with pytest.raises(ValueError):
+            AudioSettings.model_validate(bad)
+    ok = AudioSettings.model_validate({"enabled": True, "source": "file", "file_path": " /tmp/x.wav "})
+    assert ok.file_path == "/tmp/x.wav"
+    assert AudioSettings.model_validate({"device": "  "}).device is None
+
+
+def test_settings_persist_in_store_and_old_rows_load(tmp_path):
+    db = tmp_path / "a.db"
+    s = Store(db)
+    s.set_settings({"audio": {"enabled": True, "source": "synthetic", "gain": 2.5}})
+    s.close()
+    s2 = Store(db)
+    assert s2.get_settings()["audio"]["gain"] == 2.5 and s2.get_settings()["audio"]["enabled"] is True
+    s2._conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES('settings', ?)",
+                     ('{"id":"settings","target_fps":24.0}',))
+    s2._conn.commit()
+    s2.close()
+    s3 = Store(db)
+    assert s3.get_settings()["target_fps"] == 24.0 and s3.get_settings()["audio"]["enabled"] is False
+    s3.close()
+
+
+# --------------------------------------------------------------------------- analyzer lifecycle
+
+
+def wait_for(cond, timeout=4.0):
+    end = time.monotonic() + timeout
+    while time.monotonic() < end:
+        if cond():
+            return True
+        time.sleep(0.02)
+    return cond()
+
+
+def audio_threads():
+    return [t for t in threading.enumerate() if t.name == "chromaflow-audio" and t.is_alive()]
+
+
+def test_analyzer_disabled_is_silent_and_threadless():
+    an = AudioAnalyzer()
+    assert an.snapshot() is SILENT and not audio_threads()
+    an.apply_settings({"enabled": False})
+    assert an.status()["state"] == "disabled" and not an.status()["enabled"]
+    assert an.compact_status()["level"] == 0.0 and not audio_threads()
+    an.close()
+    an.close()  # idempotent
+
+
+def test_analyzer_synthetic_thread_start_stop_and_restart():
+    an = AudioAnalyzer()
+    try:
+        an.apply_settings({"enabled": True, "source": "synthetic", "synthetic_pattern": "tone",
+                           "synthetic_tone_hz": 1000.0})
+        assert wait_for(lambda: an.snapshot().active)
+        assert len(audio_threads()) == 1
+        st = an.status()
+        assert st["state"] == "running" and st["source"] == "synthetic" and st["last_error"] is None
+        assert wait_for(lambda: an.status()["frames"] > 3)
+        assert an.status()["snapshot"]["bands"]["mid"] > 0.5
+        assert wait_for(lambda: an.status()["analysis_hz"] > 10)  # ~45 Hz in practice
+        first = audio_threads()[0]
+        # live tuning (gain etc.) does not restart the worker
+        an.apply_settings({"enabled": True, "source": "synthetic", "synthetic_pattern": "tone",
+                           "synthetic_tone_hz": 1000.0, "gain": 2.0})
+        assert audio_threads() == [first]
+        # changing the signal restarts it with a single fresh worker
+        an.apply_settings({"enabled": True, "source": "synthetic", "synthetic_pattern": "tone",
+                           "synthetic_tone_hz": 80.0})
+        assert wait_for(lambda: an.snapshot().active and band_peak(an.snapshot()) == "bass")
+        assert len(audio_threads()) == 1 and audio_threads()[0] is not first
+        an.apply_settings({"enabled": False})
+        assert wait_for(lambda: not audio_threads())
+        assert an.snapshot() is SILENT and an.status()["state"] == "disabled"
+    finally:
+        an.close()
+    assert not audio_threads()
+
+
+def test_analyzer_close_stops_everything_and_stale_snapshot_goes_silent():
+    now = [100.0]
+    an = AudioAnalyzer(clock=lambda: now[0])
+    try:
+        an.apply_settings({"enabled": True, "source": "synthetic"})
+        assert wait_for(lambda: an._snapshot.active)
+        assert an.snapshot().active
+        now[0] += AudioAnalyzer.STALE_AFTER_S + 5.0  # no fresh block for a long time
+        assert an.snapshot() is SILENT
+    finally:
+        an.close()
+    assert not audio_threads() and an.snapshot() is SILENT
+
+
+def test_device_source_without_sounddevice_reports_clear_error():
+    def missing():
+        from chromaflow.audio import AudioUnavailable
+
+        raise AudioUnavailable("audio capture needs the optional 'sounddevice' package")
+
+    an = AudioAnalyzer(sounddevice_loader=missing)
+    try:
+        an.apply_settings({"enabled": True, "source": "device"})
+        assert wait_for(lambda: an.status()["state"] == "error")
+        st = an.status()
+        assert "sounddevice" in st["last_error"] and st["running"] is False
+        assert an.snapshot() is SILENT
+        devs = an.list_devices()
+        assert devs["available"] is False and devs["devices"] == [] and "sounddevice" in devs["error"]
+    finally:
+        an.close()
+    assert wait_for(lambda: not audio_threads())
+
+
+class FakeSD:
+    """Minimal stand-in for the sounddevice module."""
+
+    def __init__(self, devices):
+        self._devices = devices
+        self.default = types.SimpleNamespace(device=(0, None))
+        self.streams: list[FakeSD.InputStream] = []
+        sd = self
+
+        class InputStream:
+            def __init__(self, **kw):
+                self.kw = kw
+                self.started = self.closed = False
+                sd.streams.append(self)
+
+            def start(self):
+                self.started = True
+
+            def stop(self):
+                self.started = False
+
+            def close(self):
+                self.closed = True
+
+        self.InputStream = InputStream
+
+    def query_devices(self, device=None, kind=None):
+        if device is None:
+            return self._devices
+        if isinstance(device, int):
+            return self._devices[device]
+        for d in self._devices:
+            if device in d["name"]:
+                return d
+        raise ValueError("no such device")
+
+
+def test_device_source_no_capture_device_is_graceful():
+    sd = FakeSD([{"name": "HDMI out", "max_input_channels": 0, "default_samplerate": 48000.0}])
+    an = AudioAnalyzer(sounddevice_loader=lambda: sd)
+    try:
+        an.apply_settings({"enabled": True, "source": "device"})
+        assert wait_for(lambda: an.status()["state"] == "error")
+        assert "no audio capture device" in an.status()["last_error"]
+        assert an.list_devices() == {"available": True, "devices": [], "default": None, "error": None}
+        assert not sd.streams
+        an.apply_settings({"enabled": True, "source": "device", "device": "Missing"})
+    finally:
+        an.close()
+
+
+def test_errored_source_is_retried_only_on_explicit_apply():
+    sd = FakeSD([])
+    an = AudioAnalyzer(sounddevice_loader=lambda: sd)
+    cfg = {"enabled": True, "source": "device"}
+    try:
+        an.apply_settings(cfg)
+        assert wait_for(lambda: an.status()["state"] == "error")
+        sd._devices.append({"name": "Mic", "max_input_channels": 1, "default_samplerate": 44100.0})
+        an.apply_settings(cfg)  # passive re-application (engine revision change): no retry storm
+        time.sleep(0.2)
+        assert an.status()["state"] == "error" and not sd.streams
+        an.apply_settings(cfg, retry=True)  # explicit user action: try again, now succeeds
+        assert wait_for(lambda: sd.streams and sd.streams[0].started)
+        assert an.status()["last_error"] is None
+    finally:
+        an.close()
+    assert not audio_threads()
+
+
+def test_device_source_captures_through_callback_and_closes_stream():
+    sd = FakeSD([{"name": "Loopback", "max_input_channels": 2, "default_samplerate": 48000.0},
+                 {"name": "USB Mic", "max_input_channels": 1, "default_samplerate": 44100.0}])
+    an = AudioAnalyzer(sounddevice_loader=lambda: sd)
+    try:
+        assert [d["name"] for d in an.list_devices()["devices"]] == ["Loopback", "USB Mic"]
+        assert an.list_devices()["devices"][0]["default"] is True
+        an.apply_settings({"enabled": True, "source": "device", "device": "USB Mic"})
+        assert wait_for(lambda: sd.streams and sd.streams[0].started)
+        stream = sd.streams[0]
+        assert stream.kw["samplerate"] == 44100 and stream.kw["channels"] == 1
+        cb = stream.kw["callback"]
+        for i in range(40):
+            idx = np.arange(i * BLOCK, (i + 1) * BLOCK)
+            cb((0.5 * np.sin(2 * np.pi * 3500 * idx / 44100)).astype(np.float32)[:, None], BLOCK, None, None)
+        snap = an.snapshot()
+        assert snap.active and band_peak(snap) == "high_mid"
+        assert an.status()["device"] == "USB Mic" and an.status()["state"] == "running"
+    finally:
+        an.close()
+    assert sd.streams[0].closed and not audio_threads()
+
+
+def write_wav(path, samples, sr=SR, width=2, channels=2):
+    pcm = np.clip(samples, -1, 1)
+    if width == 2:
+        data = (pcm * 32767).astype("<i2").tobytes()
+    elif width == 3:
+        v = (pcm * 8388607).astype("<i4")
+        data = b"".join(int(x).to_bytes(4, "little", signed=True)[:3] for x in v.ravel())
+    else:
+        data = ((pcm * 127) + 128).astype(np.uint8).tobytes()
+    with wave.open(str(path), "wb") as w:
+        w.setnchannels(channels)
+        w.setsampwidth(width)
+        w.setframerate(sr)
+        w.writeframes(data)
+
+
+@pytest.mark.parametrize("width", [1, 2, 3])
+def test_file_source_streams_pcm_wav_and_loops(tmp_path, width):
+    path = tmp_path / "tone.wav"
+    idx = np.arange(SR // 2)
+    tone = 0.5 * np.sin(2 * np.pi * 80 * idx / SR)
+    write_wav(path, np.stack([tone, tone], axis=1), width=width)
+    an = AudioAnalyzer(threaded=False)
+    an.apply_settings({"enabled": True, "source": "file", "file_path": str(path), "file_loop": True})
+    assert an.status()["state"] == "running" and an.status()["device"] == "file:tone.wav"
+    snap = an.advance(1.2)  # longer than the 0.5 s file: loops seamlessly
+    assert band_peak(snap) == "bass" and snap.level > 0.5
+    # no loop: playback ends, the meters decay to zero and the state says so
+    an.apply_settings({"enabled": True, "source": "file", "file_path": str(path), "file_loop": False})
+    an.advance(0.4)
+    assert an._source.ended is False
+    snap = an.advance(2.0)
+    assert an._source.ended and snap.level < 0.05
+    an.close()
+
+
+def test_file_source_errors_are_clear(tmp_path):
+    an = AudioAnalyzer(threaded=False)
+    an.apply_settings({"enabled": True, "source": "file", "file_path": str(tmp_path / "nope.wav")})
+    st = an.status()
+    assert st["state"] == "error" and "not found" in st["last_error"] and an.snapshot() is SILENT
+    bad = tmp_path / "bad.wav"
+    bad.write_bytes(b"this is not audio")
+    an.apply_settings({"enabled": True, "source": "file", "file_path": str(bad)})
+    assert an.status()["state"] == "error" and "PCM WAV" in an.status()["last_error"]
+    empty = tmp_path / "empty.wav"
+    write_wav(empty, np.zeros((0, 2)))
+    an.apply_settings({"enabled": True, "source": "file", "file_path": str(empty)})
+    assert "no samples" in an.status()["last_error"]
+    an.apply_settings({"enabled": False})
+    assert an.status()["last_error"] is None and an.status()["state"] == "disabled"
+    an.apply_settings({"enabled": "garbage"})  # invalid settings never raise
+    assert "invalid audio settings" in an.status()["last_error"]
+
+
+def test_manual_analyzer_advance_matches_pure_core():
+    an = AudioAnalyzer(threaded=False)
+    an.apply_settings({"enabled": True, "source": "synthetic", "synthetic_pattern": "pulse",
+                       "synthetic_bpm": 120.0})
+    snap = an.advance(5.0)
+    assert snap.beat_count >= 7 and snap.bpm == pytest.approx(120.0, abs=5.0)
+    assert an.snapshot().seq == snap.seq
+    assert not audio_threads()
+
+
+def test_synthetic_test_override_expires_and_is_not_persisted():
+    now = [10.0]
+    an = AudioAnalyzer(clock=lambda: now[0], threaded=False)
+    an.apply_settings({"enabled": False})
+    an.start_synthetic_test(pattern="tone", tone_hz=1000.0, duration_s=5.0)
+    st = an.status(arrays=False)
+    assert st["enabled"] and st["persisted_enabled"] is False and st["test_override"]["remaining_s"] == 5.0
+    assert band_peak(an.advance(1.0)) == "mid"
+    now[0] += 6.0
+    assert an.snapshot() is SILENT  # override expired -> back to the persisted (disabled) settings
+    assert an.status()["test_override"] is None and not an.status()["enabled"]
+    an.start_synthetic_test(duration_s=30.0)
+    an.stop_synthetic_test()
+    assert an.snapshot() is SILENT
+
+
+# --------------------------------------------------------------------------- API
+
+
+@pytest.fixture
+def store(tmp_path):
+    s = Store(tmp_path / "test.db")
+    yield s
+    s.close()
+
+
+@pytest.fixture
+def client(store):
+    eng = Engine(store, send_enabled=False, audio=AudioAnalyzer(threaded=False))
+    app = create_app(store=store, engine=eng, start_loop=False, start_mqtt=False)
+    with TestClient(app) as c:
+        c.engine = eng
+        yield c
+
+
+def test_api_audio_settings_get_put_validation(client):
+    r = client.get("/api/audio/settings")
+    assert r.status_code == 200 and r.json()["enabled"] is False and r.json()["source"] == "synthetic"
+    r = client.put("/api/audio/settings", json={"gain": 2.0, "decay": 0.8})
+    assert r.status_code == 200 and r.json()["gain"] == 2.0 and r.json()["enabled"] is False
+    assert client.get("/api/audio/settings").json()["decay"] == 0.8
+    # partial updates merge; invalid ones are rejected without changing anything
+    assert client.put("/api/audio/settings", json={"gain": 99}).status_code == 400
+    assert client.put("/api/audio/settings", json={"nonsense": 1}).status_code == 400
+    assert client.put("/api/audio/settings", json={"source": "file", "enabled": True}).status_code == 400
+    assert client.get("/api/audio/settings").json()["gain"] == 2.0
+    # the general settings endpoint carries the nested audio block, and merges partial audio patches
+    s = client.get("/api/settings").json()
+    assert s["audio"]["gain"] == 2.0 and "password" in s["mqtt"]
+    assert client.put("/api/settings", json={"audio": {"sensitivity": 0.9}}).json()["audio"]["gain"] == 2.0
+    assert client.get("/api/audio/settings").json()["sensitivity"] == 0.9
+
+
+def test_api_audio_apply_live_status_and_synthetic_test(client):
+    st = client.get("/api/audio/status").json()
+    assert st["enabled"] is False and st["state"] == "disabled" and st["snapshot"]["level"] == 0.0
+    assert len(st["snapshot"]["spectrum"]) == SPECTRUM_BINS and len(st["snapshot"]["waveform"]) == 128
+    r = client.put("/api/audio/settings", json={"enabled": True, "source": "synthetic",
+                                                "synthetic_pattern": "tone", "synthetic_tone_hz": 1000})
+    assert r.json()["enabled"] is True
+    st = client.get("/api/audio/status").json()
+    assert st["enabled"] and st["state"] == "running" and st["source"] == "synthetic"
+    client.engine.audio.advance(2.0)  # manual analyzer in tests: drive deterministically
+    st = client.get("/api/audio/status").json()
+    assert st["snapshot"]["bands"]["mid"] > 0.7 and st["snapshot"]["level"] > 0.5
+    client.put("/api/audio/settings", json={"enabled": False})
+    assert client.get("/api/audio/status").json()["enabled"] is False
+    # temporary synthetic calibration signal: validated, not persisted, cancellable
+    assert client.post("/api/audio/synthetic", json={"bpm": 5}).status_code == 422
+    r = client.post("/api/audio/synthetic", json={"pattern": "pulse", "bpm": 100, "duration_s": 5})
+    assert r.status_code == 200 and r.json()["enabled"] and r.json()["test_override"]["remaining_s"] > 0
+    assert client.get("/api/audio/settings").json()["enabled"] is False
+    r = client.delete("/api/audio/synthetic")
+    assert r.json()["test_override"] is None and r.json()["enabled"] is False
+
+
+def test_api_audio_devices_without_hardware(client):
+    r = client.get("/api/audio/devices")
+    assert r.status_code == 200
+    body = r.json()
+    assert set(body) >= {"available", "devices", "error"}
+    assert isinstance(body["devices"], list)
+    if not body["available"]:
+        assert body["devices"] == [] and body["error"]
+
+
+def test_api_diagnostics_state_and_settings_expose_compact_audio_without_secrets(client):
+    client.put("/api/audio/settings", json={"enabled": True, "source": "synthetic"})
+    client.engine.audio.advance(1.0)
+    diag = client.get("/api/diagnostics").json()
+    assert diag["audio"]["enabled"] and "spectrum" not in diag["audio"]["snapshot"]
+    state = client.get("/api/engine/state").json()
+    au = state["audio"]
+    assert au["enabled"] and len(au["bands"]) == 5 and "spectrum" not in au
+    assert {"level", "beat", "bpm", "balance", "state", "last_error"} <= set(au)
+    assert "api_token" not in str(client.get("/api/audio/status").json())
+    ws_state = None
+    with client.websocket_connect("/ws/state") as ws:
+        ws_state = ws.receive_json()
+    assert ws_state["audio"]["enabled"] is True
+
+
+def test_api_requires_token_for_remote_clients(store):
+    store.set_settings({"api_token": "s3cret"})
+    eng = Engine(store, send_enabled=False, audio=AudioAnalyzer(threaded=False))
+    app = create_app(store=store, engine=eng, start_loop=False, start_mqtt=False)
+    with TestClient(app, client=("203.0.113.9", 5000)) as remote:
+        assert remote.get("/api/audio/status").status_code == 403
+        assert remote.put("/api/audio/settings", json={"enabled": True}).status_code == 403
+        ok = remote.get("/api/audio/status", headers={"X-API-Token": "s3cret"})
+        assert ok.status_code == 200 and "s3cret" not in ok.text
+
+
+# --------------------------------------------------------------------------- engine / preview wiring
+
+EFFECT = {"id": "fx-audio", "name": "Audio test", "coordinate_mode": "group", "loop_duration": 10.0,
+          "layers": [{"type": "audio_energy", "params": {"source": "level", "base": 0.0, "reactivity": 2.0},
+                      "palette": [{"pos": 0.0, "color": "#ffffff"}, {"pos": 1.0, "color": "#ffffff"}]}]}
+
+
+def make_room(store):
+    store.put("devices", {"id": "d1", "name": "Dev", "protocol": "ddp", "host": "127.0.0.1",
+                          "port": 4048, "pixel_count": 4, "output_enabled": False})
+    store.put("fixtures", {"id": "f1", "name": "Strip", "device_id": "d1", "profile": "pixel-rgb",
+                           "pixel_count": 4})
+    store.put("spaces", {"id": "room", "name": "Room", "width": 4, "height": 3, "depth": 4})
+    store.put("placements", {"id": "p1", "fixture_id": "f1", "space_id": "room", "position": [2, 2, 0.2],
+                             "geometry": {"type": "strip", "length": 3}})
+    store.put("groups", {"id": "g1", "name": "All", "members": [{"fixture_id": "f1"}]})
+    store.put("effects", EFFECT)
+    store.put("scenes", {"id": "s1", "name": "S", "assignments": [
+        {"group_id": "g1", "effect_id": "fx-audio", "priority": 0, "brightness": 1.0}]})
+
+
+def test_engine_ticks_and_previews_with_audio_disabled(store):
+    make_room(store)
+    eng = Engine(store, send_enabled=False, audio=AudioAnalyzer(threaded=False))
+    eng.activate_scene("s1")
+    for i in range(5):
+        eng.tick(eng.clock() + i * 0.05)
+    assert eng.frames_rendered >= 1 and eng.last_loop_error is None
+    assert float(eng.last_linear["f1"].max()) == 0.0  # silence + base 0 -> deterministic black
+    pre = eng.compositor.render_preview(store.get("scenes", "s1"), 1.0)
+    assert pre["fixtures"]["f1"] == [0, 0, 0]
+    iso = eng.compositor.render_effect_isolated(EFFECT, ["g1"], 0.0)
+    assert iso["fixtures"]["f1"] == [0, 0, 0]
+    assert eng.state()["audio"]["enabled"] is False
+    # an exploding analyzer must not break the render loop
+    eng.audio.snapshot = lambda now=None: (_ for _ in ()).throw(RuntimeError("boom"))  # type: ignore[method-assign]
+    eng.tick(eng.clock() + 1.0)
+    assert eng.last_loop_error is None
+
+
+def test_engine_shares_one_audio_snapshot_per_tick_and_effects_react(store):
+    make_room(store)
+    an = AudioAnalyzer(threaded=False)
+    eng = Engine(store, send_enabled=False, audio=an)
+    eng.activate_scene("s1")
+    store.set_settings({"audio": {"enabled": True, "source": "synthetic", "synthetic_pattern": "tone",
+                                  "synthetic_tone_hz": 500.0}})
+    eng.tick()  # picks up the changed settings and starts the (manual) analyzer
+    assert an.status()["state"] == "running"
+    an.advance(1.5)
+    seen = []
+    orig = eng.compositor.render_scene
+
+    def spy(scene, t, overrides=None, audio=None):
+        seen.append(audio)
+        return orig(scene, t, overrides, audio)
+
+    eng.compositor.render_scene = spy  # type: ignore[method-assign]
+    eng.tick(eng.clock() + 0.1)
+    assert len(seen) == 1 and seen[0] is not None and seen[0].level > 0.5
+    assert float(eng.last_linear["f1"].max()) > 0.2
+    # previews and live effects use the *current* snapshot without being handed one
+    pre = eng.compositor.render_preview(store.get("scenes", "s1"), 0.5)
+    assert max(pre["fixtures"]["f1"]) > 40
+    live = eng.compositor.render_live_effect(EFFECT, ["f1"], 0.5)
+    assert float(live["f1"].max()) > 0.2
+    # disabling audio returns the effects to their deterministic idle (black) state
+    store.set_settings({"audio": {"enabled": False}})
+    eng.tick(eng.clock() + 0.2)
+    assert float(eng.last_linear["f1"].max()) == 0.0
+
+
+def test_engine_loop_start_stop_closes_audio_without_leaks(store):
+    import asyncio
+
+    make_room(store)
+    store.set_settings({"audio": {"enabled": True, "source": "synthetic"}})
+
+    async def go():
+        an = AudioAnalyzer()
+        eng = Engine(store, send_enabled=False, audio=an)
+        eng.start_loop()
+        for _ in range(100):
+            await asyncio.sleep(0.02)
+            if an.snapshot().active:
+                break
+        assert an.snapshot().active and len(audio_threads()) == 1
+        await eng.stop_loop()
+        assert not audio_threads() and an.snapshot() is SILENT
+
+    asyncio.run(go())
+
+
+def test_app_lifespan_starts_enabled_audio_and_stops_it_on_shutdown(store):
+    store.set_settings({"audio": {"enabled": True, "source": "synthetic"}})
+    eng = Engine(store, send_enabled=False)
+    app = create_app(store=store, engine=eng, start_loop=False, start_mqtt=False)
+    with TestClient(app) as c:
+        assert wait_for(lambda: c.get("/api/audio/status").json()["state"] == "running")
+        assert len(audio_threads()) == 1
+    assert wait_for(lambda: not audio_threads())
+    assert eng.audio.snapshot() is SILENT
+
+
+def test_effect_render_accepts_audio_kwarg_and_default_is_silence():
+    coords = np.random.default_rng(0).random((20, 3))
+    eff = {"loop_duration": 10, "layers": [{"type": "audio_energy", "params": {}}]}
+    a = fx.render_effect(eff, coords, 1.0)
+    b = fx.render_effect(eff, coords, 1.0, None, SILENT)
+    c = fx.render_effect(eff, coords, 1.0, audio=None)
+    assert np.array_equal(a, b) and np.array_equal(a, c)
+    _, snaps = run_analysis("music", 3.0)
+    assert not np.array_equal(a, fx.render_effect(eff, coords, 1.0, audio=snaps[-1]))

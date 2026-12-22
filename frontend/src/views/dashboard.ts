@@ -3,6 +3,7 @@ import { activateScene, releaseOutputs, stopPlayback, toggleBlackout, togglePaus
 import { h, mount } from "../dom";
 import { activeLoopSeconds, averagePreview, liveTargetLabel, sceneGradient } from "../fxmeta";
 import { icon } from "../icons";
+import { BAND_KEYS, BAND_LABELS, audioStateInfo } from "./audio";
 import { errorMessage, store } from "../store";
 import {
   badge,
@@ -15,6 +16,7 @@ import {
   rgbCss,
   round,
   sectionHead,
+  statusPill,
   swatch,
   toast,
 } from "../ui";
@@ -134,11 +136,29 @@ export function renderDashboard(root: HTMLElement): () => void {
   );
   const playlistCard = card(sectionHead("Playlists", "Run a sequence of scenes on a timer"), playlistRow);
 
+  // Compact audio widget: reuses the engine state that is already pushed over the WebSocket (no extra polling).
+  const audioPill = h("span", { class: "audio-widget-pill" });
+  const audioHint = h("p", { class: "muted small audio-widget-hint" });
+  const audioBeat = h("span", { class: "beat-dot sm", "aria-hidden": "true" });
+  const audioBpm = h("span", { class: "mono small muted", text: "— BPM" });
+  const audioLevelFill = h("div", { class: "meter-fill" });
+  const audioBands = BAND_KEYS.map((k) => {
+    const fill = h("i", { class: "mini-band-fill" });
+    return { key: k, fill, el: h("div", { class: "mini-band", title: BAND_LABELS[k] }, fill, h("span", { class: "mini-band-label", text: BAND_LABELS[k].slice(0, 3) })) };
+  });
+  const audioCard = card(
+    sectionHead("Audio", "Input for audio-reactive effects", h("a", { class: "link small", href: "#/audio", text: "Open audio" })),
+    h("div", { class: "row-between" }, audioPill, h("div", { class: "row gap" }, audioBeat, audioBpm)),
+    h("div", { class: "meter-track slim", "aria-label": "Audio level", role: "meter" }, audioLevelFill),
+    h("div", { class: "mini-bands" }, ...audioBands.map((b) => b.el)),
+    audioHint,
+  );
+
   const layout = h(
     "div",
     { class: "view dashboard" },
     heroCard,
-    h("div", { class: "dash-grid" }, h("div", { class: "dash-main" }, scenesCard, previewCard), h("div", { class: "dash-side" }, sideCard, playlistCard)),
+    h("div", { class: "dash-grid" }, h("div", { class: "dash-main" }, scenesCard, previewCard), h("div", { class: "dash-side" }, sideCard, audioCard, playlistCard)),
   );
   mount(root, layout);
 
@@ -514,11 +534,32 @@ export function renderDashboard(root: HTMLElement): () => void {
     mount(previewContainer, rows);
   }
 
+  let beatTimer = 0;
+  function updateAudio(st: any) {
+    const a = st?.audio;
+    const info = audioStateInfo(a);
+    const live = !!a?.enabled && a?.state === "running";
+    mount(audioPill, statusPill(info.label, info.tone));
+    audioHint.textContent = info.detail || (a?.source ? `Source: ${a.source}` : "");
+    audioLevelFill.style.width = `${Math.round((live ? a.level ?? 0 : 0) * 100)}%`;
+    audioBands.forEach((b, i) => {
+      b.fill.style.height = `${Math.round((live ? a.bands?.[i] ?? 0 : 0) * 100)}%`;
+    });
+    audioBpm.textContent = live && a.bpm > 0 ? `${a.bpm.toFixed(0)} BPM` : "— BPM";
+    const beat = live && !!a.beat;
+    if (beat && !audioBeat.classList.contains("on")) {
+      audioBeat.classList.add("on");
+      window.clearTimeout(beatTimer);
+      beatTimer = window.setTimeout(() => audioBeat.classList.remove("on"), 160);
+    }
+  }
+
   function updateAll() {
     if (disposed) return;
     const st = store.engine;
     updateHero(st);
     updateSide(st);
+    updateAudio(st);
     buildScenes();
     buildPlaylists();
     updatePreview();
@@ -582,5 +623,6 @@ export function renderDashboard(root: HTMLElement): () => void {
     window.clearInterval(diagTimer);
     window.clearInterval(clockTimer);
     window.removeEventListener("keydown", onKeyDown);
+    window.clearTimeout(beatTimer);
   };
 }

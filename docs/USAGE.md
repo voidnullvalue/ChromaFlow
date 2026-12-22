@@ -24,6 +24,16 @@ Data lives in `~/.local/share/chromaflow/chromaflow.db` unless `--data-dir` or `
 7. **Output** — enable the device only after verifying host/port/patch. Each device card has a **guided setup wizard** (sliders icon): enable output for testing, calibrate channel order with red/green/blue single-pixel checks, light a selected pixel or fill, run a bounded start → end pixel walk to confirm wiring direction, then release the device. Device identify/test is also available from a placement's properties panel in Spaces. Test playback is bounded and exclusive with the active scene for its devices; it restores the scene buffer afterwards.
 8. **Diagnostics** — confirm per-device packet counters rise for the active scene and watch errors/skipped frames. A send success only proves kernel acceptance — check the physical fixtures.
 
+## Audio-reactive effects
+
+1. Open **Audio**. With no hardware, pick *Synthetic test signal* (Music pattern, 120 BPM) and switch **Audio analysis enabled** on — the meters, spectrum, beat dot and BPM should move immediately. *Test signal (10 s)* does the same temporarily without changing saved settings.
+2. For real sound choose **WAV file** (a PCM `.wav` path on the ChromaFlow host; loop optional) or **Capture device**. Capture needs the optional extra: `.venv/bin/pip install -e '.[audio]'` (installs `sounddevice`; on Linux also `libportaudio2`). To react to what a PC plays, select a loopback/monitor input (PipeWire/PulseAudio "Monitor of …", Windows "Stereo Mix"/WASAPI loopback). If the library or device is missing the view shows a clear error and everything else keeps working.
+3. Calibrate: **Input gain** and **Sensitivity** until quiet passages register but the noise floor stays at 0 %; **Decay** sets meter/band fall-off; **Beat sensitivity** raises or lowers the beat threshold (the beat dot should pulse on the kick, BPM should settle); **Level offset** shifts all meters; **Automatic gain** lifts quiet sources. Press **Save & apply** (changes apply live; the enable switch applies immediately).
+4. In **Effects**, use the **Audio** family filter or the AUDIO badge to find reactive effects/presets (Bass Cathedral, Spectrum Wall, Beat Riot, Stereo Horizon, VU Pillars, Onset Sparks, Pitch Aurora, Waterfall Room, …). Each audio layer has an `origin` and/or `axis`/`layout`: place the origin where the "speaker" should be (e.g. `[0.5, 0, 0.5]` = floor centre, with the effect's coordinate mode set to *world* so it is in room terms), choose which axis carries frequency or level, and tune *Reactivity* and *Idle glow*. Without audio, effects render their idle state (so scenes never go black). Previews and live playback both use the current analysis.
+5. Kinetic effects (melt, twirl, scroll, wobble, bounce, crawler, strobe, fade, pulse, glitch) need no audio; strobe/pulse/glitch can lock to the beat via `sync`/`trigger`. **Strobe and glitch flash — keep rates low around people sensitive to flashing lights.**
+
+Audio is process-wide, not per scene. It is disabled by default, and a failing audio source never interrupts output.
+
 ## Playback safety
 
 - Output is sent only for devices that are both output-enabled and targeted by the active scene (or a test override).
@@ -32,6 +42,10 @@ Data lives in `~/.local/share/chromaflow/chromaflow.db` unless `--data-dir` or `
 - MQTT is optional and control-plane only. Retained command messages are ignored on subscribe/reconnect so a restart never activates anything unexpectedly. Supported commands: `scene/set` (id or `off`), `playlist/set`, `brightness/set` 0–100, `pause/set`, `blackout/set`, `release/set`, and live effect parameters: `effect/param/set` with JSON `{"assignment":0,"layer":0,"param":"cycle_seconds","value":12}` (`value:null` clears that override; payload `clear` clears all) and `effect/param/clear`. Overrides apply at runtime to the active scene only, are validated against the generator schema, and are cleared on scene change.
 - Remote binding requires an API token (`--api-token`, `CHROMAFLOW_API_TOKEN`, or stored via localhost settings / Automation → Backup & config). Use `--trust-lan` for automatic LAN/Tailscale login without a token prompt while still requiring the token for public clients. The browser UI stores any entered token locally, sends `X-API-Token` on REST requests and `?token=` on WebSockets, and prompts on HTTP 401/403. Never expose unauthenticated access to the public internet.
 - Deployment examples: `deploy/chromaflow.service` (systemd, dedicated user) and `Dockerfile` + `docker-compose.yml` (host networking for mDNS/multicast; set `CHROMAFLOW_API_TOKEN` when binding `0.0.0.0`).
+
+## Not supported / deliberate differences from LedFx
+
+ChromaFlow sends only **DDP and E1.31/sACN**. Hue, Nanoleaf, Govee, Twinkly, LIFX, Art-Net, OpenRGB, Adalight/serial and Home-Assistant-native lights are not integrated (use a WLED/sACN bridge, or keep LedFx for them). GIF/image/video/text/webcam effects, per-virtual blur/mirror filters, LedFx plugins, Spotify integration and LedFx API compatibility are not implemented, and effects are stateless (no persistent simulations). Audio analysis is ChromaFlow's own NumPy implementation: beat/BPM quality is good on clear rhythmic material and weaker on dense or ambient audio; live capture has been verified only through a mocked `sounddevice` in tests, not on real audio hardware. The full parity matrix is in the README.
 
 ## LedFx import
 
@@ -55,6 +69,7 @@ The UI uses the same REST/WebSocket API under `/api/...`. Highlights:
 - Config: GET `/api/export`, POST `/api/import`, GET `/api/backup`, POST `/api/restore`
 - Discovery/import: POST `/api/discover/wled`, POST `/api/import/ledfx` (dry-run/apply)
 - Settings and status: GET/PUT `/api/settings`, GET `/api/status`, POST `/api/diagnostics/refresh`
+- Audio: GET/PUT `/api/audio/settings`, GET `/api/audio/status` (full snapshot incl. spectrum/waveform; the UI polls it every 200 ms only while the Audio view is open), GET `/api/audio/devices`, POST/DELETE `/api/audio/synthetic` (temporary test signal). `/api/engine/state`, `/ws/state` and `/api/diagnostics` carry a compact `audio` block (level, bands, beat, BPM, balance, state, last_error).
 - WebSocket `/ws` streams live engine state.
 
 Detailed request/response schemas are described by OpenAPI at `/openapi.json` and `/docs` when the server is running.

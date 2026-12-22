@@ -19,6 +19,7 @@ from typing import Any
 
 import numpy as np
 
+from .audio import SILENT, AudioSnapshot
 from .models import ValidationError
 
 # --------------------------------------------------------------------------- color
@@ -121,6 +122,11 @@ PALETTES: dict[str, dict[str, Any]] = {
                                              (1.0, "#ff3b3b")])},
     "lava": {"name": "Lava", "stops": _p([(0.0, "#1a0000"), (0.3, "#8a0f00"), (0.55, "#ff3c00"),
                                            (0.8, "#ff9a00"), (1.0, "#fff0b0")])},
+    "vu": {"name": "VU Meter", "stops": _p([(0.0, "#00c853"), (0.55, "#b2ff2e"), (0.72, "#ffe81a"),
+                                             (0.88, "#ff8a00"), (1.0, "#ff1744")])},
+    "spectrum": {"name": "Spectrum", "stops": _p([(0.0, "#ff2a55"), (0.2, "#ff9f1a"), (0.4, "#ffe81a"),
+                                                   (0.6, "#2bff88"), (0.8, "#1ab8ff"),
+                                                   (1.0, "#b04dff")])},
     "gold": {"name": "Gold", "stops": _p([(0.0, "#1a0e00"), (0.4, "#a86b00"), (0.75, "#ffc83d"),
                                           (1.0, "#fff6d6")])},
 }
@@ -283,6 +289,9 @@ class Ctx:
     t: float
     p: dict[str, Any]
     palette: list[dict[str, Any]]
+    # Immutable audio analysis shared by every layer of a frame. Defaults to deterministic
+    # silence (zero levels, no beat) so non-audio callers and tests need not supply it.
+    audio: AudioSnapshot = SILENT
 
 
 @dataclass
@@ -294,6 +303,7 @@ class Generator:
     fn: Callable[[Ctx], np.ndarray]
     palette_default: str | None = None
     keyframe_params: tuple[str, ...] = ()
+    audio: bool = False  # reacts to the audio snapshot (shown with an AUDIO badge in the GUI)
 
 
 # --------------------------------------------------------------------------- generators
@@ -1612,6 +1622,10 @@ _register(Generator(
 # Fix palette defaults referencing non-existent names.
 GENERATORS["radial_pulse"].palette_default = "aurora"
 
+# Audio-reactive and kinetic generator families register themselves into GENERATORS. They are
+# imported here (after the shared helpers and the registry exist) to avoid a circular import.
+from . import effects_audio, effects_kinetic  # noqa: E402,F401
+
 BLEND_MODES = [
     {"value": "normal", "label": "Normal (replace)"},
     {"value": "add", "label": "Add"},
@@ -1690,13 +1704,12 @@ def validate_params(gen_type: str, params: dict[str, Any] | None) -> dict[str, A
     for name, spec in specs.items():
         out[name] = _coerce_param(spec, params.get(name, spec["default"]), name)
     # Prohibited combinations
-    if gen_type in ("wave", "wipe", "chase", "meteors", "rain", "silk") and (
-            out.get("direction") == "custom"):
+    if "custom_dir" in specs and out.get("direction") == "custom":
         v = out.get("custom_dir")
         if not v or (abs(v[0]) + abs(v[1]) + abs(v[2])) <= 1e-9:
             raise ValidationError("custom_dir must be a non-zero vector when direction is custom")
-    if gen_type in ("wave", "wipe") and out.get("direction") != "custom":
-        pass
+    if "axis" in specs and "up" in specs and out["axis"] == out["up"]:
+        raise ValidationError(f"{gen_type}: axis and up must be different axes")
     return out
 
 
@@ -1754,6 +1767,7 @@ def generator_catalog() -> list[dict[str, Any]]:
             "params": gen.params,
             "palette_default": gen.palette_default,
             "keyframe_params": list(gen.keyframe_params or ()),
+            "audio": bool(gen.audio),
         })
     return out
 
@@ -1824,8 +1838,14 @@ def _blend(acc: np.ndarray, layer: np.ndarray, mode: str, opacity: float) -> np.
 
 
 def render_effect(effect: dict[str, Any], coords: np.ndarray, t: float,
-                  overrides: dict[str, dict[str, float]] | None = None) -> np.ndarray:
-    """Render an effect to linear RGB (N,3) at time t for normalized coords (N,3)."""
+                  overrides: dict[str, dict[str, float]] | None = None,
+                  audio: AudioSnapshot | None = None) -> np.ndarray:
+    """Render an effect to linear RGB (N,3) at time t for normalized coords (N,3).
+
+    ``audio`` is the frame's shared analysis snapshot; ``None`` means silence, so audio-reactive
+    generators render their deterministic idle state.
+    """
+    audio = audio if audio is not None else SILENT
     coords = np.asarray(coords, dtype=float)
     if coords.ndim != 2 or coords.shape[1] != 3:
         raise ValidationError("coords must be Nx3")
@@ -1870,7 +1890,7 @@ def render_effect(effect: dict[str, Any], coords: np.ndarray, t: float,
                 palette = default_palette("white")
         if not palette:
             raise ValidationError("palette must contain at least one color stop")
-        ctx = Ctx(coords=coords, t=float(t), p=params, palette=palette)
+        ctx = Ctx(coords=coords, t=float(t), p=params, palette=palette, audio=audio)
         layer_rgb = np.clip(gen.fn(ctx), 0.0, 1.0)
         acc = _blend(acc, layer_rgb, layer.get("blend_mode", "normal"), float(layer.get("opacity", 1.0)))
         acc = np.clip(acc, 0.0, 1.0)
@@ -2323,6 +2343,215 @@ def preset_effects() -> list[dict[str, Any]]:
         },
     ]
     presets.extend(new_presets)
+    presets.extend(_audio_kinetic_presets())
     for e in presets:
         validate_effect(e)
     return presets
+
+
+def _audio_kinetic_presets() -> list[dict[str, Any]]:
+    """Audio-reactive + kinetic showcases. Each renders a lit idle state without audio."""
+    return [
+        {
+            "id": "preset-bass-cathedral", "name": "Bass Cathedral",
+            "description": "Audio-reactive. Bass blooms up from the floor centre like organ pipes while beat "
+                           "rings roll outward through the room and a spectrum ring crowns the ceiling. "
+                           "Idles as a slow violet glow. 24 s loop.",
+            "coordinate_mode": "world", "loop_duration": 24.0,
+            "layers": [
+                _layer("solid", color="#0b0420"),
+                _layer("audio_energy", "nebula", blend="add", source="bass", origin=[0.5, 0.0, 0.5],
+                       radius=1.3, softness=0.7, beat_boost=0.4, reactivity=1.6, base=0.16,
+                       palette_span=1.0, palette_offset=0.15,
+                       keyframes={"radius": _kf((0, 1.1), (12, 1.5), (24, 1.1))}),
+                _layer("bass_ripple", "neon", blend="screen", opacity=0.9, origin=[0.5, 0.1, 0.5],
+                       radius=1.1, speed=0.8, width=0.1, rings=3, life=1.5, bass_gain=0.8, base=0.06),
+                _layer("spectrum_bars", "spectrum", blend="add", opacity=0.45, layout="ring", plane="xz",
+                       origin=[0.5, 0.5, 0.5], radius=0.55, bars=32, gap=0.15, stub=0.1, base=0.0),
+            ],
+        },
+        {
+            "id": "preset-spectrum-wall", "name": "Spectrum Wall",
+            "description": "Audio-reactive. A full-wall spectrum analyzer - frequency left to right, height "
+                           "up the wall - over a scrolling spectrogram waterfall. 20 s loop.",
+            "coordinate_mode": "group", "loop_duration": 20.0,
+            "layers": [
+                _layer("eq2d", "ice", mode="waterfall", axis="x", up="y", flow="up", history_s=2.5,
+                       reactivity=1.5, contrast=1.0, base=0.06),
+                _layer("spectrum_bars", "spectrum", blend="add", axis="x", up="y", bars=32, gap=0.18,
+                       stub=0.08, reactivity=1.3, base=0.0,
+                       keyframes={"gap": _kf((0, 0.12), (10, 0.3), (20, 0.12))}),
+                _layer("breathe", "white", blend="multiply", opacity=0.3, period=4.0, min_brightness=0.7,
+                       max_brightness=1.0, phase=0.0, axis="none", palette_span=0.0, palette_offset=0.0,
+                       palette_cycle_seconds=0.0),
+            ],
+        },
+        {
+            "id": "preset-beat-riot", "name": "Beat Riot",
+            "description": "Audio-reactive. Every beat fires a sweeping strobe, a colour-stepping pulse, "
+                           "expanding rings and a burst of sparks. Free-running pulse keeps it alive in "
+                           "silence. Contains strobing; use with care. 16 s loop.",
+            "coordinate_mode": "group", "loop_duration": 16.0,
+            "layers": [
+                _layer("pulse", "party", sync="beat", shape="decay", period=0.6, floor=0.06, spread=0.5,
+                       color_step=0.17, palette_span=0.3),
+                _layer("bass_ripple", "laser", blend="add", opacity=0.8, origin=[0.5, 0.5, 0.5], radius=1.0,
+                       speed=1.1, width=0.08, rings=4, life=1.0, bass_gain=1.0, base=0.0),
+                _layer("onset_sparks", "party", blend="add", opacity=0.9, sparks=18, speed=2.0, size=0.06,
+                       life=0.9, flash=0.15, base=0.12, seed=4),
+                _layer("strobe", "white", blend="add", opacity=0.35, sync="beat", beat_decay=0.08,
+                       spread=1.0, intensity=0.9, base=0.0),
+            ],
+        },
+        {
+            "id": "preset-stereo-horizon", "name": "Stereo Horizon",
+            "description": "Audio-reactive. A dusk horizon whose left and right edges glow with each "
+                           "channel, a balance marker slides between them and sound ripples out across "
+                           "the room. 30 s loop.",
+            "coordinate_mode": "world", "loop_duration": 30.0,
+            "layers": [
+                _layer("gradient", "midnight", axis="y", reverse=True, center=[0.5, 0.5, 0.5]),
+                _layer("stereo_field", "candy", blend="add", axis="x", spread=0.5, marker=0.9,
+                       reactivity=1.4, base=0.14, palette_span=1.0),
+                _layer("audio_wave", "aurora", blend="screen", opacity=0.55, propagation="axis", axis="x",
+                       origin=[0.5, 0.5, 0.5], radius=0.7, speed=0.9, cycles=2.0, drift=0.2,
+                       reactivity=1.2, base=0.05,
+                       keyframes={"cycles": _kf((0, 1.5), (15, 3.0), (30, 1.5))}),
+            ],
+        },
+        {
+            "id": "preset-vu-pillars", "name": "VU Pillars",
+            "description": "Audio-reactive. Frequency bands spread along the room as pillars; each pillar "
+                           "is filled floor-to-ceiling like an LED VU meter with a peak-hold marker. "
+                           "20 s loop.",
+            "coordinate_mode": "group", "loop_duration": 20.0,
+            "layers": [
+                _layer("audio_power", "spectrum", layout="axis", axis="x", reverse=False, spread=0.6,
+                       contrast=1.0, reactivity=1.4, base=0.4),
+                _layer("vu_meter", "vu", blend="multiply", source="level", axis="y", segments=18,
+                       segment_gap=0.25, softness=0.05, peak_marker=True, track=0.5, reactivity=1.3),
+                _layer("vu_meter", "vu", blend="add", opacity=0.45, source="bass", axis="y", mirror=True,
+                       center=0.5, segments=0, softness=0.08, peak_marker=False, track=0.0, reactivity=1.2),
+            ],
+        },
+        {
+            "id": "preset-onset-sparks", "name": "Onset Sparks",
+            "description": "Audio-reactive. Each detected onset throws a shower of sparks from the middle "
+                           "of the room in party colours, with a gold second shower and a soft beat pulse. "
+                           "Twinkles gently when silent. 20 s loop.",
+            "coordinate_mode": "group", "loop_duration": 20.0,
+            "layers": [
+                _layer("solid", color="#07040f"),
+                _layer("onset_sparks", "party", blend="add", sparks=16, speed=1.5, size=0.07, life=1.1,
+                       scatter=0.2, gravity=0.3, flash=0.18, base=0.16, seed=2),
+                _layer("onset_sparks", "gold", blend="add", opacity=0.7, origin=[0.5, 0.0, 0.5], sparks=10,
+                       speed=2.1, size=0.05, life=1.3, scatter=0.5, gravity=0.6, flash=0.0, base=0.0, seed=7),
+                _layer("pulse", "aurora", blend="screen", opacity=0.25, sync="beat", shape="decay",
+                       period=0.8, floor=0.0, spread=0.6, color_step=0.1, palette_span=0.5),
+            ],
+        },
+        {
+            "id": "preset-neon-melt", "name": "Neon Melt",
+            "description": "Kinetic. Neon paint drips down every surface at ragged speeds over a drifting "
+                           "noise wash, with a slow colour pulse rolling through the room. 30 s loop.",
+            "coordinate_mode": "group", "loop_duration": 30.0,
+            "layers": [
+                _layer("scroll", "nebula", mode="noise", direction="up", speed=0.08, scale=1.8, contrast=1.8, seed=3),
+                _layer("melt", "neon", blend="add", axis="y", columns=18, bands=2.0, speed=0.22,
+                       viscosity=0.6, sharpness=2.4, base=0.03, palette_span=1.0,
+                       keyframes={"speed": _kf((0, 0.15), (15, 0.35), (30, 0.15))}),
+                _layer("pulse", "candy", blend="soft_light", opacity=0.4, shape="sine", period=6.0,
+                       floor=0.3, spread=0.8, color_step=0.0, palette_span=0.5),
+            ],
+        },
+        {
+            "id": "preset-twirl-tunnel", "name": "Twirl Tunnel",
+            "description": "Kinetic with an audio bloom. A rainbow spiral twists down the room's Z axis "
+                           "through a wobbling ring tunnel while loud passages bloom from the centre. "
+                           "30 s loop.",
+            "coordinate_mode": "group", "loop_duration": 30.0,
+            "layers": [
+                _layer("twirl", "rainbow", axis="z", center=[0.5, 0.5, 0.5], arms=3, twist=4.0, pitch=1.5,
+                       speed=0.18, sharpness=1.4, contrast=0.8, falloff=0.3, radius=1.0, palette_span=1.0,
+                       keyframes={"twist": _kf((0, 2.5), (15, 6.0), (30, 2.5))}),
+                _layer("wobble", "neon", blend="overlay", opacity=0.55, pattern="rings", center=[0.5, 0.5, 0.5],
+                       count=5.0, amplitude=0.1, frequency=1.6, speed=0.5, sharpness=1.5, base=0.1),
+                _layer("audio_energy", "aurora", blend="screen", opacity=0.6, source="level",
+                       origin=[0.5, 0.5, 0.5], radius=0.8, reactivity=1.4, beat_boost=0.4, base=0.0),
+            ],
+        },
+        {
+            "id": "preset-wobble-room", "name": "Wobble Room",
+            "description": "Kinetic. Jelly-like stripes and rings wobble through all three axes with "
+                           "orbiting, smeared light blobs gliding over the top. 40 s loop.",
+            "coordinate_mode": "group", "loop_duration": 40.0,
+            "layers": [
+                _layer("wobble", "ocean", pattern="stripes", axis="x", count=4.0, amplitude=0.14,
+                       frequency=1.4, speed=0.35, sharpness=1.5, base=0.05,
+                       keyframes={"amplitude": _kf((0, 0.08), (20, 0.22), (40, 0.08))}),
+                _layer("wobble", "aurora", blend="screen", opacity=0.5, pattern="grid", count=3.0,
+                       amplitude=0.1, frequency=2.2, speed=-0.3, sharpness=2.0, base=0.0),
+                _layer("fade", "sunset", blend="add", opacity=0.7, orbiters=3, orbit=0.38, speed=0.12,
+                       size=0.16, trail=1.8, decay=0.8, fade_seconds=20.0, base=0.0, seed=5),
+            ],
+        },
+        {
+            "id": "preset-glitch-storm", "name": "Glitch Storm",
+            "description": "Kinetic with beat triggers. A scrolling laser palette is shredded into jumping, "
+                           "blacked-out and static-filled blocks - on a timer when silent, on every beat "
+                           "when music plays - with storm lightning. Contains flashing. 24 s loop.",
+            "coordinate_mode": "group", "loop_duration": 24.0,
+            "layers": [
+                _layer("glitch", "laser", axis="x", trigger="time", blocks=18, rate=7.0, amount=0.5,
+                       density=0.4, shift=0.7, noise=0.5, base_speed=0.06, span=1.0, seed=3,
+                       keyframes={"density": _kf((0, 0.25), (12, 0.6), (24, 0.25))}),
+                _layer("glitch", "neon", blend="add", opacity=0.55, axis="y", trigger="beat", blocks=12,
+                       rate=14.0, burst_len=0.3, density=0.5, shift=0.9, noise=0.6, base_speed=0.0,
+                       span=0.5, seed=9),
+                _layer("lightning", "storm", blend="screen", opacity=0.3, rate=0.3, decay=0.1, radius=0.35,
+                       base=0.0, amplitude=1.0, seed=2),
+            ],
+        },
+        {
+            "id": "preset-pitch-aurora", "name": "Pitch Aurora",
+            "description": "Audio-reactive. Aurora curtains drift overhead while a pitch tracker paints "
+                           "the dominant note's colour and harmonics along the room, with the stereo "
+                           "image tinting each side. 40 s loop.",
+            "coordinate_mode": "group", "loop_duration": 40.0,
+            "layers": [
+                _layer("aurora_curtains", "aurora", curtains=3, altitude=0.62, thickness=0.3, fold=2.0,
+                       ripple=0.6, rays=9.0, speed=0.18, seed=6, opacity=0.8),
+                _layer("audio_pitch", "rainbow", blend="add", axis="x", color_mode="pitch_class", width=0.07,
+                       harmonics=3, reactivity=1.8, base=0.1, palette_span=1.0),
+                _layer("stereo_field", "ice", blend="screen", opacity=0.35, axis="x", spread=0.4, marker=0.4,
+                       reactivity=1.2, base=0.05),
+            ],
+        },
+        {
+            "id": "preset-crawler-highway", "name": "Crawler Highway",
+            "description": "Kinetic with a beat-lit road. Light packets crawl and ping-pong along the "
+                           "room in lanes with long tails, bouncing packets ricochet in 3D and the road "
+                           "markings scroll underneath. 30 s loop.",
+            "coordinate_mode": "group", "loop_duration": 30.0,
+            "layers": [
+                _layer("scroll", "midnight", mode="bands", direction="right", speed=0.25, repeat=6.0,
+                       duty=0.35, softness=0.1, base=0.12, palette_offset=0.2),
+                _layer("crawler", "laser", blend="add", direction="right", heads=6, speed=0.28, variation=0.4,
+                       tail=0.2, head_size=0.02, loop="wrap", alternate=True, lane_width=0.5, base=0.0, seed=4),
+                _layer("bounce", "candy", blend="add", opacity=0.6, mode="room", balls=3, speed=0.5,
+                       size=0.12, trail=0.5, trail_steps=6, trail_decay=0.6, base=0.0, seed=8),
+            ],
+        },
+        {
+            "id": "preset-waterfall-room", "name": "Waterfall Room",
+            "description": "Audio-reactive. The spectrogram waterfall flows away along the room's depth "
+                           "axis (frequency on X) under bass-driven rings from the floor. 30 s loop.",
+            "coordinate_mode": "group", "loop_duration": 30.0,
+            "layers": [
+                _layer("eq2d", "spectrum", mode="waterfall", axis="x", up="z", flow="up", history_s=2.8,
+                       reactivity=1.5, contrast=0.9, base=0.14),
+                _layer("bass_ripple", "ice", blend="screen", opacity=0.6, origin=[0.5, 0.0, 0.5], radius=1.0,
+                       speed=0.9, width=0.1, rings=3, life=1.3, bass_gain=0.6, base=0.0),
+            ],
+        },
+    ]

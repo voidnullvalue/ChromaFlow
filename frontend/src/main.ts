@@ -11,6 +11,7 @@ import { renderDashboard } from "./views/dashboard";
 import { renderDevices } from "./views/devices";
 import { renderSpaces } from "./views/spaces";
 import { renderGroups } from "./views/groups";
+import { renderAudio } from "./views/audio";
 import { renderEffects } from "./views/effects";
 import { renderScenes } from "./views/scenes";
 import { renderAutomation } from "./views/automation";
@@ -31,6 +32,7 @@ const ROUTES: Route[] = [
   { id: "devices", section: "Control", label: "Devices", icon: "devices", desc: "Endpoints, fixtures, patching and discovery", render: renderDevices },
   { id: "spaces", section: "Control", label: "Spaces", icon: "spaces", desc: "3D rooms, fixtures and spatial geometry", render: renderSpaces },
   { id: "groups", section: "Control", label: "Groups", icon: "groups", desc: "Reusable fixture and pixel selections", render: renderGroups },
+  { id: "audio", section: "Control", label: "Audio", icon: "audio", desc: "Audio input, analysis settings and live meters for audio-reactive effects", render: renderAudio },
   { id: "effects", section: "Create", label: "Effects", icon: "effects", desc: "Layered spatial effect designer", render: renderEffects },
   { id: "scenes", section: "Create", label: "Scenes", icon: "scenes", desc: "Group assignments, priorities and transitions", render: renderScenes },
   { id: "automation", section: "System", label: "Automation", icon: "automation", desc: "Playlists, schedules, MQTT, engine settings, backup", render: renderAutomation },

@@ -13,6 +13,7 @@ Deterministic rules:
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -20,6 +21,7 @@ import numpy as np
 
 from . import effects as fx
 from . import geometry as geo
+from .audio import SILENT, AudioSnapshot
 from .models import PROFILES
 
 BPP = {"RGB": 3, "RGBW": 4}
@@ -46,10 +48,24 @@ class AssignmentTargets:
 
 
 class Compositor:
-    def __init__(self, store):
+    def __init__(self, store, audio_provider: Callable[[], AudioSnapshot] | None = None):
         self.store = store
+        # Supplies the current audio snapshot when a caller does not pass one explicitly
+        # (previews, ad-hoc renders). ``None`` means "no audio": effects see deterministic silence.
+        self.audio_provider = audio_provider
         self._cache: dict[tuple, Any] = {}
         self._cache_revision = -1
+
+    def current_audio(self, audio: AudioSnapshot | None = None) -> AudioSnapshot:
+        """Explicit snapshot wins; otherwise ask the provider; otherwise deterministic silence."""
+        if audio is not None:
+            return audio
+        if self.audio_provider is not None:
+            try:
+                return self.audio_provider()
+            except Exception:  # noqa: BLE001 - audio must never break rendering
+                return SILENT
+        return SILENT
 
     # ------------------------------------------------------------------ geometry helpers
 
@@ -235,14 +251,15 @@ class Compositor:
     # ------------------------------------------------------------------ render
 
     def render_effect_for_targets(self, target: AssignmentTargets, t: float,
-                                  overrides: dict[str, dict[str, float]] | None = None
+                                  overrides: dict[str, dict[str, float]] | None = None,
+                                  audio: AudioSnapshot | None = None
                                   ) -> dict[str, tuple[np.ndarray, np.ndarray]]:
         """Evaluate an assignment's effect and return linear colors per fixture."""
         out: dict[str, tuple[np.ndarray, np.ndarray]] = {}
         if not target.targets:
             return out
         coords = np.concatenate([t.coords for t in target.targets if t.coords is not None], axis=0)
-        colors = fx.render_effect(target.effect, coords, t, overrides)
+        colors = fx.render_effect(target.effect, coords, t, overrides, audio=self.current_audio(audio))
         offset = 0
         for tgt in target.targets:
             k = len(tgt.coords)
@@ -256,7 +273,8 @@ class Compositor:
         return out
 
     def render_scene(self, scene: dict[str, Any], t: float,
-                     overrides_by_assignment: dict[int, dict[str, dict[str, float]]] | None = None
+                     overrides_by_assignment: dict[int, dict[str, dict[str, float]]] | None = None,
+                     audio: AudioSnapshot | None = None
                      ) -> dict[str, np.ndarray]:
         """Render a full scene at time t. Returns fixture_id -> linear colors (N,3).
 
@@ -268,6 +286,7 @@ class Compositor:
         spaces = snap["spaces"]
         groups = snap["groups"]
         effects = snap["effects"]
+        audio = self.current_audio(audio)  # one snapshot shared by every assignment
 
         assignments = list(enumerate(scene.get("assignments", [])))
         # Stable sort by priority ascending (list order preserved for equal priorities).
@@ -282,7 +301,7 @@ class Compositor:
             overrides = None
             if overrides_by_assignment and original_index in overrides_by_assignment:
                 overrides = overrides_by_assignment[original_index]
-            rendered = self.render_effect_for_targets(built, t, overrides)
+            rendered = self.render_effect_for_targets(built, t, overrides, audio)
             brightness = float(assignment.get("brightness", 1.0))
             for fid, (wire_idx, cols) in rendered.items():
                 fixture = fixtures[fid]
@@ -293,8 +312,8 @@ class Compositor:
                 buf[wire_idx] = np.clip(cols * brightness, 0.0, 1.0)
         return colors_by_fixture
 
-    def render_live_effect(self, effect: dict[str, Any], fixture_ids: list[str] | None, t: float
-                           ) -> dict[str, np.ndarray]:
+    def render_live_effect(self, effect: dict[str, Any], fixture_ids: list[str] | None, t: float,
+                           audio: AudioSnapshot | None = None) -> dict[str, np.ndarray]:
         """Render an ad-hoc effect for a set of fixtures (or all placed fixtures) live."""
         snap = self.store.view()
         fixtures = snap["fixtures"]
@@ -312,7 +331,7 @@ class Compositor:
             {"group_id": "__live__", "effect_id": "__live_effect__", "priority": 0, "brightness": 1.0},
             0, fixtures, placements, spaces, {"__live__": group}, {"__live_effect__": effect},
         )
-        rendered = self.render_effect_for_targets(built, t)
+        rendered = self.render_effect_for_targets(built, t, None, audio)
         colors: dict[str, np.ndarray] = {}
         for fid, (wire_idx, cols) in rendered.items():
             fixture = fixtures[fid]
@@ -406,9 +425,10 @@ class Compositor:
         return out
 
     def render_preview(self, scene: dict[str, Any], t: float,
-                       master_brightness: float = 1.0) -> dict[str, Any]:
+                       master_brightness: float = 1.0,
+                       audio: AudioSnapshot | None = None) -> dict[str, Any]:
         """Preview render that never touches transport/engine state or devices."""
-        colors = self.render_scene(scene, t)
+        colors = self.render_scene(scene, t, None, audio)
         b = float(master_brightness) * float(scene.get("master_brightness", 1.0))
         return {
             "t": float(t),
@@ -419,7 +439,7 @@ class Compositor:
     # ------------------------------------------------------------------ effect preview
 
     def render_effect_isolated(self, effect: dict[str, Any], group_ids: list[str] | None,
-                               t: float = 0.0) -> dict[str, Any]:
+                               t: float = 0.0, audio: AudioSnapshot | None = None) -> dict[str, Any]:
         """Render one effect against a group (or all fixtures) without a scene."""
         snap = self.store.view()
         groups = snap["groups"]
@@ -428,10 +448,11 @@ class Compositor:
         else:
             members = [{"id": "__all__", "members": [{"fixture_id": f["id"]} for f in snap["fixtures"].values()]}]
         # The draft is always rendered inline; it never needs to exist in the store.
-        return self._render_inline(effect, members, t)
+        return self._render_inline(effect, members, t, audio)
 
-    def _render_inline(self, effect: dict[str, Any], groups: list[dict[str, Any]], t: float
-                       ) -> dict[str, Any]:
+    def _render_inline(self, effect: dict[str, Any], groups: list[dict[str, Any]], t: float,
+                       audio: AudioSnapshot | None = None) -> dict[str, Any]:
+        audio = self.current_audio(audio)
         snap = self.store.view()
         fixtures = snap["fixtures"]
         placements = self.geometry_map()
@@ -442,7 +463,7 @@ class Compositor:
                 {"group_id": group["id"], "effect_id": "__draft__", "priority": 0, "brightness": 1.0},
                 0, fixtures, placements, spaces, {group["id"]: group}, {"__draft__": effect},
             )
-            rendered = self.render_effect_for_targets(built, t)
+            rendered = self.render_effect_for_targets(built, t, None, audio)
             for fid, (wire_idx, cols) in rendered.items():
                 fixture = fixtures[fid]
                 buf = colors_by_fixture.setdefault(fid, np.zeros((fixture["pixel_count"], 3)))

@@ -7,7 +7,7 @@ export interface PaletteStop {
   color: string;
 }
 
-export const FAMILIES = ["Classic", "Motion", "Atmospheric", "Nature", "Sci-fi", "Party"] as const;
+export const FAMILIES = ["Classic", "Audio", "Motion", "Atmospheric", "Nature", "Sci-fi", "Party"] as const;
 export type Family = (typeof FAMILIES)[number];
 
 const GENERATOR_FAMILY: Record<string, Family> = {
@@ -17,15 +17,40 @@ const GENERATOR_FAMILY: Record<string, Family> = {
   ocean: "Nature", fire: "Nature", lightning: "Nature", rain: "Nature", embers: "Nature", meteors: "Nature",
   matrix_rain: "Sci-fi", tunnel: "Sci-fi", helix: "Sci-fi", kaleidoscope: "Sci-fi", laser_fan: "Sci-fi",
   sparkle: "Party", fireworks: "Party", confetti: "Party",
+  // audio-reactive generators (the catalog `audio` flag is authoritative; this keeps the fallback in sync)
+  audio_energy: "Audio", audio_power: "Audio", spectrum_bars: "Audio", eq2d: "Audio", vu_meter: "Audio",
+  audio_wave: "Audio", bass_ripple: "Audio", stereo_field: "Audio", onset_sparks: "Audio", audio_pitch: "Audio",
+  // kinetic generators
+  melt: "Motion", twirl: "Motion", scroll: "Motion", wobble: "Atmospheric", bounce: "Motion", crawler: "Motion",
+  fade: "Atmospheric", pulse: "Motion", strobe: "Party", glitch: "Party",
 };
+
+/** True for a generator that reacts to audio by default (catalog flag, with a fallback while the catalog loads). */
+export function isAudioGenerator(type: string): boolean {
+  const g = store.catalog?.generators?.find((x: any) => x.type === type);
+  return g ? !!g.audio : GENERATOR_FAMILY[type] === "Audio";
+}
+
+/** A layer is audio-reactive when its generator is, or when a kinetic one is switched to beat/level sync. */
+export function isAudioLayer(layer: any): boolean {
+  if (!layer || layer.enabled === false) return false;
+  if (isAudioGenerator(layer.type)) return true;
+  const p = layer.params || {};
+  return p.sync === "beat" || p.sync === "level" || p.trigger === "beat";
+}
+
+export function isAudioEffect(effect: any): boolean {
+  return (effect?.layers || []).some((l: any) => isAudioLayer(l));
+}
 
 export function generatorFamily(type: string): Family {
   return GENERATOR_FAMILY[type] ?? "Classic";
 }
 
-/** Family of an effect: the first enabled non-Classic layer wins, otherwise the first layer's family. */
+/** Family of an effect: audio-reactive effects are "Audio"; otherwise the first enabled non-Classic layer wins. */
 export function effectFamily(effect: any): Family {
   const layers: any[] = (effect?.layers || []).filter((l: any) => l.enabled !== false);
+  if (layers.some((l) => isAudioLayer(l))) return "Audio";
   for (const l of layers) {
     const f = generatorFamily(l.type);
     if (f !== "Classic") return f;

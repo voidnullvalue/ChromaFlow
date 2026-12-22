@@ -681,3 +681,688 @@ def test_presets_loop_seamlessly_where_keyframed():
                 assert fx.eval_keyframes(kfs, 0.0, preset["loop_duration"]) == pytest.approx(
                     fx.eval_keyframes(kfs, preset["loop_duration"], preset["loop_duration"]))
         assert np.isfinite(fx.render_effect(preset, coords, preset["loop_duration"])).all()
+
+
+# --------------------------------------------------------------------------- audio-reactive + kinetic generators
+
+import dataclasses  # noqa: E402
+import functools  # noqa: E402
+from types import MappingProxyType  # noqa: E402
+
+from chromaflow.audio import (  # noqa: E402
+    BAND_NAMES,
+    HISTORY_ROWS,
+    SILENT,
+    SPECTRUM_BINS,
+    AudioAnalysis,
+    synth_block,
+)
+
+AUDIO_GENERATORS = (
+    "audio_energy", "audio_power", "spectrum_bars", "eq2d", "vu_meter", "audio_wave", "bass_ripple",
+    "stereo_field", "onset_sparks", "audio_pitch",
+)
+KINETIC_GENERATORS = (
+    "melt", "twirl", "scroll", "wobble", "bounce", "crawler", "strobe", "fade", "pulse", "glitch",
+)
+AUDIO_PRESET_IDS = (
+    "preset-bass-cathedral", "preset-spectrum-wall", "preset-beat-riot", "preset-stereo-horizon",
+    "preset-vu-pillars", "preset-onset-sparks", "preset-neon-melt", "preset-twirl-tunnel",
+    "preset-wobble-room", "preset-glitch-storm", "preset-pitch-aurora", "preset-crawler-highway",
+    "preset-waterfall-room",
+)
+ALL_AUDIO_KINETIC = AUDIO_GENERATORS + KINETIC_GENERATORS
+
+
+@functools.lru_cache(maxsize=1)
+def _music():
+    """(snapshots) of 6 s of synthetic music at 120 BPM through the pure analyser."""
+    core = AudioAnalysis(44100)
+    out, pos = [], 0
+    for _ in range(int(6 * 44100 / 980)):
+        out.append(core.process(synth_block("music", pos, 980, 44100, bpm=120.0)))
+        pos += 980
+    return tuple(out)
+
+
+def _live():
+    return _music()[-1]
+
+
+def _on_beat():
+    s = next(s for s in reversed(_music()) if s.beat and s.beat_strength > 0.3)
+    return s
+
+
+def _snap(**kw):
+    """A hand-built snapshot (silence with selected fields replaced)."""
+    bands = kw.pop("bands", None)
+    if bands is not None:
+        full = {n: 0.0 for n in BAND_NAMES}
+        full.update(bands)
+        kw["bands"] = MappingProxyType(full)
+    return dataclasses.replace(SILENT, active=True, **kw)
+
+
+def _line(n=41, axis=0):
+    xs = np.linspace(0.0, 1.0, n)
+    c = np.full((n, 3), 0.5)
+    c[:, axis] = xs
+    return c
+
+
+def _lum(a):
+    return a.sum(axis=1)
+
+
+_WHITE = [{"pos": 0.0, "color": "#ffffff"}, {"pos": 1.0, "color": "#ffffff"}]
+
+
+def _fx(gtype, coords, t=1.0, audio=None, pal=None, **params):
+    """Render one layer; ``pal="white"`` keeps luminance comparisons about brightness only."""
+    layer = {"type": gtype, "params": params}
+    if pal == "white":
+        layer["palette"] = _WHITE
+    return fx.render_effect({"loop_duration": 10, "layers": [layer]}, coords, t, audio=audio)
+
+
+def _fxw(gtype, coords, t=1.0, audio=None, **params):
+    return _fx(gtype, coords, t, audio, pal="white", **params)
+
+
+def test_audio_and_kinetic_generators_registered_with_sane_schemas():
+    assert len(AUDIO_GENERATORS) >= 7 and len(KINETIC_GENERATORS) >= 7
+    cat = {g["type"]: g for g in fx.generator_catalog()}
+    for name in ALL_AUDIO_KINETIC:
+        gen = fx.GENERATORS[name]
+        assert gen.label and len(gen.description) > 40, name
+        assert gen.palette_default in fx.PALETTES, name
+        numeric = {s["name"] for s in gen.params if s["type"] in ("number", "int")}
+        assert gen.keyframe_params and set(gen.keyframe_params) <= numeric, name
+        assert len({s["name"] for s in gen.params}) == len(gen.params), name
+        for spec in gen.params:
+            if spec["type"] in ("number", "int"):
+                assert spec["min"] <= spec["default"] <= spec["max"], (name, spec["name"])
+            if spec["type"] == "select":
+                assert spec["default"] in [o["value"] for o in spec["options"]], (name, spec["name"])
+        assert cat[name]["audio"] is (name in AUDIO_GENERATORS), name
+        if name in AUDIO_GENERATORS:
+            # every audio generator is spatial: an origin, or an axis / orientation to lay out audio
+            names = {s["name"] for s in gen.params}
+            assert names & {"origin", "axis", "layout", "propagation"}, name
+    assert not any(g["audio"] for t, g in cat.items() if t in NEW_GENERATORS or t == "wave")
+    assert set(ALL_AUDIO_KINETIC) | set(NEW_GENERATORS) | {"wave", "fire"} <= set(fx.GENERATORS)
+
+
+@pytest.mark.parametrize("name", ALL_AUDIO_KINETIC)
+def test_audio_kinetic_deterministic_shape_range_with_and_without_audio(name):
+    coords = _grid(7)
+    effect = _single(name)
+    fx.validate_effect(effect)
+    for audio in (None, SILENT, _live(), _on_beat()):
+        a = fx.render_effect(effect, coords, 3.7, audio=audio)
+        b = fx.render_effect(effect, coords, 3.7, audio=audio)
+        assert a.shape == (len(coords), 3) and np.array_equal(a, b), name
+        assert np.isfinite(a).all() and a.min() >= 0.0 and a.max() <= 1.0, name
+    for t in (0.0, 0.01, 12.5, 1000.0):
+        assert np.isfinite(fx.render_effect(effect, coords, t, audio=_live())).all(), (name, t)
+    assert fx.render_effect(effect, np.zeros((0, 3)), 1.0, audio=_live()).shape == (0, 3)
+    # a single pixel and a degenerate (all-equal) cloud must not produce NaNs either
+    for pts in (np.array([[0.5, 0.5, 0.5]]), np.full((6, 3), 0.25)):
+        assert np.isfinite(fx.render_effect(effect, pts, 2.0, audio=_live())).all(), name
+
+
+@pytest.mark.parametrize("name", AUDIO_GENERATORS)
+def test_audio_generator_idle_state_is_lit_deterministic_and_nan_free(name):
+    coords = _grid(8)
+    frames = [_fx(name, coords, t, audio=None) for t in (0.0, 1.3, 7.9)]
+    for f in frames:
+        assert np.isfinite(f).all() and f.min() >= 0 and f.max() <= 1
+    assert max(f.max() for f in frames) > 0.05, f"{name} idles black"
+    assert max(len(np.unique(np.round(f, 3), axis=0)) for f in frames) > 5, name
+    assert np.array_equal(frames[1], _fx(name, coords, 1.3, audio=SILENT))
+    assert np.array_equal(frames[1], _fx(name, coords, 1.3, audio=_snap()))  # active-but-silent too
+
+
+@pytest.mark.parametrize("name", AUDIO_GENERATORS)
+def test_audio_active_output_differs_from_audio_zero(name):
+    coords = np.random.default_rng(11).random((400, 3))
+    idle = _fx(name, coords, 1.0, audio=None)
+    for snap in (_live(), _on_beat()):
+        active = _fx(name, coords, 1.0, audio=snap)
+        assert float(np.abs(active - idle).mean()) > 0.003, name
+    # the response follows the audio, not just the clock
+    quiet = _snap(level=0.1, peak=0.1, bands={"bass": 0.1, "mid": 0.1, "treble": 0.1},
+                  left=0.1, right=0.1)
+    loud = _live()
+    assert float(np.abs(_fx(name, coords, 1.0, audio=loud) - _fx(name, coords, 1.0, audio=quiet)).mean()) > 0.003
+
+
+@pytest.mark.parametrize("name,params", [("strobe", {"sync": "beat"}), ("pulse", {"sync": "beat"}),
+                                         ("pulse", {"sync": "level"}), ("strobe", {"sync": "level", "duty": 0.9}),
+                                         ("glitch", {"trigger": "beat"})])
+def test_beat_synced_kinetic_modes_follow_audio(name, params):
+    coords = _grid(8)
+    silent = _fx(name, coords, 2.3, audio=None, **params)
+    beat = _fx(name, coords, 2.3, audio=_on_beat(), **params)
+    assert float(np.abs(beat - silent).mean()) > 0.01, (name, params)
+
+
+@pytest.mark.parametrize("name", KINETIC_GENERATORS)
+def test_default_kinetic_generators_ignore_audio(name):
+    coords = _grid(7)
+    assert np.array_equal(_fx(name, coords, 4.1, audio=None), _fx(name, coords, 4.1, audio=_live()))
+    # and they move: output changes over time
+    assert not np.array_equal(_fx(name, coords, 1.0), _fx(name, coords, 1.6))
+
+
+def test_audio_kinetic_param_validation_and_clamping():
+    for name in ALL_AUDIO_KINETIC:
+        gen = fx.GENERATORS[name]
+        defaults = fx.validate_params(name, {})
+        assert set(defaults) == {s["name"] for s in gen.params}, name
+        with pytest.raises(ValidationError):
+            fx.validate_params(name, {"nonexistent": 1})
+        for spec in gen.params:
+            n = spec["name"]
+            if spec["type"] in ("number", "int"):
+                with pytest.raises(ValidationError):
+                    fx.validate_params(name, {n: spec["max"] + 1})
+                with pytest.raises(ValidationError):
+                    fx.validate_params(name, {n: spec["min"] - 1})
+                with pytest.raises(ValidationError):
+                    fx.validate_params(name, {n: "1"})
+                with pytest.raises(ValidationError):
+                    fx.validate_params(name, {n: float("nan")})
+                assert fx.validate_params(name, {n: spec["max"]})[n] == spec["max"]
+            elif spec["type"] == "select":
+                with pytest.raises(ValidationError):
+                    fx.validate_params(name, {n: "bogus"})
+            elif spec["type"] == "bool":
+                with pytest.raises(ValidationError):
+                    fx.validate_params(name, {n: "yes"})
+            elif spec["type"] == "vec3":
+                with pytest.raises(ValidationError):
+                    fx.validate_params(name, {n: [1, 2]})
+                with pytest.raises(ValidationError):
+                    fx.validate_params(name, {n: [0, float("inf"), 0]})
+    for name in ("scroll", "crawler"):
+        with pytest.raises(ValidationError):
+            fx.validate_params(name, {"direction": "custom", "custom_dir": [0, 0, 0]})
+        assert fx.validate_params(name, {"direction": "custom", "custom_dir": [1, 1, 0]})
+    for name in ("spectrum_bars", "eq2d"):
+        with pytest.raises(ValidationError):
+            fx.validate_params(name, {"axis": "y", "up": "y"})
+    # keyframes target numeric params only and are bounded by the parameter range
+    fx.validate_effect({"loop_duration": 10, "layers": [
+        {"type": "bass_ripple", "keyframes": {"speed": [{"t": 0, "value": 0.5}, {"t": 5, "value": 2.0}]}}]})
+    with pytest.raises(ValidationError):
+        fx.validate_effect({"loop_duration": 10, "layers": [
+            {"type": "bass_ripple", "keyframes": {"speed": [{"t": 0, "value": 99}]}}]})
+    with pytest.raises(ValidationError):
+        fx.validate_effect({"loop_duration": 10, "layers": [
+            {"type": "vu_meter", "keyframes": {"axis": [{"t": 0, "value": 1}]}}]})
+
+
+def test_audio_kinetic_efficient_for_thousands_of_pixels():
+    import time
+
+    coords = np.random.default_rng(5).random((5000, 3))
+    for name in ALL_AUDIO_KINETIC:
+        effect = _single(name)
+        fx.render_effect(effect, coords, 1.0, audio=_on_beat())  # warm up
+        start = time.perf_counter()
+        for _ in range(3):
+            out = fx.render_effect(effect, coords, 3.3, audio=_on_beat())
+        per = (time.perf_counter() - start) / 3
+        assert out.shape == (5000, 3) and per < 0.25, f"{name}: {per * 1000:.0f} ms for 5000 px"
+
+
+# ---- spatial behaviour ---------------------------------------------------------------------
+
+
+def test_audio_energy_falls_off_from_origin_and_origin_moves_the_glow():
+    line = _line()
+    loud = _snap(level=0.9, peak=0.9, bands={"bass": 0.9})
+    left = _lum(_fxw("audio_energy", line, audio=loud, origin=[0.0, 0.5, 0.5], radius=0.6, base=0.0))
+    right = _lum(_fxw("audio_energy", line, audio=loud, origin=[1.0, 0.5, 0.5], radius=0.6, base=0.0))
+    assert left[0] > 2.0 * left[len(line) // 2] and left[-1] < 0.05 * left[0]
+    assert right[-1] > 2.0 * right[len(line) // 2] and right[0] < 0.05 * right[-1]
+    assert np.allclose(left, right[::-1], atol=1e-9)
+    assert np.all(np.diff(left) <= 1e-9)  # monotonic falloff with distance
+    # source selects the band
+    bass = _fxw("audio_energy", line, audio=loud, source="bass", base=0.0).sum()
+    treble = _fxw("audio_energy", line, audio=loud, source="treble", base=0.0).sum()
+    assert bass > 10 * max(treble, 1e-9)
+
+
+def test_audio_power_lays_out_bands_along_axis_and_reverse_and_radial():
+    line = _line(51)
+    bass_only = _snap(bands={"bass": 1.0})
+    treble_only = _snap(bands={"treble": 1.0})
+    kw = {"base": 0.0, "reactivity": 1.0}
+    b = _lum(_fxw("audio_power", line, audio=bass_only, axis="x", **kw))
+    t = _lum(_fxw("audio_power", line, audio=treble_only, axis="x", **kw))
+    assert b[:10].mean() > 5 * b[-10:].mean() and t[-10:].mean() > 5 * t[:10].mean()
+    br = _lum(_fxw("audio_power", line, audio=bass_only, axis="x", reverse=True, **kw))
+    assert br[-10:].mean() > 5 * br[:10].mean()
+    # axis y on an x-line is constant (every pixel shares the same y)
+    flat = _lum(_fxw("audio_power", line, audio=bass_only, axis="y", **kw))
+    assert np.ptp(flat) < 1e-9
+    # radial layout: bass near the origin, treble far from it
+    rb = _lum(_fxw("audio_power", line, audio=bass_only, layout="radial", origin=[0.0, 0.5, 0.5],
+                  radius=1.0, **kw))
+    rt = _lum(_fxw("audio_power", line, audio=treble_only, layout="radial", origin=[0.0, 0.5, 0.5],
+                  radius=1.0, **kw))
+    assert rb[:8].mean() > 5 * rb[-8:].mean() and rt[-8:].mean() > 5 * rt[:8].mean()
+
+
+def test_spectrum_bars_frequency_runs_along_axis_height_up_and_ring_angle():
+    spec = np.zeros(SPECTRUM_BINS)
+    spec[:SPECTRUM_BINS // 4] = 0.9  # only the lowest quarter of the spectrum is active
+    snap = _snap(spectrum=spec)
+    g = _grid(12)
+    out = _lum(_fxw("spectrum_bars", g, audio=snap, layout="bars", axis="x", up="y", bars=8, gap=0.0,
+                   stub=0.0, base=0.0, reactivity=1.0))
+    x, y = g[:, 0], g[:, 1]
+    lit = out > 0.2
+    assert lit[(x < 0.2) & (y < 0.7)].all()  # low-frequency columns rise to ~0.9
+    assert not lit[(x > 0.4)].any()  # higher bands stay dark
+    assert not lit[(x < 0.2) & (y > 0.95)].any()  # bars do not exceed their amplitude
+    mirrored = _lum(_fxw("spectrum_bars", g, audio=snap, axis="x", up="y", bars=8, gap=0.0, stub=0.0,
+                        base=0.0, reverse=True, reactivity=1.0)) > 0.2
+    assert mirrored[(x > 0.8) & (y < 0.7)].all() and not mirrored[x < 0.5].any()
+    centre = _lum(_fxw("spectrum_bars", g, audio=snap, axis="x", up="y", bars=8, gap=0.0, stub=0.0,
+                      base=0.0, mirror=True, reactivity=1.0)) > 0.2
+    assert centre[(np.abs(x - 0.5) < 0.1) & (y < 0.5)].all() and not centre[(x < 0.15) | (x > 0.85)].any()
+    # height axis choice: with up=z the bars rise along z instead
+    up_z = _lum(_fxw("spectrum_bars", g, audio=snap, axis="x", up="z", bars=8, gap=0.0, stub=0.0,
+                    base=0.0, reactivity=1.0)) > 0.2
+    assert up_z[(x < 0.2) & (g[:, 2] < 0.7)].all() and not up_z[(x < 0.2) & (g[:, 2] > 0.95)].any()
+    # ring layout: low frequencies occupy the first angular sector around the origin, radius = height
+    ring = _lum(_fxw("spectrum_bars", g, audio=snap, layout="ring", plane="xz", origin=[0.5, 0.5, 0.5],
+                    radius=0.5, bars=8, gap=0.0, stub=0.0, base=0.0, reactivity=1.0)) > 0.2
+    ang = (np.arctan2(g[:, 2] - 0.5, g[:, 0] - 0.5) / (2 * np.pi)) % 1.0
+    rad = np.hypot(g[:, 0] - 0.5, g[:, 2] - 0.5)
+    assert ring[(ang < 0.2) & (rad < 0.3)].all() and not ring[ang > 0.5].any()
+    assert not ring[rad > 0.5].any()
+
+
+def test_idle_spectrum_bars_show_stubs_at_floor_only():
+    g = _grid(12)
+    out = _lum(_fxw("spectrum_bars", g, audio=None, stub=0.1, base=0.0, gap=0.0))
+    low = g[:, 1] < 0.08
+    assert (out[low] > 0.05).all() and (out[g[:, 1] > 0.3] < 1e-6).all()
+
+
+def test_vu_meter_fills_along_axis_and_mirrors_and_tracks_level():
+    n = 41
+    ys = _line(n, axis=1)
+    kw = {"axis": "y", "track": 0.0, "peak_marker": False, "softness": 0.02, "reactivity": 1.0}
+    half = _lum(_fxw("vu_meter", ys, audio=_snap(level=0.5, peak=0.5), **kw))
+    assert (half[ys[:, 1] < 0.45] > 0.3).all() and (half[ys[:, 1] > 0.55] < 1e-3).all()
+    full = _lum(_fxw("vu_meter", ys, audio=_snap(level=1.0, peak=1.0), **kw))
+    assert (full > 0.3).all()
+    # reverse fills from the top down; the x axis fills left to right independently of y
+    rev = _lum(_fxw("vu_meter", ys, audio=_snap(level=0.5), reverse=True, **kw))
+    assert (rev[ys[:, 1] > 0.55] > 0.3).all() and (rev[ys[:, 1] < 0.45] < 1e-3).all()
+    xs = _line(n, axis=0)
+    along_x = _lum(_fxw("vu_meter", xs, audio=_snap(level=0.5), **{**kw, "axis": "x"}))
+    assert (along_x[xs[:, 0] < 0.45] > 0.3).all() and (along_x[xs[:, 0] > 0.55] < 1e-3).all()
+    # mirrored from the centre outwards
+    mir = _lum(_fxw("vu_meter", ys, audio=_snap(level=0.5), mirror=True, center=0.5, **kw))
+    assert (mir[np.abs(ys[:, 1] - 0.5) < 0.2] > 0.3).all() and (mir[np.abs(ys[:, 1] - 0.5) > 0.3] < 1e-3).all()
+    # segmented LEDs leave gaps; the track glows when level is zero; the peak marker floats above
+    seg = _lum(_fxw("vu_meter", ys, audio=_snap(level=1.0), **{**kw, "segments": 8, "segment_gap": 0.4}))
+    assert (seg < 1e-3).any() and (seg > 0.3).any()
+    track = _lum(_fxw("vu_meter", ys, audio=None, **{**kw, "track": 0.2}))
+    assert (track > 0.02).all()
+    marker = _lum(_fxw("vu_meter", ys, audio=_snap(level=0.2, peak=0.8), **{**kw, "peak_marker": True}))
+    assert marker[np.argmin(np.abs(ys[:, 1] - 0.8))] > 0.3 and marker[np.argmin(np.abs(ys[:, 1] - 0.6))] < 1e-3
+    # source selection
+    treb = _lum(_fxw("vu_meter", ys, audio=_snap(level=0.1, bands={"treble": 0.9}), source="treble", **kw))
+    assert (treb[ys[:, 1] < 0.8] > 0.3).all()
+
+
+def test_bass_ripple_rings_travel_outward_from_origin_over_time():
+    line = _line(201)
+    kw = {"origin": [0.0, 0.5, 0.5], "radius": 2.0, "speed": 1.0, "width": 0.05, "rings": 1, "life": 3.0,
+          "bass_gain": 0.0, "idle_ripple": 0.0, "base": 0.0}
+
+    def ring_at(age):
+        snap = _snap(since_beat=age, last_beat_at=10.0 - age, beat_strength=1.0, beat_count=3, bpm=120.0)
+        lum = _lum(_fxw("bass_ripple", line, audio=snap, **kw))
+        return float(line[int(np.argmax(lum)), 0]), float(lum.max())
+
+    p1, m1 = ring_at(0.2)
+    p2, m2 = ring_at(0.6)
+    assert p1 == pytest.approx(0.2, abs=0.05) and p2 == pytest.approx(0.6, abs=0.05)
+    assert m2 < m1  # rings fade as they age
+    # more trailing rings -> older beats appear further out (one beat period behind)
+    snap = _snap(since_beat=0.1, last_beat_at=1.0, beat_strength=1.0, beat_count=4, bpm=120.0)
+    two = _lum(_fxw("bass_ripple", line, audio=snap, **{**kw, "rings": 3}))
+    peaks = [i for i in range(1, len(two) - 1) if two[i] > two[i - 1] and two[i] >= two[i + 1] and two[i] > 0.05]
+    assert len(peaks) >= 2 and line[peaks[1], 0] > line[peaks[0], 0] + 0.3
+    # moving the origin moves the ring; no beat -> no ring (idle only)
+    far = _lum(_fxw("bass_ripple", line, audio=_snap(since_beat=0.3, last_beat_at=1.0, beat_strength=1.0,
+                                                  beat_count=1), **{**kw, "origin": [1.0, 0.5, 0.5]}))
+    assert line[int(np.argmax(far)), 0] == pytest.approx(0.7, abs=0.05)
+    assert _fxw("bass_ripple", line, audio=_snap(), **kw).max() == 0.0
+    # bass pumps the core at the origin
+    core = _lum(_fxw("bass_ripple", line, audio=_snap(bands={"bass": 1.0}), **{**kw, "bass_gain": 1.0}))
+    assert core[0] > 5 * core[-1]
+
+
+def test_stereo_field_left_right_balance_map_to_axis():
+    line = _line(41)
+    kw = {"axis": "x", "spread": 0.3, "marker": 0.0, "base": 0.0, "reactivity": 1.0}
+    left = _lum(_fxw("stereo_field", line, audio=_snap(left=0.9, right=0.0, balance=-1.0, level=0.5), **kw))
+    right = _lum(_fxw("stereo_field", line, audio=_snap(left=0.0, right=0.9, balance=1.0, level=0.5), **kw))
+    assert left[:5].mean() > 5 * left[-5:].mean() and right[-5:].mean() > 5 * right[:5].mean()
+    both = _lum(_fxw("stereo_field", line, audio=_snap(left=0.9, right=0.9, level=0.9), **kw))
+    assert both[0] > both[20] and both[-1] > both[20]
+    swapped = _lum(_fxw("stereo_field", line, audio=_snap(left=0.9, right=0.0, level=0.5), **{**kw, "reverse": True}))
+    assert swapped[-5:].mean() > 5 * swapped[:5].mean()
+    # the balance marker tracks the pan position
+    mk = {**kw, "marker": 1.0, "spread": 0.05}
+    for bal in (-0.6, 0.0, 0.6):
+        lum = _lum(_fxw("stereo_field", line, audio=_snap(level=0.9, balance=bal), **mk))
+        assert line[int(np.argmax(lum)), 0] == pytest.approx(0.5 + 0.5 * bal, abs=0.04)
+
+
+def test_audio_pitch_spot_follows_dominant_frequency_and_pitch_class():
+    line = _line(101)
+
+    def spot(bin_index, **kw):
+        spec = np.zeros(SPECTRUM_BINS)
+        spec[bin_index] = 0.9
+        lum = _lum(_fxw("audio_pitch", line, audio=_snap(spectrum=spec), base=0.0, harmonics=0, width=0.05,
+                       reactivity=1.0, **kw))
+        return float(line[int(np.argmax(lum)), 0])
+
+    assert spot(10) == pytest.approx(10 / (SPECTRUM_BINS - 1), abs=0.03)
+    assert spot(50) == pytest.approx(50 / (SPECTRUM_BINS - 1), abs=0.03)
+    assert spot(50, reverse=True) == pytest.approx(1.0 - 50 / (SPECTRUM_BINS - 1), abs=0.03)
+    # harmonic echoes add light at higher positions
+    spec = np.zeros(SPECTRUM_BINS)
+    spec[10] = 0.9
+    plain = _lum(_fxw("audio_pitch", line, audio=_snap(spectrum=spec), base=0.0, harmonics=0))
+    rich = _lum(_fxw("audio_pitch", line, audio=_snap(spectrum=spec), base=0.0, harmonics=3))
+    assert rich.sum() > plain.sum() * 1.2
+    # pitch class: an octave apart gives the same colour (positionally they differ)
+    def colour(bin_index, mode):
+        s = np.zeros(SPECTRUM_BINS)
+        s[bin_index] = 0.9
+        c = _fx("audio_pitch", np.array([[bin_index / (SPECTRUM_BINS - 1), 0.5, 0.5]]), audio=_snap(spectrum=s),
+                base=0.0, harmonics=0, width=0.3, color_mode=mode, reactivity=1.0)[0]
+        return c / max(c.max(), 1e-9)
+    octave = round((SPECTRUM_BINS - 1) / np.log2(16000.0 / 30.0))
+    assert np.allclose(colour(12, "pitch_class"), colour(12 + octave, "pitch_class"), atol=0.12)
+    assert not np.allclose(colour(12, "position"), colour(12 + octave, "position"), atol=0.12)
+
+
+def test_eq2d_waterfall_time_axis_and_amplitude_contour():
+    ys = np.linspace(0.0, 1.0, 73)
+    low = np.stack([np.full(73, 0.1), ys, np.full(73, 0.5)], axis=1)  # a column in the low-frequency region
+    high = np.stack([np.full(73, 0.9), ys, np.full(73, 0.5)], axis=1)
+    hist = np.zeros((HISTORY_ROWS, SPECTRUM_BINS))
+    hist[0:3, : SPECTRUM_BINS // 3] = 0.9  # newest rows: low band active
+    hist[10:13, SPECTRUM_BINS * 2 // 3:] = 0.9  # ~0.85 s ago: high band active
+    snap = _snap(history=hist, spectrum=hist[0])
+    kw = {"mode": "waterfall", "axis": "x", "up": "y", "history_s": 3.0, "base": 0.0, "reactivity": 1.0,
+          "contrast": 1.0}
+    lo = _lum(_fxw("eq2d", low, audio=snap, **kw))
+    hi = _lum(_fxw("eq2d", high, audio=snap, **kw))
+    assert lo[ys < 0.04].mean() > 0.5 and lo[ys > 0.2].max() < 0.02  # newest data at the low end of the time axis
+    assert hi[ys < 0.1].max() < 0.02  # the high band was silent just now ...
+    older = hi[(ys > 0.8 * 11 / 36 * 1.0 - 0.05) & (ys < 11 / 36 * 1.0 + 0.1)]
+    assert older.max() > 0.3  # ... but lit about 11 rows (0.9 s) ago, further along the time axis
+    flipped = _lum(_fxw("eq2d", low, audio=snap, flow="down", **kw))
+    assert flipped[ys > 0.96].mean() > 0.5 and flipped[ys < 0.8].max() < 0.02
+    # the frequency / time axes are configurable: frequency along z, time along x
+    zline = np.stack([ys, np.full(73, 0.5), np.full(73, 0.1)], axis=1)
+    swapped = _lum(_fxw("eq2d", zline, audio=snap, **{**kw, "axis": "z", "up": "x"}))
+    assert swapped[ys < 0.04].mean() > 0.5 and swapped[ys > 0.2].max() < 0.02
+    # reversing the frequency axis moves the low band to the other end
+    rev = _lum(_fxw("eq2d", np.stack([np.full(73, 0.9), ys, np.full(73, 0.5)], axis=1), audio=snap, reverse=True,
+                   **kw))
+    assert rev[ys < 0.04].mean() > 0.5
+    # amplitude contour mode: bars of the live spectrum, filled up to their level
+    g = _grid(12)
+    x, y = g[:, 0], g[:, 1]
+    spec = np.zeros(SPECTRUM_BINS)
+    spec[:SPECTRUM_BINS // 2] = 0.6
+    amp = _lum(_fxw("eq2d", g, audio=_snap(spectrum=spec), mode="amplitude", axis="x", up="y", base=0.0,
+                   reactivity=1.0, softness=0.02))
+    assert amp[(x < 0.4) & (y < 0.5)].min() > 0.1 and amp[(x < 0.4) & (y > 0.7)].max() < 0.02
+    assert amp[x > 0.7].max() < 0.02
+
+
+def test_audio_wave_propagates_from_origin_with_delay():
+    line = _line(81)
+    hist = np.zeros((HISTORY_ROWS, SPECTRUM_BINS))
+    hist[8:12, :] = 0.9  # a loud moment ~0.7 s ago
+    wf = np.sin(np.linspace(0, 2 * np.pi * 3, 128)) * 0.8
+    snap = _snap(level=0.0, history=hist, waveform=wf)
+    kw = {"origin": [0.0, 0.5, 0.5], "radius": 2.0, "speed": 1.0, "base": 0.0, "idle_motion": 0.0,
+          "reactivity": 1.0}
+    lum = _lum(_fxw("audio_wave", line, audio=snap, **kw))
+    peak_x = float(line[int(np.argmax(lum)), 0])
+    # the loud moment has travelled ~speed * age = 0.7 normalised units away from the origin
+    assert peak_x == pytest.approx(0.7, abs=0.15)
+    assert lum[:6].max() < 0.2 * lum.max()
+    moved = _lum(_fxw("audio_wave", line, audio=snap, **{**kw, "origin": [1.0, 0.5, 0.5]}))
+    assert float(line[int(np.argmax(moved)), 0]) == pytest.approx(0.3, abs=0.15)
+    axis_mode = _lum(_fxw("audio_wave", line, audio=snap, **{**kw, "propagation": "axis", "axis": "x"}))
+    assert float(line[int(np.argmax(axis_mode)), 0]) == pytest.approx(0.7, abs=0.15)
+    # sound now (level) lights the origin region first
+    now = _lum(_fxw("audio_wave", line, audio=_snap(level=0.9, waveform=wf), **kw))
+    assert now[:8].mean() > now[-8:].mean()
+
+
+def test_onset_sparks_burst_from_origin_and_follow_beat_identity():
+    g = _grid(10)
+    kw = {"base": 0.0, "flash": 0.0, "scatter": 0.0, "gravity": 0.0, "sparks": 12, "speed": 1.0, "size": 0.08,
+          "life": 1.5}
+
+    def centroid(origin, age=0.25, count=2):
+        snap = _snap(since_beat=age, last_beat_at=1.0, beat_strength=1.0, beat_count=count, bpm=120.0)
+        lum = _lum(_fxw("onset_sparks", g, audio=snap, origin=origin, **kw))
+        return (lum[:, None] * g).sum(axis=0) / max(lum.sum(), 1e-9), lum
+
+    c_lo, lum_lo = centroid([0.2, 0.5, 0.5])
+    c_hi, lum_hi = centroid([0.8, 0.5, 0.5])
+    assert lum_lo.max() > 0.1 and c_lo[0] < c_hi[0] - 0.2  # origin shifts the burst
+    # sparks fly outward: the lit mass moves away from the origin as the burst ages
+    d_young = np.linalg.norm(g - np.array([0.5, 0.5, 0.5]), axis=1)
+    _, young = centroid([0.5, 0.5, 0.5], age=0.1)
+    _, old = centroid([0.5, 0.5, 0.5], age=0.7)
+    mean_r = lambda lum: float((lum * d_young).sum() / lum.sum())  # noqa: E731
+    assert mean_r(old) > mean_r(young) + 0.1
+    # a different beat number (seed) scatters sparks differently; same beat -> identical
+    snap_a = _snap(since_beat=0.3, last_beat_at=1.0, beat_strength=1.0, beat_count=5)
+    snap_b = dataclasses.replace(snap_a, beat_count=6)
+    a1, a2 = (_fxw("onset_sparks", g, audio=snap_a, **kw) for _ in range(2))
+    assert np.array_equal(a1, a2) and not np.allclose(a1, _fxw("onset_sparks", g, audio=snap_b, **kw))
+    # a beat flash lights the whole room right at the onset
+    flash = _lum(_fxw("onset_sparks", g, audio=_snap(since_beat=0.0, last_beat_at=1.0, beat_strength=1.0,
+                                                  beat_count=1), **{**kw, "flash": 1.0, "sparks": 3}))
+    assert (flash > 0.2).all()
+
+
+# ---- strobe & kinetic specifics ---------------------------------------------------------------
+
+
+def test_strobe_timing_duty_burst_and_beat_decay():
+    line = _line(5)
+    kw = {"rate": 4.0, "duty": 0.25, "decay": 0.0, "spread": 0.0, "base": 0.0}
+    for t in (0.0, 0.03, 0.1, 0.2, 0.26, 0.3, 0.5, 0.57, 0.9):
+        expected = 1.0 if (t * 4.0) % 1.0 < 0.25 else 0.0
+        assert float(_fxw("strobe", line, t, **kw).max()) == expected, t
+    count = sum(float(_fxw("strobe", line, t, **kw).max()) > 0.5 for t in np.arange(0.0, 2.0, 0.01))
+    assert 0.2 * 100 * 2 * 0.9 < count < 0.25 * 100 * 4 * 1.2  # ~ rate * duty * 2 s of the time
+    burst = {**kw, "burst_count": 2, "burst_gap": 1.0}
+    lit_times = [t for t in np.arange(0.0, 3.0, 0.01) if _fxw("strobe", line, t, **burst).max() > 0.5]
+    assert all((t % 1.5) < 0.5 for t in lit_times) and len(lit_times) > 10
+    # beat mode flashes at the beat and decays; spread delays the far end
+    snap = lambda age: _snap(since_beat=age, last_beat_at=1.0, beat_strength=1.0, beat_count=2)  # noqa: E731
+    b0 = _lum(_fxw("strobe", line, audio=snap(0.0), sync="beat", beat_decay=0.1, base=0.0, spread=1.0))
+    b1 = _lum(_fxw("strobe", line, audio=snap(0.3), sync="beat", beat_decay=0.1, base=0.0, spread=1.0))
+    assert b0[0] > 0.5 and b0[-1] == 0.0  # the flash has not reached the far end yet ...
+    assert b1[0] < 0.3 * b0[0] and b1[-1] > 0.1  # ... arrives there later, after the near end has decayed
+    assert _fxw("strobe", line, audio=None, sync="beat").max() == 0.0
+
+
+def test_scroll_moves_along_direction_and_bands_repeat():
+    line = _line(60)
+    a = _fx("scroll", line, 0.0, mode="gradient", direction="right", speed=0.25, repeat=1.0)
+    b = _fx("scroll", line, 1.0, mode="gradient", direction="right", speed=0.25, repeat=1.0)
+    # a quarter-turn later, the pattern at x equals the earlier pattern at x - 0.25 (moves toward +x)
+    shift = int(round(0.25 * (len(line) - 1)))
+    assert np.allclose(b[shift:], a[:-shift], atol=0.06)
+    rev = _fx("scroll", line, 1.0, mode="gradient", direction="left", speed=0.25, repeat=1.0)
+    assert not np.allclose(rev, b)
+    bands = _lum(_fx("scroll", line, 0.0, mode="bands", direction="right", repeat=4.0, duty=0.5, softness=0.02,
+                     base=0.0))
+    assert (bands < 1e-6).any() and (bands > 0.3).any()
+    noise = _fx("scroll", _grid(6), 2.0, mode="noise")
+    assert len(np.unique(np.round(noise, 3), axis=0)) > 20
+
+
+def test_twirl_rotates_around_axis_and_center():
+    n = 64
+    ang = np.linspace(0, 2 * np.pi, n, endpoint=False)
+    ring = np.stack([0.5 + 0.3 * np.cos(ang), np.full(n, 0.5), 0.5 + 0.3 * np.sin(ang)], axis=1)
+    kw = {"axis": "y", "arms": 1, "twist": 0.0, "pitch": 0.0, "contrast": 1.0, "falloff": 0.0, "speed": 0.0,
+          "sharpness": 1.0}
+    now = _lum(_fx("twirl", ring, 0.0, **kw))
+    later = _lum(_fx("twirl", ring, 1.0, **{**kw, "speed": 0.25}))  # a quarter revolution
+    assert np.allclose(later, np.roll(now, n // 4), atol=0.1) or np.allclose(later, np.roll(now, -n // 4), atol=0.1)
+    moved = _lum(_fx("twirl", ring, 0.0, **{**kw, "center": [0.9, 0.5, 0.5]}))
+    assert not np.allclose(moved, now, atol=0.05)
+
+
+def test_bounce_stays_in_bounds_reflects_and_moves():
+    # triangle-wave reflection keeps positions in [0, 1] forever
+    from chromaflow.effects_kinetic import _tri
+    xs = _tri(np.linspace(-7.3, 40.0, 500))
+    assert xs.min() >= 0.0 and xs.max() <= 1.0
+    assert np.allclose(_tri(np.array([0.0, 0.5, 1.0, 1.5, 2.0])), [0.0, 0.5, 1.0, 0.5, 0.0])
+    g = _grid(8)
+    frames = [_fx("bounce", g, t, mode="room", balls=2, base=0.0) for t in (0.0, 0.7, 1.4, 50.0)]
+    assert all(f.max() > 0.2 for f in frames)
+    assert not np.array_equal(frames[0], frames[1])
+    line = _line(60)
+    l1 = _lum(_fx("bounce", line, 0.3, mode="line", axis="x", balls=1, size=0.05, base=0.0, trail=0.0))
+    assert l1.max() > 0.2 and (l1 > 0.2).sum() < 25
+
+
+def test_crawler_heads_move_and_wrap_or_pingpong():
+    line = _line(100)
+    kw = {"direction": "right", "heads": 1, "speed": 0.25, "variation": 0.0, "tail": 0.1, "head_size": 0.02,
+          "base": 0.0, "lane_width": 2.0}
+    for loop in ("wrap", "pingpong"):
+        positions = []
+        for t in (0.0, 1.0, 2.0):
+            lum = _lum(_fx("crawler", line, t, loop=loop, **kw))
+            positions.append(float(line[int(np.argmax(lum)), 0]))
+        assert positions[1] > positions[0] + 0.15 or loop == "pingpong" and positions[1] != positions[0]
+    wrap = [float(line[int(np.argmax(_lum(_fx("crawler", line, t, loop="wrap", **kw)))), 0]) for t in (0.0, 1.0, 3.9)]
+    assert wrap[0] == pytest.approx(0.0, abs=0.05) and wrap[1] == pytest.approx(0.25, abs=0.05)
+    assert wrap[2] == pytest.approx(0.975, abs=0.06) or wrap[2] < 0.05  # wraps back to the start
+    ping = [float(line[int(np.argmax(_lum(_fx("crawler", line, t, loop="pingpong", **kw)))), 0])
+            for t in (1.0, 2.0, 3.0, 4.0)]
+    assert ping[0] < ping[1] and ping[2] > ping[3] or ping[1] > ping[2]  # turns around at the end
+    more = _fx("crawler", line, 1.0, **{**kw, "heads": 5}).sum()
+    assert more > _fx("crawler", line, 1.0, **kw).sum()
+    # the tail trails behind the head
+    lum = _lum(_fx("crawler", line, 1.0, loop="wrap", **kw))
+    head = int(np.argmax(lum))
+    assert lum[head - 5] > lum[head + 5]
+
+
+def test_melt_wobble_pulse_fade_glitch_change_with_their_parameters():
+    g = _grid(8)
+    melt = _fx("melt", g, 1.0, axis="y")
+    assert not np.array_equal(melt, _fx("melt", g, 1.0, axis="y", reverse=True))
+    assert not np.array_equal(melt, _fx("melt", g, 1.0, axis="y", viscosity=0.0))
+    assert not np.array_equal(_fx("wobble", g, 1.0, amplitude=0.0), _fx("wobble", g, 1.0, amplitude=0.3))
+    assert not np.array_equal(_fx("wobble", g, 1.0, pattern="rings"), _fx("wobble", g, 1.0, pattern="grid"))
+    line = _line(30)
+    # pulse: phase sweep across the axis makes neighbouring pixels differ; no sweep -> uniform brightness
+    flat = _lum(_fx("pulse", line, 0.9, spread=0.0, spread_mode="axis", palette_span=0.0))
+    swept = _lum(_fx("pulse", line, 0.9, spread=1.0, spread_mode="axis", palette_span=0.0))
+    assert np.ptp(flat) < 1e-9 and np.ptp(swept) > 0.1
+    radial = _lum(_fx("pulse", line, 0.9, spread=1.0, spread_mode="radial", origin=[0.0, 0.5, 0.5],
+                      palette_span=0.0))
+    assert not np.allclose(radial, swept)
+    # fade trails smear: a longer trail lights more of the room
+    short = _fx("fade", g, 3.0, trail=0.1, base=0.0).sum()
+    long_ = _fx("fade", g, 3.0, trail=4.0, base=0.0).sum()
+    assert long_ > short
+    # glitch only tears the picture while a glitch slot is active
+    quiet = _fx("glitch", g, 1.0, amount=0.0)
+    still = _fx("glitch", g, 1.0, amount=0.0, density=1.0)
+    assert np.array_equal(quiet, still)
+    torn = [t for t in np.arange(0.0, 5.0, 0.15) if not np.array_equal(
+        _fx("glitch", g, t, amount=1.0, density=0.6), _fx("glitch", g, t, amount=0.0))]
+    assert len(torn) > 5
+
+
+# ---- presets -------------------------------------------------------------------------------
+
+
+def test_new_audio_kinetic_presets_validate_render_and_use_the_new_generators():
+    from chromaflow.models import Effect
+
+    presets = {p["id"]: p for p in fx.preset_effects()}
+    assert len(AUDIO_PRESET_IDS) >= 10 and set(AUDIO_PRESET_IDS) <= set(presets)
+    wanted_names = {"Bass Cathedral", "Spectrum Wall", "Beat Riot", "Stereo Horizon", "VU Pillars",
+                    "Onset Sparks", "Neon Melt", "Twirl Tunnel", "Wobble Room", "Glitch Storm"}
+    assert wanted_names <= {p["name"] for p in presets.values()}
+    used = set()
+    coords = _grid(7)
+    for pid in AUDIO_PRESET_IDS:
+        p = presets[pid]
+        fx.validate_effect(p)
+        Effect.model_validate(p)
+        assert 2 <= len(p["layers"]) <= 5 and len(p["description"]) > 60, pid
+        used |= {layer["type"] for layer in p["layers"]}
+        assert len({layer["blend_mode"] for layer in p["layers"]}) >= 2 or len(p["layers"]) == 2, pid
+        for audio in (None, SILENT, _live(), _on_beat()):
+            frames = [fx.render_effect(p, coords, t, audio=audio) for t in (0.4, 3.3, 9.1, 17.0)]
+            for f in frames:
+                assert f.shape == (len(coords), 3) and np.isfinite(f).all()
+                assert f.min() >= 0.0 and f.max() <= 1.0
+            assert np.array_equal(frames[1], fx.render_effect(p, coords, 3.3, audio=audio)), pid
+        # idle (no audio) is a visible, varied look rather than black
+        idle = [fx.render_effect(p, coords, t) for t in (0.5, 3.1, 7.7, 12.2)]
+        assert max(f.max() for f in idle) > 0.05 and max(f.std() for f in idle) > 0.005, pid
+    assert set(AUDIO_GENERATORS) <= used  # every audio generator is showcased by a preset
+    assert len(set(KINETIC_GENERATORS) & used) >= 8
+    # audio presets really react
+    reactive = [pid for pid in AUDIO_PRESET_IDS
+                if any(fx.GENERATORS[layer["type"]].audio for layer in presets[pid]["layers"])]
+    assert len(reactive) >= 8
+    for pid in reactive:
+        p = presets[pid]
+        diff = float(np.abs(fx.render_effect(p, coords, 3.3, audio=_on_beat())
+                            - fx.render_effect(p, coords, 3.3)).mean())
+        assert diff > 0.005, pid
+    # keyframes stay inside the loop and the parameter range
+    for pid in AUDIO_PRESET_IDS:
+        for layer in presets[pid]["layers"]:
+            for kfs in (layer.get("keyframes") or {}).values():
+                assert all(k["t"] <= presets[pid]["loop_duration"] for k in kfs)
+
+
+def test_audio_presets_seeded_in_a_fresh_store_and_listed_in_catalog(tmp_path):
+    from chromaflow.storage import Store
+
+    store = Store(tmp_path / "fresh.db")
+    try:
+        assert set(AUDIO_PRESET_IDS) <= set(store.view()["effects"])
+    finally:
+        store.close()
+    cat = {g["type"]: g for g in fx.generator_catalog()}
+    assert {n for n, g in cat.items() if g["audio"]} == set(AUDIO_GENERATORS)

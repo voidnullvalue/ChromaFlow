@@ -1,6 +1,6 @@
 import { api } from "../api";
 import { clone, h, mount } from "../dom";
-import { FAMILIES, effectFamily, effectGradient, gradientCss, generatorFamily, liveTargetLabel, onIntent } from "../fxmeta";
+import { FAMILIES, effectFamily, effectGradient, gradientCss, generatorFamily, isAudioEffect, isAudioLayer, liveTargetLabel, onIntent } from "../fxmeta";
 import { icon } from "../icons";
 import { MOD_KEY } from "../palette";
 import { errorMessage, store } from "../store";
@@ -376,7 +376,7 @@ export function renderEffects(root: HTMLElement): () => void {
           h(
             "span",
             { class: "effect-item-main" },
-            h("span", { class: "effect-item-name", text: e.name }),
+            h("span", { class: "effect-item-name" }, e.name, isAudioEffect(e) ? badge("Audio", "audio") : null),
             h("span", { class: "muted small effect-item-meta", text: `${effectFamily(e)} · ${nLayers} layer${nLayers === 1 ? "" : "s"} · ${e.loop_duration}s` }),
             h("span", { class: "effect-strip", style: { background: effectGradient(e) } }),
           ),
@@ -779,7 +779,7 @@ export function renderEffects(root: HTMLElement): () => void {
       h(
         "span",
         { class: "layer-titles" },
-        h("span", { class: "layer-type", text: gen?.label || layer.type }),
+        h("span", { class: "layer-type" }, gen?.label || layer.type, isAudioLayer(layer) ? badge("Audio", "audio") : null),
         h("span", { class: "layer-sub muted small", text: `${family}${total > 1 ? (idx === 0 ? " · base" : idx === total - 1 ? " · top" : "") : ""}${gen?.description ? ` · ${gen.description}` : ""}` }),
       ),
       palStops ? h("span", { class: "layer-palette-mini", style: { background: gradientCss(palStops) }, title: "Palette" }) : null,
@@ -819,7 +819,7 @@ export function renderEffects(root: HTMLElement): () => void {
       labeled(
         "Generator",
         selectEl(
-          (store.catalog?.generators || []).map((g: any) => ({ value: g.type, label: g.label })),
+          (store.catalog?.generators || []).map((g: any) => ({ value: g.type, label: g.audio ? `${g.label} · audio` : g.label })),
           layer.type,
           (v) => {
             const replacement = defaultLayer(v);
@@ -903,12 +903,30 @@ export function renderEffects(root: HTMLElement): () => void {
         h("div", { class: "editor-banner-strip", style: { background: effectGradient(draft) } }),
         h("div", { class: "row gap-sm wrap" },
           badge(effectFamily(draft), "violet"),
+          isAudioEffect(draft) ? badge("Audio", "audio") : null,
           badge(`${nLayers} layer${nLayers === 1 ? "" : "s"}`, "neutral"),
           badge(`${draft.loop_duration}s loop`, "neutral"),
           badge(String(draft.coordinate_mode), "neutral"),
         ),
       ),
     );
+    if (isAudioEffect(draft)) {
+      const au = store.engine?.audio;
+      const on = !!au?.enabled && au?.state !== "error";
+      editorBox.appendChild(
+        h(
+          "div",
+          { class: `notice ${on ? "success" : "warn"} audio-hint` },
+          icon("audio", 16),
+          h("span", {
+            text: on
+              ? "This effect reacts to live audio; previews and playback use the current analysis."
+              : "This effect reacts to audio, but audio input is off or unavailable — previews show its idle glow. ",
+          }),
+          on ? null : h("a", { class: "link", href: "#/audio", text: "Set up audio" }),
+        ),
+      );
+    }
     const meta = h("div", { class: "form-grid" });
     meta.appendChild(labeled("Name", textInput(draft.name, { onInput: (v) => {
       draft.name = v;
@@ -967,7 +985,7 @@ export function renderEffects(root: HTMLElement): () => void {
 
     const addRow = h("div", { class: "layer-add-row" });
     const newLayerSel = selectEl(
-      (store.catalog?.generators || []).map((g: any) => ({ value: g.type, label: g.label })),
+      (store.catalog?.generators || []).map((g: any) => ({ value: g.type, label: g.audio ? `${g.label} · audio` : g.label })),
       "solid",
       undefined,
     );

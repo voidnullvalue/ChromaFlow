@@ -20,6 +20,7 @@ dependencies = [
 
 [project.optional-dependencies]
 dev = ["pytest>=8", "httpx>=0.27"]
+audio = ["sounddevice>=0.4"]
 
 [project.scripts]
 chromaflow = "chromaflow.__main__:main"

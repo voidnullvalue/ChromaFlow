@@ -10,7 +10,7 @@ import logging
 import os
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import numpy as np
 from fastapi import FastAPI, Query, Request, WebSocket, WebSocketDisconnect
@@ -120,6 +120,14 @@ class ConfigImportReq(BaseModel):
     config: dict[str, Any]
     dry_run: bool = True
     confirm: bool = False
+
+
+class SyntheticTestReq(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    pattern: Literal["music", "pulse", "tone", "sweep"] = "music"
+    bpm: float = Field(default=120.0, ge=40.0, le=220.0)
+    tone_hz: float = Field(default=440.0, ge=20.0, le=16000.0)
+    duration_s: float = Field(default=10.0, ge=1.0, le=120.0)
 
 
 class RestoreReq(BaseModel):
@@ -325,6 +333,10 @@ def create_app(*, db_path: str | os.PathLike[str] | None = None,
     @asynccontextmanager
     async def lifespan(app: FastAPI):
         task: asyncio.Task | None = None
+        try:
+            engine.audio.apply_settings(store.get_settings().get("audio"))
+        except Exception as exc:  # noqa: BLE001 - audio is optional; never block startup
+            _LOGGER.warning("audio startup failed: %s", exc)
         if start_loop:
             engine.start_loop()
 
@@ -349,6 +361,10 @@ def create_app(*, db_path: str | os.PathLike[str] | None = None,
                 except (asyncio.CancelledError, Exception):  # noqa: BLE001
                     pass
             mqtt_bridge.close()
+            try:
+                engine.audio.close()
+            except Exception:  # noqa: BLE001
+                pass
             if start_loop:
                 await engine.stop_loop()
             else:
@@ -709,6 +725,7 @@ def create_app(*, db_path: str | os.PathLike[str] | None = None,
         diag = engine.diagnostics()
         snap = store.view()
         diag["mqtt"] = mqtt_bridge.status()
+        diag["audio"] = engine.audio.status(arrays=False)
         diag["store"] = {
             "db_path": str(store.db_path),
             "revision": store.revision,
@@ -870,8 +887,53 @@ def create_app(*, db_path: str | os.PathLike[str] | None = None,
                 m.pop("password", None)
             merged_mqtt.update(m)
             patch["mqtt"] = merged_mqtt
+        if "audio" in patch:
+            patch["audio"] = _merge_audio(current, patch["audio"])
         updated = store.set_settings(patch)
+        if "audio" in patch:
+            engine.audio.apply_settings(updated.get("audio"), retry=True)
         return _redacted_settings(updated)
+
+    # ------------------------------------------------------------------ audio
+
+    def _merge_audio(current: dict[str, Any], incoming: Any) -> dict[str, Any]:
+        if not isinstance(incoming, dict):
+            raise ValidationError("audio settings must be an object")
+        merged = dict(current.get("audio") or {})
+        merged.update(incoming)
+        return merged
+
+    @app.get("/api/audio/settings")
+    def get_audio_settings():
+        return store.get_settings().get("audio", {})
+
+    @app.put("/api/audio/settings")
+    def put_audio_settings(body: dict[str, Any]):
+        if not isinstance(body, dict):
+            raise ValidationError("audio settings payload must be an object")
+        updated = store.set_settings({"audio": _merge_audio(store.get_settings(), body)})
+        engine.audio.apply_settings(updated.get("audio"), retry=True)
+        return updated["audio"]
+
+    @app.get("/api/audio/status")
+    def get_audio_status():
+        return engine.audio.status()
+
+    @app.get("/api/audio/devices")
+    def get_audio_devices():
+        return engine.audio.list_devices()
+
+    @app.post("/api/audio/synthetic")
+    def post_audio_synthetic(req: SyntheticTestReq):
+        """Temporarily drive analysis from the synthetic generator (calibration/testing; not persisted)."""
+        engine.audio.start_synthetic_test(pattern=req.pattern, bpm=req.bpm, tone_hz=req.tone_hz,
+                                          duration_s=req.duration_s)
+        return engine.audio.status(arrays=False)
+
+    @app.delete("/api/audio/synthetic")
+    def delete_audio_synthetic():
+        engine.audio.stop_synthetic_test()
+        return engine.audio.status(arrays=False)
 
     @app.get("/api/config/export")
     def config_export():

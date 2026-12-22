@@ -18,7 +18,7 @@ ChromaFlow is a self-hosted, spatially aware lighting engine. It generates confi
 
 ### Non-goals for initial releases
 
-Replacing LedFx's audio processing, physically accurate optical illumination modeling, professional moving-head choreography, photogrammetry, and a cloud platform are not initial requirements. Art-Net and LedFx input bridging are extensions, not prerequisites for core DDP/sACN operation.
+Hardware-specific smart-light integrations (Hue, Nanoleaf, …), GIF/video playback, physically accurate optical illumination modeling, professional moving-head choreography, photogrammetry, and a cloud platform are not initial requirements. Art-Net and LedFx input bridging are extensions, not prerequisites for core DDP/sACN operation.
 
 ## 2. Core domain model
 
@@ -145,6 +145,8 @@ Provide deterministic behavior for degenerate/zero-width axes and unplaced fixtu
 | Modulation | Sine/breathing, triangle, noise, seeded random, phase offsets |
 | Procedural | Ocean/water, fire, cloud/plasma, lightning simulation |
 | Immersive scenes | Aurora curtains, fireworks, meteors, rain, vortex, galaxy nebula, matrix rain, laser fan, embers, kaleidoscope, DNA helix, confetti, ripple interference, silk/flame curtains, cyber tunnel |
+| Audio-reactive (spatial) | Audio energy wash, power bands, spectrum bars (axis or ring), 2D equalizer/waterfall, VU meter, audio wave, bass ripple, stereo field, onset sparks, pitch tracker |
+| Kinetic | Melt, twirl, scroll (gradient/bands/noise), wobble, bouncing packets, crawler, strobe, fade trails, pulse, glitch (strobe/pulse/glitch optionally beat-synced) |
 | Timing | Looping keyframes, easing, playback speed and phase |
 | Composition | Replace/normal, add, multiply, screen, mix, overlay, soft light, lighten, darken and difference |
 | Transition | Fade, crossfade, dissolve, directional wipe |
@@ -160,7 +162,32 @@ Effect definitions should be portable, versioned JSON documents with validation,
 - Save as reusable effect; duplicate, import/export and validate schema versions.
 - Keyframe timeline supports duration and interpolation, with logical looping and smooth wraparound.
 
+Generators receive a context `(coords, t, params, palette, audio)`. `audio` is an immutable snapshot (section 5.1); with no audio it is deterministic silence, so every effect remains a pure function of its inputs and previews stay reproducible.
+
 Example: Deep Ocean uses a 120-second palette cycle, a downward 20-second spatial wave and a 15-second slow breathing layer. It can target selected water lights, ambient fixtures, or the whole room without rewriting the definition.
+
+### 5.1 Audio subsystem
+
+`chromaflow/audio.py` is split so the maths is testable without hardware:
+
+| Part | Responsibility |
+| --- | --- |
+| `synth_block()` | Stateless, block-size-independent deterministic signals (`music`, `pulse`, `tone`, `sweep`) addressed by absolute sample index. |
+| `AudioAnalysis` | Pure analysis core: feed mono/stereo float blocks, get an `AudioSnapshot`. No threads, clock or I/O. |
+| `AudioSnapshot` | Frozen result: `level`, `peak`, `bands{bass,low_mid,mid,high_mid,treble}`, 64-bin log `spectrum` (30 Hz–16 kHz), 128-sample `waveform` (zero-crossing triggered scope), 36-row `history` (12 Hz, newest first, for waterfalls), `beat`/`beat_strength`/`since_beat`/`last_beat_at`/`beat_count`, `bpm`, `left`/`right`/`balance` (−1..1). All values 0..1 on a dB scale unless noted. |
+| `AudioAnalyzer` | Lifecycle owner: applies `AudioSettings`, runs one worker thread (`chromaflow-audio`, daemon), publishes snapshots, reports `state` (`disabled`/`starting`/`running`/`ended`/`error`) and `last_error`. `threaded=False` plus `advance()`/`feed()` give fully deterministic tests. |
+
+Analysis details: Hann-windowed 2048-point FFT (zero-padded ×2) per block (~45 Hz); bands are RMS-summed over fixed Hz ranges; spectrum bins are peak-picked in log-spaced ranges with a +2.5 dB/octave display tilt; level/bands/spectrum use instant attack and exponential release controlled by `decay`; `sensitivity` sets the dB floor (−30…−80 dB); `gain` and `offset` calibrate; a slow AGC (8 s half-life, boost only, ≤40×) lifts quiet sources. Beats are positive weighted spectral flux above an adaptive threshold (`mean + k·σ`, relative-to-mean gate, absolute floor, 200 ms refractory, warm-up), with `beat_sensitivity` scaling the thresholds; BPM folds inter-onset intervals into 60–180 BPM, rejects outliers and smooths. Silence is gated to exact zeros and never beats.
+
+Engine integration: the engine applies settings when the store revision changes, takes **one** snapshot per tick and passes it to `Compositor.render_scene/render_live_effect`; previews call the compositor without a snapshot and get the analyzer's *current* snapshot through `Compositor.audio_provider`. Any analyzer failure falls back to silence; the render loop is never interrupted. The worker thread is created only while audio is enabled, stopped (and joined) on disable, settings change, engine stop and app shutdown. Snapshots older than 1.5 s are treated as silence so a stalled capture device cannot freeze visuals.
+
+Settings (`settings.audio`, persisted, backward compatible — missing means defaults): `enabled`, `source` (`synthetic|file|device`), `device`, `file_path`, `file_loop`, `gain` (0.1–10), `offset` (±0.5), `sensitivity`, `decay`, `beat_sensitivity` (0–1), `agc`, `synthetic_pattern`, `synthetic_bpm`, `synthetic_tone_hz`. API: `GET/PUT /api/audio/settings`, `GET /api/audio/status`, `GET /api/audio/devices`, `POST/DELETE /api/audio/synthetic` (temporary calibration signal). Audio endpoints use the same authentication as the rest of `/api`; no credentials are stored in audio settings.
+
+Spatial adaptation: every audio generator maps the snapshot into normalised effect coordinates — band zones along an axis or radius (`audio_power`), frequency along one axis and amplitude/time along another (`spectrum_bars`, `eq2d`), propagation delay proportional to distance from `origin` using the loudness history (`audio_wave`), rings born at the beat and travelling outward at `speed` (`bass_ripple`), left/right channel energy anchored to opposite ends of an axis (`stereo_field`), beat-seeded spark bursts from `origin` (`onset_sparks`), dominant pitch mapped to an axis position (`audio_pitch`). Because coordinates are normalised per fixture/group/world, the same effect adapts to a strip, a wall, or a multi-room installation.
+
+### 5.2 LedFx parity (audio and effects)
+
+See the matrix in the README. Summary: audio capture/analysis, reactive and kinetic effect families, meters and beat/BPM are implemented natively and spatially; deliberate differences are the absence of non-DDP/sACN device integrations (Hue, Nanoleaf, Govee, Art-Net, OpenRGB, serial), no GIF/image/video/text effects, no per-virtual blur/mirror filters, no LedFx plugin or API compatibility, and stateless effects (no persistent per-pixel simulations such as Game of Life).
 
 ## 6. Groups, scenes and automation
 
@@ -176,11 +203,12 @@ MQTT topics and REST endpoints expose discovery/status, scene start/stop/pause, 
 
 | Page | Function |
 | --- | --- |
-| Dashboard | Active scenes, playback, master brightness, status, release controls. |
+| Dashboard | Active scenes, playback, master brightness, status, release controls, compact audio meter. |
 | Devices | Discover/import, configure, patch, identify, test and inspect. |
 | Spaces | 3D/orthographic spatial room editor, geometry templates and live preview. |
 | Groups | Create and edit selections; highlight members in spatial editor. |
-| Effects | Preset library, layer editor, palette/keyframe controls, preview/play. |
+| Audio | Source/device/file selection, gain, sensitivity, decay and beat controls, live level/band/stereo/beat meters, spectrum and waveform. |
+| Effects | Preset library (Audio family filter, AUDIO badges), layer editor, palette/keyframe controls, preview/play. |
 | Scenes | Multi-group assignments, priority, transitions and activation. |
 | Automation | MQTT control settings, schedules and playlists. |
 | Diagnostics | Frame rate, timing, packet counters, errors and management reachability where available. |

@@ -590,3 +590,38 @@ def test_catalog_exposes_new_generators_palettes_blends_and_presets_preview(clie
     eff = next(e for e in fx.preset_effects() if e["id"] == "preset-midnight-aurora")
     r = client.post("/api/preview/effect", json={"effect": eff, "group_ids": ["g1"], "t": 3.0})
     assert r.status_code == 200 and r.json()["transmits"] is False
+
+
+def test_catalog_flags_audio_reactive_generators_and_lists_new_presets(client):
+    cat = client.get("/api/catalog").json()
+    gens = {g["type"]: g for g in cat["generators"]}
+    for name in ("audio_energy", "spectrum_bars", "vu_meter", "bass_ripple", "stereo_field"):
+        assert gens[name]["audio"] is True
+    for name in ("melt", "twirl", "scroll", "wobble", "bounce", "crawler", "strobe", "fade", "pulse", "glitch"):
+        assert name in gens and gens[name]["audio"] is False
+    assert "vu" in {p["id"] for p in cat["palettes"]}
+    ids = {e["id"] for e in client.get("/api/effects").json()}
+    assert {"preset-bass-cathedral", "preset-glitch-storm", "preset-vu-pillars"} <= ids
+
+
+def test_effect_preview_works_with_audio_disabled_and_enabled(store):
+    from chromaflow.audio import AudioAnalyzer
+
+    make_room(store)
+    eng = Engine(store, send_enabled=False, audio=AudioAnalyzer(threaded=False))
+    app = create_app(store=store, engine=eng, start_loop=False, start_mqtt=False)
+    with TestClient(app) as client:
+        _preview_audio_roundtrip(client, eng)
+
+
+def _preview_audio_roundtrip(client, eng):
+    effect = {"id": "tmp", "name": "Bars", "coordinate_mode": "group", "loop_duration": 10.0,
+              "layers": [{"type": "vu_meter", "params": {"axis": "x", "track": 0.0}}]}
+    r = client.post("/api/preview/effect", json={"effect": effect, "group_ids": ["g1"], "t": 0.0})
+    assert r.status_code == 200 and r.json()["transmits"] is False
+    assert r.json()["fixtures"]["f1"] == [0, 0, 0]  # disabled audio = deterministic silence
+    client.put("/api/audio/settings", json={"enabled": True, "source": "synthetic",
+                                            "synthetic_pattern": "tone", "synthetic_tone_hz": 1000})
+    eng.audio.advance(1.5)  # drive the manual (thread-less) analyzer
+    r = client.post("/api/preview/effect", json={"effect": effect, "group_ids": ["g1"], "t": 0.0})
+    assert r.status_code == 200 and max(r.json()["fixtures"]["f1"]) > 50

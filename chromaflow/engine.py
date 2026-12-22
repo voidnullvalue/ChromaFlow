@@ -21,6 +21,7 @@ from zoneinfo import ZoneInfo
 import numpy as np
 
 from . import effects as fx
+from .audio import SILENT, AudioAnalyzer, AudioSnapshot
 from .compositor import Compositor
 from .models import HEX_RE
 from .storage import Conflict, NotFound, ValidationError
@@ -35,11 +36,14 @@ class EngineError(RuntimeError):
 
 class Engine:
     def __init__(self, store, *, clock: Callable[[], float] | None = None,
-                 send_enabled: bool = True):
+                 send_enabled: bool = True, audio: AudioAnalyzer | None = None):
         self.store = store
         self.clock = clock or time.monotonic
         self.send_enabled = send_enabled
-        self.compositor = Compositor(store)
+        # Audio analysis is lazy: nothing is captured until settings.audio.enabled is true.
+        self.audio = audio if audio is not None else AudioAnalyzer()
+        self._audio_rev = -1
+        self.compositor = Compositor(store, audio_provider=self.audio.snapshot)
         self.transport = Transport(store)
         self.lock = threading.RLock()
         self._task: asyncio.Task | None = None
@@ -604,6 +608,20 @@ class Engine:
                 sent.append(did)
         return sent
 
+    # ------------------------------------------------------------------ audio
+
+    def _audio_for_tick(self, settings: dict[str, Any]) -> AudioSnapshot:
+        """Apply changed audio settings, then take the single snapshot shared by this frame."""
+        try:
+            rev = self.store.revision
+            if rev != self._audio_rev:
+                self._audio_rev = rev
+                self.audio.apply_settings(settings.get("audio"))
+            return self.audio.snapshot()
+        except Exception as exc:  # noqa: BLE001 - audio problems must never stop the render loop
+            _LOGGER.warning("audio snapshot failed: %s", exc)
+            return SILENT
+
     # ------------------------------------------------------------------ tick / loop
 
     def tick(self, now: float | None = None) -> None:
@@ -616,6 +634,7 @@ class Engine:
             snapshot = self.store.view()
             settings = self.store.get_settings()
             target_fps = max(1.0, float(settings.get("target_fps", 30.0)))
+            audio_snap = self._audio_for_tick(settings)
 
             if self._last_tick_at is not None and now > self._last_tick_at:
                 if (now - self._last_tick_at) > (1.5 / target_fps):
@@ -649,11 +668,11 @@ class Engine:
                 try:
                     if live_running:
                         new_colors = self.compositor.render_live_effect(
-                            self.live_effect, self.live_effect_fixture_ids, t
+                            self.live_effect, self.live_effect_fixture_ids, t, audio_snap
                         )
                     else:
                         new_colors = self.compositor.render_scene(
-                            scene, t, self.live_param_overrides or None
+                            scene, t, self.live_param_overrides or None, audio_snap
                         )
                 except Exception as exc:  # noqa: BLE001 - rendering failure surfaces but loop survives
                     self.last_loop_error = f"render: {exc}"
@@ -782,6 +801,10 @@ class Engine:
                 pass
         with self.lock:
             self._stop_locked(self.clock())
+        try:
+            self.audio.close()
+        except Exception:  # noqa: BLE001
+            pass
         self.transport.close()
 
     @property
@@ -861,7 +884,14 @@ class Engine:
                 "loop_running": self.loop_running,
                 "uptime_s": max(0.0, now - self.started_at),
                 "last_loop_error": self.last_loop_error,
+                "audio": self._audio_state(),
             }
+
+    def _audio_state(self) -> dict[str, Any]:
+        try:
+            return self.audio.compact_status()
+        except Exception as exc:  # noqa: BLE001
+            return {"enabled": False, "state": "error", "last_error": str(exc)}
 
     def live_pixels(self, max_per_fixture: int = 128, max_total: int = 4096) -> dict[str, Any]:
         """Bounded per-pixel preview colors for the 3D view (no network output)."""
@@ -943,5 +973,6 @@ class Engine:
                     "schedules": schedules,
                 },
                 "devices": devices,
+                "audio": self.audio.status(arrays=False),
                 "state": self.state(),
             }

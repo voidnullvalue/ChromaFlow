@@ -7,6 +7,7 @@ const ICONS: Record<string, string> = {
   scenes: '<rect x="2" y="4" width="20" height="16" rx="2"/><path d="M2 9h20M7 4v5M12 4v5M17 4v5"/><path d="M10 13l5 2.5-5 2.5v-5z"/>',
   automation: '<circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/><path d="M19 3l2 2"/>',
   diagnostics: '<path d="M3 12h4l2-7 4 14 2-7h6"/>',
+  audio: '<path d="M3 10v4M7 7v10M11 3v18M15 8v8M19 11v2M22 12h0"/>',
   play: '<path d="M6 4l14 8-14 8V4z"/>',
   pause: '<rect x="6" y="4" width="4" height="16" rx="1"/><rect x="14" y="4" width="4" height="16" rx="1"/>',
   stop: '<rect x="5" y="5" width="14" height="14" rx="2"/>',

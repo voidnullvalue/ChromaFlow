@@ -525,6 +525,45 @@ class MqttSettings(StrictModel):
         return v
 
 
+AUDIO_SOURCES = ("synthetic", "file", "device")
+SYNTH_PATTERNS = ("music", "pulse", "tone", "sweep")
+
+
+class AudioSettings(StrictModel):
+    """Audio input / analysis configuration (disabled by default; nothing is captured until enabled)."""
+
+    enabled: bool = False
+    source: Literal["synthetic", "file", "device"] = "synthetic"
+    device: str | None = Field(default=None, max_length=256)
+    file_path: str | None = Field(default=None, max_length=1024)
+    file_loop: bool = True
+    gain: float = Field(default=1.0, ge=0.1, le=10.0)
+    offset: float = Field(default=0.0, ge=-0.5, le=0.5)
+    sensitivity: float = Field(default=0.5, ge=0.0, le=1.0)
+    decay: float = Field(default=0.5, ge=0.0, le=1.0)
+    beat_sensitivity: float = Field(default=0.5, ge=0.0, le=1.0)
+    agc: bool = True
+    synthetic_pattern: Literal["music", "pulse", "tone", "sweep"] = "music"
+    synthetic_bpm: float = Field(default=120.0, ge=40.0, le=220.0)
+    synthetic_tone_hz: float = Field(default=440.0, ge=20.0, le=16000.0)
+
+    @field_validator("device", "file_path")
+    @classmethod
+    def _clean(cls, v: str | None) -> str | None:
+        if v is None:
+            return None
+        v = v.strip()
+        if "\x00" in v:
+            raise ValueError("value must not contain NUL characters")
+        return v or None
+
+    @model_validator(mode="after")
+    def _source_ready(self) -> AudioSettings:
+        if self.enabled and self.source == "file" and not self.file_path:
+            raise ValueError("file_path is required when the audio source is 'file'")
+        return self
+
+
 class EngineSettings(StrictModel):
     id: str = "settings"
     target_fps: float = Field(default=30.0, ge=1.0, le=120.0)
@@ -533,6 +572,7 @@ class EngineSettings(StrictModel):
     timezone: str = "UTC"
     autoplay_scene_id: str | None = None
     mqtt: MqttSettings = Field(default_factory=MqttSettings)
+    audio: AudioSettings = Field(default_factory=AudioSettings)
     api_token: str = ""
 
     @field_validator("timezone")
