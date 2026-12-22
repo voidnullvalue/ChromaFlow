@@ -192,59 +192,69 @@ export function renderEffects(root: HTMLElement): () => void {
       ),
     );
     if (live) {
+      const targetKey = live.target?.kind === "space" ? `space:${live.target.space_id}`
+        : live.target?.kind === "device" ? `device:${live.target.device_id}`
+        : live.target?.kind === "groups" && live.target.group_ids?.length ? `group:${live.target.group_ids[0]}`
+        : "all";
+      if ([...liveTargetSelect.options].some((o) => o.value === targetKey)) {
+        liveTarget = targetKey;
+        liveTargetSelect.value = targetKey;
+      }
       body.appendChild(h("p", { class: "muted small", text: `Playing “${live.name}” live on ${liveTargetLabel(live.target)}${live.fixture_count ? ` (${live.fixture_count} fixture${live.fixture_count === 1 ? "" : "s"})` : ""}.` }));
-      body.appendChild(
-        h("div", { class: "row gap-sm wrap" },
-          btn("Stop live output", {
-            icon: "stop",
-            variant: "danger",
-            small: true,
-            onClick: async () => {
-              try {
-                store.engine = await api("/engine/stop", { method: "POST" });
-                store.notifyEngine();
-                toast("Live output stopped", "info", 1800);
-              } catch (e) {
-                toast(errorMessage(e), "error", 3200);
-              }
-            },
-          }),
-        ),
-      );
-    } else {
-      body.appendChild(
-        h("div", { class: "row gap-sm wrap align-center" },
-          h("span", { class: "muted small", text: "Target" }),
-          liveTargetSelect,
-        ),
-      );
-      body.appendChild(
-        btn("Play on outputs", {
-          icon: "zap",
-          variant: "primary",
-          disabled: !draft,
-          title: "Enable output for the target's devices and start this effect live",
+    }
+    body.appendChild(
+      h("div", { class: "row gap-sm wrap align-center" },
+        h("span", { class: "muted small", text: "Target" }),
+        liveTargetSelect,
+      ),
+    );
+    const controls = h("div", { class: "row gap-sm wrap" });
+    controls.appendChild(
+      btn(live ? "Switch live effect" : "Play on outputs", {
+        icon: live ? "refresh" : "zap",
+        variant: "primary",
+        disabled: !draft,
+        title: live ? "Replace the running live effect with this effect on the selected target (no stop needed)" : "Enable output for the target's devices and start this effect live",
+        onClick: async () => {
+          if (!draft) { toast("Select or create an effect first", "error"); return; }
+          const wasLive = !!store.engine?.live_effect;
+          const payload: any = { effect: clone(draft), brightness: 1.0, enable_outputs: true };
+          if (liveTarget.startsWith("space:")) payload.space_id = liveTarget.slice(6);
+          else if (liveTarget.startsWith("device:")) payload.device_id = liveTarget.slice(7);
+          else if (liveTarget.startsWith("group:")) payload.group_ids = [liveTarget.slice(6)];
+          try {
+            const res = await api("/engine/live-effect", { body: payload });
+            store.engine = res;
+            store.notifyEngine();
+            await store.refreshKind("devices");
+            const n = (res.live_enabled_devices || []).length;
+            toast(`${wasLive ? `Switched live output to “${draft.name}”` : "Live effect started"}${n ? ` — enabled ${n} device output${n === 1 ? "" : "s"}` : ""}`, "success", 3000);
+          } catch (e) {
+            toast(errorMessage(e), "error", 3400);
+          }
+        },
+      }),
+    );
+    if (live) {
+      controls.appendChild(
+        btn("Stop live output", {
+          icon: "stop",
+          variant: "ghost",
+          small: true,
           onClick: async () => {
-            if (!draft) { toast("Select or create an effect first", "error"); return; }
-            const payload: any = { effect: clone(draft), brightness: 1.0, enable_outputs: true };
-            if (liveTarget.startsWith("space:")) payload.space_id = liveTarget.slice(6);
-            else if (liveTarget.startsWith("device:")) payload.device_id = liveTarget.slice(7);
-            else if (liveTarget.startsWith("group:")) payload.group_ids = [liveTarget.slice(6)];
             try {
-              const res = await api("/engine/live-effect", { body: payload });
-              store.engine = res;
+              store.engine = await api("/engine/stop", { method: "POST" });
               store.notifyEngine();
-              await store.refreshKind("devices");
-              const n = (res.live_enabled_devices || []).length;
-              toast(`Live effect started${n ? ` — enabled ${n} device output${n === 1 ? "" : "s"}` : ""}`, "success", 3000);
+              toast("Live output stopped", "info", 1800);
             } catch (e) {
-              toast(errorMessage(e), "error", 3400);
+              toast(errorMessage(e), "error", 3200);
             }
           },
         }),
       );
-      body.appendChild(h("p", { class: "muted small", text: "Starts this effect on the chosen room, device, group, or all placed fixtures. Targeted device outputs are enabled automatically; preview remains packet-free." }));
     }
+    body.appendChild(controls);
+    body.appendChild(h("p", { class: "muted small", text: live ? "Pick another effect in the library and press Switch live effect to switch directly without stopping first." : "Starts this effect on the chosen room, device, group, or all placed fixtures. Targeted device outputs are enabled automatically; preview remains packet-free." }));
     mount(liveHost, body);
   }
   fillLiveTargets();

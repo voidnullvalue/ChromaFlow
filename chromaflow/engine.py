@@ -114,7 +114,7 @@ class Engine:
         if scene is None:
             raise NotFound(f"scene {scene_id} not found")
         now = self.clock()
-        had_active = bool(self.active_scene_id and self.playing)
+        had_active = bool((self.active_scene_id or self.live_effect is not None) and self.playing)
         from_colors: dict[str, np.ndarray] = {}
         prev_devices: set[str] = set(self.active_device_ids) if had_active else set()
         if had_active and self.last_linear:
@@ -227,6 +227,23 @@ class Engine:
         """Ad-hoc live playback of one effect (not added to scenes/groups/effects)."""
         with self.lock:
             now = self.clock()
+            snap = self.store.view()
+            if fixture_ids is not None:
+                target_fids = set(fixture_ids)
+            else:
+                target_fids = {pl["fixture_id"] for pl in snap["placements"].values()} or set(snap["fixtures"])
+            target_devs = {
+                snap["fixtures"][fid]["device_id"] for fid in target_fids
+                if fid in snap["fixtures"] and snap["fixtures"][fid]["device_id"] in snap["devices"]
+            }
+            # Switching targets: release devices no longer covered, keep shared devices seamless.
+            for did in set(self.active_device_ids) - target_devs:
+                dev = snap["devices"].get(did)
+                if dev is not None and dev.get("output_enabled", True):
+                    try:
+                        self._release_device(dev, self.last_buffers.get(did), now)
+                    except Exception:  # noqa: BLE001
+                        pass
             self.live_effect = copy.deepcopy(effect)
             self.live_effect_fixture_ids = list(fixture_ids) if fixture_ids is not None else None
             self.live_effect_brightness = max(0.0, min(1.0, float(brightness)))

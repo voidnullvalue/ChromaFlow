@@ -50,6 +50,8 @@ class DeviceLink:
         self.address: str | None = None
         self.resolve_error: str | None = None
         self.sock: socket.socket | None = None
+        self._resolve_retry_at = 0.0
+        self._attempt_at = 0.0
 
         self.packets_sent = 0
         self.bytes_sent = 0
@@ -86,12 +88,22 @@ class DeviceLink:
     # ------------------------------------------------------------------ socket
 
     def open(self) -> None:
+        if self.sock is not None:
+            return
+        now = time.time()
         try:
             infos = socket.getaddrinfo(self.host, self.port, socket.AF_INET, socket.SOCK_DGRAM)
             self.address = str(infos[0][4][0])
+            self.resolve_error = None
+            self._resolve_retry_at = 0.0
         except OSError as exc:
-            self.resolve_error = f"address resolution failed for {self.host}: {exc}"
+            msg = f"address resolution failed for {self.host}: {exc}"
+            self.resolve_error = msg
             self.address = None
+            self._resolve_retry_at = now + 10.0
+            # Do not flood diagnostics: log/record an unresolved host once per minute.
+            if self.last_error != msg or self.last_error_at is None or (now - self.last_error_at) >= 60.0:
+                self._record_error(msg)
             return
         try:
             sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -106,6 +118,8 @@ class DeviceLink:
         except OSError as exc:
             self.resolve_error = f"socket creation failed: {exc}"
             self.sock = None
+            self._resolve_retry_at = now + 10.0
+            self._record_error(self.resolve_error)
 
     def close(self) -> None:
         if self.sock is not None:
@@ -123,9 +137,18 @@ class DeviceLink:
         return (self.address or self.host), self.port
 
     def _send_packets(self, packets: list[tuple[str, int, bytes]]) -> bool:
+        now = time.time()
         if self.sock is None:
-            self._record_error(self.resolve_error or "socket not open")
+            if now >= self._resolve_retry_at:
+                self.open()
+            if self.sock is None:
+                return False
+        # After a send failure, retry at most once per second instead of flooding
+        # the same unreachable endpoint at target FPS.
+        if self.consecutive_errors > 0 and (now - self._attempt_at) < 1.0:
+            self.frames_skipped += 1
             return False
+        self._attempt_at = now
         ok = True
         for host, port, data in packets:
             try:
@@ -197,7 +220,7 @@ class DeviceLink:
             "last_ok_at": self.last_ok_at,
             "last_send_at": self.last_send_at,
             "resolve_error": self.resolve_error if self.sock is None else None,
-            "state": "error" if (self.errors and self.consecutive_errors > 0) else "ok",
+            "state": "error" if ((self.sock is None and self.resolve_error) or (self.errors and self.consecutive_errors > 0)) else "ok",
         }
 
 

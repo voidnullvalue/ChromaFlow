@@ -969,7 +969,6 @@ export function renderSpaces(root: HTMLElement): () => void {
     const grpSel = selectEl(groupOpts, previewGroupId, (v) => (previewGroupId = v));
     grpSel.disabled = previewMode !== "effect";
     const live = store.engine?.live_effect;
-    const isRoomLive = !!(live && live.target?.kind === "space" && live.target.space_id === currentSpaceId);
     previewBar.append(
       h("span", { class: "preview-tag" }, icon("eye", 14), "Preview"),
       modeSel,
@@ -986,37 +985,50 @@ export function renderSpaces(root: HTMLElement): () => void {
         },
       }),
       h("span", { class: "grow" }),
-      btn(isRoomLive ? "Stop live" : "Send live", {
-        icon: isRoomLive ? "stop" : "zap",
+      btn(live ? "Switch live" : "Send live", {
+        icon: "zap",
         small: true,
-        variant: isRoomLive ? "danger" : "primary",
-        disabled: !isRoomLive && (previewMode !== "effect" || !previewEffectId || !currentSpaceId),
-        title: "Play the selected effect live on fixtures placed in this room (auto-enables their device outputs)",
+        variant: "primary",
+        disabled: (previewMode !== "effect" || !previewEffectId || !currentSpaceId),
+        title: live
+          ? "Replace the running live effect with this effect in this room (no stop needed)"
+          : "Play the selected effect live on fixtures placed in this room (auto-enables their device outputs)",
         onClick: async () => {
           try {
-            if (isRoomLive) {
-              store.engine = await api("/engine/stop", { method: "POST" });
-              store.notifyEngine();
-              toast("Live output stopped", "info", 1800);
-            } else {
-              const eff = store.byId("effects", previewEffectId);
-              const sp = currentSpace();
-              if (!eff || !sp) { toast("Select an effect and a room first", "error"); return; }
-              const res = await api("/engine/live-effect", {
-                body: { effect: clone(eff), space_id: sp.id, brightness: 1.0, enable_outputs: true },
-              });
-              store.engine = res;
-              store.notifyEngine();
-              await store.refreshKind("devices");
-              const n = (res.live_enabled_devices || []).length;
-              toast(`Live ${eff.name} on ${sp.name}${n ? ` — enabled ${n} device${n === 1 ? "" : "s"}` : ""}`, "success", 2800);
-            }
+            const eff = store.byId("effects", previewEffectId);
+            const sp = currentSpace();
+            const wasLive = !!store.engine?.live_effect;
+            if (!eff || !sp) { toast("Select an effect and a room first", "error"); return; }
+            const res = await api("/engine/live-effect", {
+              body: { effect: clone(eff), space_id: sp.id, brightness: 1.0, enable_outputs: true },
+            });
+            store.engine = res;
+            store.notifyEngine();
+            await store.refreshKind("devices");
+            const n = (res.live_enabled_devices || []).length;
+            toast(`${wasLive ? `Switched live to ${eff.name}` : `Live ${eff.name}`} on ${sp.name}${n ? ` — enabled ${n} device${n === 1 ? "" : "s"}` : ""}`, "success", 2800);
             renderPreviewBar();
           } catch (e) {
             toast(errorMessage(e), "error", 3400);
           }
         },
       }),
+      ...(live ? [btn("Stop live", {
+        icon: "stop",
+        small: true,
+        variant: "danger",
+        title: "Stop the running live output",
+        onClick: async () => {
+          try {
+            store.engine = await api("/engine/stop", { method: "POST" });
+            store.notifyEngine();
+            toast("Live output stopped", "info", 1800);
+            renderPreviewBar();
+          } catch (e) {
+            toast(errorMessage(e), "error", 3400);
+          }
+        },
+      })] : []),
     );
   }
 

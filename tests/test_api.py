@@ -393,11 +393,20 @@ def test_room_outputs_and_live_effect_targets(client, store):
     # Device target auto-enables a disabled device output.
     dev = store.view()["devices"]["d1"]
     store.put("devices", {**dev, "output_enabled": False})
+    store.put("effects", {"id": "fxblue", "name": "Blue", "loop_duration": 10, "coordinate_mode": "group",
+                          "layers": [{"type": "solid", "params": {"color": "#0000ff"}}]})
     r = client.post("/api/engine/live-effect", json={"effect_id": "fxred", "device_id": "d1"})
     assert r.status_code == 200, r.text
     assert r.json()["live_effect"]["target"] == {"kind": "device", "device_id": "d1"}
     assert "Dev 1" in r.json()["live_enabled_devices"]
     assert store.view()["devices"]["d1"]["output_enabled"] is True
+    # Switching effects does not require stopping the running live effect first.
+    r = client.post("/api/engine/live-effect", json={"effect_id": "fxblue", "device_id": "d1"})
+    assert r.status_code == 200, r.text
+    switched = r.json()
+    assert switched["playing"] is True and switched["live_effect"]["name"] == "Blue"
+    assert switched["live_effect"]["target"] == {"kind": "device", "device_id": "d1"}
+    assert client.post("/api/engine/stop").json()["live_effect"] is None
     # Room outputs can be switched off again.
     r = client.put("/api/spaces/room/outputs", json={"enabled": False})
     assert r.status_code == 200 and store.view()["devices"]["d1"]["output_enabled"] is False
