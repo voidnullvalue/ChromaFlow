@@ -91,7 +91,11 @@ export function renderEffects(root: HTMLElement): () => void {
   const saveBtn = btn("Save effect", { icon: "save", variant: "primary", onClick: () => save() });
   const previewErr = h("div");
 
+  let liveTarget = "all";
+  let lastLiveSig = "";
   const groupSelect = h("select", { class: "input select" });
+  const liveTargetSelect = h("select", { class: "input select" });
+  const liveHost = h("div", { class: "live-box" });
   const previewToggle = iconBtn("pause", "Pause preview", () => {
     previewPlaying = !previewPlaying;
     previewToggle.replaceChildren(icon(previewPlaying ? "pause" : "play", 15));
@@ -138,6 +142,7 @@ export function renderEffects(root: HTMLElement): () => void {
         previewErr,
         previewBox,
         h("p", { class: "muted small preview-note", text: "Samples this draft effect against the selected group’s real coordinates at the current time. Never activates outputs." }),
+        liveHost,
       ),
     ),
   );
@@ -153,6 +158,97 @@ export function renderEffects(root: HTMLElement): () => void {
     };
   }
   fillGroupSelect();
+
+  function fillLiveTargets() {
+    mount(liveTargetSelect);
+    const opts: Array<[string, string]> = [["all", "All placed fixtures"]];
+    for (const sp of store.entities.spaces) opts.push([`space:${sp.id}`, `Room — ${sp.name}`]);
+    for (const dev of store.entities.devices) opts.push([`device:${dev.id}`, `Device — ${dev.name}`]);
+    for (const g of store.entities.groups) opts.push([`group:${g.id}`, `Group — ${g.name}`]);
+    for (const [val, label] of opts) liveTargetSelect.appendChild(h("option", { value: val, text: label }));
+    if (!opts.some(([val]) => val === liveTarget)) liveTarget = "all";
+    liveTargetSelect.value = liveTarget;
+    liveTargetSelect.onchange = () => { liveTarget = liveTargetSelect.value; };
+  }
+
+  function liveTargetLabel(target: any): string {
+    if (!target || target.kind === "all") return "all placed fixtures";
+    if (target.kind === "space") return `room ${store.byId("spaces", target.space_id)?.name || target.space_id}`;
+    if (target.kind === "device") return `device ${store.byId("devices", target.device_id)?.name || target.device_id}`;
+    if (target.kind === "groups") return `group${(target.group_ids || []).length === 1 ? "" : "s"} ${(target.group_ids || []).map((id: string) => store.byId("groups", id)?.name || id).join(", ")}`;
+    return target.kind;
+  }
+
+  function renderLiveControls() {
+    const live = store.engine?.live_effect;
+    const sig = `${live ? `${live.name}|${JSON.stringify(live.target || {})}` : "off"}|${draft ? (draft.id || "draft") : "none"}`;
+    if (sig === lastLiveSig && liveHost.childElementCount) return;
+    lastLiveSig = sig;
+    const body = h("div", { class: "stack" });
+    body.appendChild(
+      h("div", { class: "row gap-sm wrap align-center" },
+        h("span", { class: "panel-title", text: "Live outputs" }),
+        live ? badge("live", "live") : badge("preview only", "violet"),
+      ),
+    );
+    if (live) {
+      body.appendChild(h("p", { class: "muted small", text: `Playing “${live.name}” live on ${liveTargetLabel(live.target)}${live.fixture_count ? ` (${live.fixture_count} fixture${live.fixture_count === 1 ? "" : "s"})` : ""}.` }));
+      body.appendChild(
+        h("div", { class: "row gap-sm wrap" },
+          btn("Stop live output", {
+            icon: "stop",
+            variant: "danger",
+            small: true,
+            onClick: async () => {
+              try {
+                store.engine = await api("/engine/stop", { method: "POST" });
+                store.notifyEngine();
+                toast("Live output stopped", "info", 1800);
+              } catch (e) {
+                toast(errorMessage(e), "error", 3200);
+              }
+            },
+          }),
+        ),
+      );
+    } else {
+      body.appendChild(
+        h("div", { class: "row gap-sm wrap align-center" },
+          h("span", { class: "muted small", text: "Target" }),
+          liveTargetSelect,
+        ),
+      );
+      body.appendChild(
+        btn("Play on outputs", {
+          icon: "zap",
+          variant: "primary",
+          disabled: !draft,
+          title: "Enable output for the target's devices and start this effect live",
+          onClick: async () => {
+            if (!draft) { toast("Select or create an effect first", "error"); return; }
+            const payload: any = { effect: clone(draft), brightness: 1.0, enable_outputs: true };
+            if (liveTarget.startsWith("space:")) payload.space_id = liveTarget.slice(6);
+            else if (liveTarget.startsWith("device:")) payload.device_id = liveTarget.slice(7);
+            else if (liveTarget.startsWith("group:")) payload.group_ids = [liveTarget.slice(6)];
+            try {
+              const res = await api("/engine/live-effect", { body: payload });
+              store.engine = res;
+              store.notifyEngine();
+              await store.refreshKind("devices");
+              const n = (res.live_enabled_devices || []).length;
+              toast(`Live effect started${n ? ` — enabled ${n} device output${n === 1 ? "" : "s"}` : ""}`, "success", 3000);
+            } catch (e) {
+              toast(errorMessage(e), "error", 3400);
+            }
+          },
+        }),
+      );
+      body.appendChild(h("p", { class: "muted small", text: "Starts this effect on the chosen room, device, group, or all placed fixtures. Targeted device outputs are enabled automatically; preview remains packet-free." }));
+    }
+    mount(liveHost, body);
+  }
+  fillLiveTargets();
+  renderLiveControls();
 
   function markDirty() {
     dirty = true;
@@ -197,6 +293,7 @@ export function renderEffects(root: HTMLElement): () => void {
     previewT = 0;
     buildList();
     buildEditor();
+    renderLiveControls();
   }
 
   function newEffect() {
@@ -214,6 +311,7 @@ export function renderEffects(root: HTMLElement): () => void {
     previewT = 0;
     buildList();
     buildEditor();
+    renderLiveControls();
   }
 
   async function save() {
@@ -267,7 +365,7 @@ export function renderEffects(root: HTMLElement): () => void {
       draft = null;
       const first = store.entities.effects[0];
       if (first) selectEffect(first.id);
-      else buildEditor();
+      else { draft = null; renderLiveControls(); buildEditor(); }
       buildList();
       toast("Effect deleted", "success");
     } catch (e) {
@@ -767,13 +865,20 @@ export function renderEffects(root: HTMLElement): () => void {
   const unsub = store.subscribe((what) => {
     if (what === "all") {
       fillGroupSelect();
+      fillLiveTargets();
       buildList();
+      renderLiveControls();
     } else if (what === "effects") {
       buildList();
       if (!draft && store.entities.effects.length) selectEffect(store.entities.effects[0].id);
-    } else if (what === "groups") {
-      fillGroupSelect();
+      renderLiveControls();
+    } else if (what === "groups" || what === "spaces" || what === "devices") {
+      fillLiveTargets();
+      renderLiveControls();
     }
+  });
+  const unsubEngine = store.subscribeEngine(() => {
+    if (!disposed) renderLiveControls();
   });
 
   buildList();
@@ -784,5 +889,6 @@ export function renderEffects(root: HTMLElement): () => void {
   return () => {
     disposed = true;
     unsub();
+    unsubEngine();
   };
 }

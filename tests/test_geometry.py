@@ -143,6 +143,27 @@ def test_polyline_uniform_arc_spacing_and_degenerate():
         geo.generate_geometry({"type": "polyline", "points": [[0, 0, 0]]}, 4)
 
 
+def test_polyline_per_segment_led_counts():
+    geom = {"type": "polyline", "points": [[0, 0, 0], [3, 0, 0], [3, 4, 0]], "counts": [3, 5]}
+    norm = geo.validate_geometry(geom, 8)
+    assert norm["counts"] == [3, 5]
+    pts = geo.generate_geometry(geom, 8)
+    # first segment includes both endpoints (3 LEDs across 3 m)
+    assert np.allclose(pts[:3], [[0, 0, 0], [1.5, 0, 0], [3, 0, 0]])
+    # later segments exclude the shared corner, end at their endpoint (5 LEDs over 4 m)
+    assert np.allclose(pts[3:], [[3, 0.8, 0], [3, 1.6, 0], [3, 2.4, 0], [3, 3.2, 0], [3, 4.0, 0]])
+    assert pts.shape == (8, 3)
+    # optional counts: blank falls back to arc-length resampling
+    plain = geo.validate_geometry({"type": "polyline", "points": [[0, 0, 0], [1, 0, 0]]}, 4)
+    assert "counts" not in plain
+    with pytest.raises(geo.GeometryError):
+        geo.validate_geometry(dict(geom, counts=[3]), 8)
+    with pytest.raises(geo.GeometryError):
+        geo.validate_geometry(dict(geom, counts=[2, 5]), 8)
+    with pytest.raises(geo.GeometryError):
+        geo.validate_geometry(dict(geom, counts=[0, 8]), 8)
+
+
 def test_points_exact_count():
     pts = geo.generate_geometry({"type": "points", "points": [[0, 0, 0], [1, 2, 3]]}, 2)
     assert pts.tolist() == [[0.0, 0.0, 0.0], [1.0, 2.0, 3.0]]

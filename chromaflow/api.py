@@ -91,6 +91,22 @@ class PreviewEffectReq(BaseModel):
     t: float | None = None
 
 
+class SpaceOutputsReq(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    enabled: bool
+
+
+class LiveEffectReq(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    effect: dict[str, Any] | None = None
+    effect_id: str | None = None
+    space_id: str | None = None
+    device_id: str | None = None
+    group_ids: list[str] | None = None
+    brightness: float = Field(default=1.0, ge=0.0, le=1.0)
+    enable_outputs: bool = True
+
+
 class LedfxImportReq(BaseModel):
     model_config = ConfigDict(extra="forbid")
     config: Any
@@ -582,6 +598,97 @@ def create_app(*, db_path: str | os.PathLike[str] | None = None,
     @app.delete("/api/engine/test")
     def engine_test_stop(device_id: str | None = None):
         return engine.stop_test(device_id)
+
+    @app.put("/api/spaces/{space_id}/outputs")
+    def space_outputs(space_id: str, req: SpaceOutputsReq):
+        snap = store.view()
+        if space_id not in snap["spaces"]:
+            raise NotFound(f"space {space_id} not found")
+        fixture_ids = {pl["fixture_id"] for pl in snap["placements"].values() if pl["space_id"] == space_id}
+        device_ids = sorted({
+            snap["fixtures"][fid]["device_id"] for fid in fixture_ids
+            if fid in snap["fixtures"] and snap["fixtures"][fid]["device_id"] in snap["devices"]
+        })
+        updates = []
+        for did in device_ids:
+            dev = snap["devices"][did]
+            if bool(dev.get("output_enabled", True)) != req.enabled:
+                updates.append(("devices", {**dev, "output_enabled": req.enabled}))
+        if updates:
+            store.put_many(updates)
+        after = store.view()
+        return {
+            "space_id": space_id,
+            "enabled": req.enabled,
+            "devices": [
+                {"id": did, "name": after["devices"][did]["name"],
+                 "output_enabled": bool(after["devices"][did].get("output_enabled", True))}
+                for did in device_ids
+            ],
+        }
+
+    @app.post("/api/engine/live-effect")
+    def engine_live_effect(req: LiveEffectReq):
+        snap = store.view()
+        if (req.effect is None) == (req.effect_id is None):
+            raise ValidationError("provide exactly one of effect or effect_id")
+        if req.effect_id is not None:
+            effect = snap["effects"].get(req.effect_id)
+            if effect is None:
+                raise NotFound(f"effect {req.effect_id} not found")
+        else:
+            effect = validate_model("effects", req.effect or {})
+            fx.validate_effect(effect)
+        target_kinds = int(bool(req.space_id)) + int(bool(req.device_id)) + int(bool(req.group_ids))
+        if target_kinds > 1:
+            raise ValidationError("provide at most one of space_id, device_id or group_ids")
+        meta: dict[str, Any] = {"kind": "all"}
+        if req.space_id:
+            if req.space_id not in snap["spaces"]:
+                raise NotFound(f"space {req.space_id} not found")
+            fixture_ids = sorted({pl["fixture_id"] for pl in snap["placements"].values()
+                                  if pl["space_id"] == req.space_id})
+            meta = {"kind": "space", "space_id": req.space_id}
+        elif req.device_id:
+            if req.device_id not in snap["devices"]:
+                raise NotFound(f"device {req.device_id} not found")
+            fixture_ids = sorted(fid for fid, fix in snap["fixtures"].items()
+                                 if fix["device_id"] == req.device_id)
+            meta = {"kind": "device", "device_id": req.device_id}
+        elif req.group_ids:
+            fids: set[str] = set()
+            for gid in req.group_ids:
+                group = snap["groups"].get(gid)
+                if group is None:
+                    raise ValidationError(f"unknown group {gid!r}")
+                fids.update(m["fixture_id"] for m in group["members"])
+            fixture_ids = sorted(fid for fid in fids if fid in snap["fixtures"])
+            meta = {"kind": "groups", "group_ids": list(req.group_ids)}
+        else:
+            fixture_ids = sorted({pl["fixture_id"] for pl in snap["placements"].values()})
+            if not fixture_ids:
+                fixture_ids = sorted(snap["fixtures"])
+            meta = {"kind": "all"}
+        if not fixture_ids:
+            raise ValidationError("no fixtures matched the live effect target")
+        enabled_names: list[str] = []
+        if req.enable_outputs:
+            device_ids = sorted({
+                snap["fixtures"][fid]["device_id"] for fid in fixture_ids
+                if fid in snap["fixtures"] and snap["fixtures"][fid]["device_id"] in snap["devices"]
+            })
+            updates = []
+            for did in device_ids:
+                dev = snap["devices"][did]
+                if not dev.get("output_enabled", True):
+                    updates.append(("devices", {**dev, "output_enabled": True}))
+                    enabled_names.append(dev["name"])
+            if updates:
+                store.put_many(updates)
+        result = engine.start_live_effect(effect, fixture_ids, brightness=req.brightness, meta=meta)
+        result["live_enabled_devices"] = enabled_names
+        result["live_fixture_count"] = len(fixture_ids)
+        return result
 
     @app.post("/api/engine/effect-param")
     def engine_effect_param(req: EffectParamReq):

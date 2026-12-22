@@ -369,6 +369,44 @@ def test_settings_redaction_and_preservation(client, store):
     assert client.put("/api/settings", json={"autoplay_scene_id": "nope"}).status_code == 400
 
 
+def test_room_outputs_and_live_effect_targets(client, store):
+    make_room(store, enabled=False)
+    store.put("effects", {"id": "fxred", "name": "Red", "loop_duration": 10, "coordinate_mode": "group",
+                          "layers": [{"type": "solid", "params": {"color": "#ff0000"}}]})
+    r = client.put("/api/spaces/room/outputs", json={"enabled": True})
+    assert r.status_code == 200
+    body = r.json()
+    assert body["enabled"] is True and [d["name"] for d in body["devices"]] == ["Dev 1"]
+    assert store.view()["devices"]["d1"]["output_enabled"] is True
+    # Space-targeted live effect renders onto fixtures in that room.
+    r = client.post("/api/engine/live-effect", json={"effect_id": "fxred", "space_id": "room"})
+    assert r.status_code == 200, r.text
+    state = r.json()
+    assert state["playing"] is True and state["live_effect"]["target"] == {"kind": "space", "space_id": "room"}
+    assert state["live_fixture_count"] == 1
+    eng = client.app_state.engine
+    eng.tick(eng.clock())
+    assert "f1" in eng.last_linear and "d1" in eng.active_device_ids
+    # Stop clears live effect.
+    stopped = client.post("/api/engine/stop").json()
+    assert stopped["live_effect"] is None and stopped["playing"] is False
+    # Device target auto-enables a disabled device output.
+    dev = store.view()["devices"]["d1"]
+    store.put("devices", {**dev, "output_enabled": False})
+    r = client.post("/api/engine/live-effect", json={"effect_id": "fxred", "device_id": "d1"})
+    assert r.status_code == 200, r.text
+    assert r.json()["live_effect"]["target"] == {"kind": "device", "device_id": "d1"}
+    assert "Dev 1" in r.json()["live_enabled_devices"]
+    assert store.view()["devices"]["d1"]["output_enabled"] is True
+    # Room outputs can be switched off again.
+    r = client.put("/api/spaces/room/outputs", json={"enabled": False})
+    assert r.status_code == 200 and store.view()["devices"]["d1"]["output_enabled"] is False
+    assert client.put("/api/spaces/nope/outputs", json={"enabled": True}).status_code == 404
+    assert client.post("/api/engine/live-effect", json={"effect_id": "fxred", "space_id": "nope"}).status_code == 404
+    assert client.post("/api/engine/live-effect", json={"effect_id": "fxred", "device_id": "d1",
+                                                        "space_id": "room"}).status_code == 400
+
+
 def test_trust_lan_auto_authorizes_private_clients_and_protects_public(tmp_path):
     store = Store(tmp_path / "t.db")
     eng = Engine(store, send_enabled=False)

@@ -293,6 +293,36 @@ class Compositor:
                 buf[wire_idx] = np.clip(cols * brightness, 0.0, 1.0)
         return colors_by_fixture
 
+    def render_live_effect(self, effect: dict[str, Any], fixture_ids: list[str] | None, t: float
+                           ) -> dict[str, np.ndarray]:
+        """Render an ad-hoc effect for a set of fixtures (or all placed fixtures) live."""
+        snap = self.store.view()
+        fixtures = snap["fixtures"]
+        placements = self.geometry_map()
+        spaces = snap["spaces"]
+        if fixture_ids is None:
+            placed = {pl["fixture_id"] for pl in placements.values()}
+            ids = [fid for fid in fixtures if fid in placed] or list(fixtures)
+        else:
+            ids = [fid for fid in fixture_ids if fid in fixtures]
+        if not ids:
+            return {}
+        group = {"id": "__live__", "members": [{"fixture_id": fid} for fid in ids]}
+        built = self.build_assignment(
+            {"group_id": "__live__", "effect_id": "__live_effect__", "priority": 0, "brightness": 1.0},
+            0, fixtures, placements, spaces, {"__live__": group}, {"__live_effect__": effect},
+        )
+        rendered = self.render_effect_for_targets(built, t)
+        colors: dict[str, np.ndarray] = {}
+        for fid, (wire_idx, cols) in rendered.items():
+            fixture = fixtures[fid]
+            buf = colors.get(fid)
+            if buf is None:
+                buf = np.zeros((fixture["pixel_count"], 3), dtype=float)
+                colors[fid] = buf
+            buf[wire_idx] = np.clip(cols, 0.0, 1.0)
+        return colors
+
     # ------------------------------------------------------------------ device encoding
 
     def encode_device_linear(self, device: dict[str, Any], lin: np.ndarray,

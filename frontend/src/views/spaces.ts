@@ -181,7 +181,25 @@ function geometryParamFields(g: any, pixelCount: number): HTMLElement {
         ta.classList.add("invalid");
       }
     });
-    box.appendChild(h("div", { class: "field span-2" }, h("span", { class: "field-label", text: "Waypoints JSON [[x,y,z], …]" }), ta, h("span", { class: "field-hint", text: "Uniform arc-length resampling to the fixture’s pixel count." })));
+    box.appendChild(h("div", { class: "field span-2" }, h("span", { class: "field-label", text: "Waypoints JSON [[x,y,z], …]" }), ta, h("span", { class: "field-hint", text: "Uniform arc-length resampling to the fixture’s pixel count, or use per-segment LED counts below." })));
+    const countsInput = textInput(Array.isArray(g.counts) ? g.counts.join(", ") : "", { placeholder: "e.g. 36, 64" });
+    countsInput.addEventListener("change", () => {
+      const raw = countsInput.value.trim();
+      if (!raw) {
+        delete g.counts;
+        countsInput.classList.remove("invalid");
+        return;
+      }
+      const parts = raw.split(/[\s,]+/).filter(Boolean).map(Number);
+      if (!parts.length || !parts.every((n) => Number.isInteger(n) && n >= 1)) {
+        countsInput.classList.add("invalid");
+        return;
+      }
+      countsInput.classList.remove("invalid");
+      g.counts = parts;
+    });
+    const segCount = Math.max(1, (Array.isArray(g.points) ? g.points.length : 2) - 1);
+    box.appendChild(h("div", { class: "field span-2" }, h("span", { class: "field-label", text: "LEDs per segment (comma separated)" }), countsInput, h("span", { class: "field-hint", text: `Optional: ${segCount} segment${segCount === 1 ? "" : "s"}; positive integers summing to ${pixelCount}. Blank = uniform arc-length resampling.` })));
   } else if (type === "points") {
     const placeholder = JSON.stringify(Array.from({ length: Math.min(pixelCount, 3) }, (_, i) => [i * 0.05, 0, 0]));
     const ta = h("textarea", { class: "input textarea mono", rows: 4, placeholder });
@@ -680,6 +698,44 @@ export function renderSpaces(root: HTMLElement): () => void {
     const unplaced = store.entities.fixtures.filter((f) => !placedIds.has(f.id));
 
     sideBox.appendChild(h("div", { class: "divider" }));
+    const roomDeviceMap = new Map<string, any>();
+    for (const pl of placementsHere) {
+      const plFix = store.byId("fixtures", pl.fixture_id);
+      const plDev = plFix ? store.byId("devices", plFix.device_id) : null;
+      if (plDev) roomDeviceMap.set(plDev.id, plDev);
+    }
+    const roomDevices = [...roomDeviceMap.values()];
+    if (roomDevices.length) {
+      const onCount = roomDevices.filter((d: any) => d.output_enabled).length;
+      const allOn = onCount === roomDevices.length;
+      sideBox.appendChild(
+        h(
+          "div",
+          { class: "room-outputs" },
+          h("div", { class: "row gap-sm align-center wrap" },
+            h("span", { class: "side-heading-inline", text: "Room outputs" }),
+            badge(`${onCount}/${roomDevices.length} on`, onCount ? "live" : "muted"),
+            btn(allOn ? "Room outputs OFF" : "Room outputs ON", {
+              icon: "power",
+              small: true,
+              variant: allOn ? "ghost" : "primary",
+              title: allOn ? "Disable output for all devices with fixtures in this room" : "Enable output for all devices with fixtures in this room",
+              onClick: async () => {
+                try {
+                  await api(`/spaces/${currentSpaceId}/outputs`, { method: "PUT", body: { enabled: !allOn } });
+                  await store.refreshKind("devices");
+                  await store.refreshEngine();
+                  toast(!allOn ? `Room outputs ON (${roomDevices.length} device${roomDevices.length === 1 ? "" : "s"})` : "Room outputs OFF", "success", 2200);
+                } catch (e) {
+                  toast(errorMessage(e), "error");
+                }
+              },
+            }),
+          ),
+          h("div", { class: "muted small", text: roomDevices.map((d: any) => `${d.name}: ${d.output_enabled ? "ON" : "OFF"}`).join(" · ") }),
+        ),
+      );
+    }
     sideBox.appendChild(h("div", { class: "side-heading" }, h("span", { text: "Placed in this space" }), badge(String(placementsHere.length), "neutral")));
     if (placementsHere.length === 0) {
       sideBox.appendChild(h("p", { class: "muted small pad-sm", text: "Nothing placed here yet. Place a fixture from the list below." }));
@@ -912,6 +968,8 @@ export function renderSpaces(root: HTMLElement): () => void {
     const groupOpts = [{ value: "__all__", label: "All fixtures" }, ...store.entities.groups.map((g: any) => ({ value: g.id, label: g.name }))];
     const grpSel = selectEl(groupOpts, previewGroupId, (v) => (previewGroupId = v));
     grpSel.disabled = previewMode !== "effect";
+    const live = store.engine?.live_effect;
+    const isRoomLive = !!(live && live.target?.kind === "space" && live.target.space_id === currentSpaceId);
     previewBar.append(
       h("span", { class: "preview-tag" }, icon("eye", 14), "Preview"),
       modeSel,
@@ -925,6 +983,38 @@ export function renderSpaces(root: HTMLElement): () => void {
         onClick: () => {
           previewPlaying = !previewPlaying;
           renderPreviewBar();
+        },
+      }),
+      h("span", { class: "grow" }),
+      btn(isRoomLive ? "Stop live" : "Send live", {
+        icon: isRoomLive ? "stop" : "zap",
+        small: true,
+        variant: isRoomLive ? "danger" : "primary",
+        disabled: !isRoomLive && (previewMode !== "effect" || !previewEffectId || !currentSpaceId),
+        title: "Play the selected effect live on fixtures placed in this room (auto-enables their device outputs)",
+        onClick: async () => {
+          try {
+            if (isRoomLive) {
+              store.engine = await api("/engine/stop", { method: "POST" });
+              store.notifyEngine();
+              toast("Live output stopped", "info", 1800);
+            } else {
+              const eff = store.byId("effects", previewEffectId);
+              const sp = currentSpace();
+              if (!eff || !sp) { toast("Select an effect and a room first", "error"); return; }
+              const res = await api("/engine/live-effect", {
+                body: { effect: clone(eff), space_id: sp.id, brightness: 1.0, enable_outputs: true },
+              });
+              store.engine = res;
+              store.notifyEngine();
+              await store.refreshKind("devices");
+              const n = (res.live_enabled_devices || []).length;
+              toast(`Live ${eff.name} on ${sp.name}${n ? ` — enabled ${n} device${n === 1 ? "" : "s"}` : ""}`, "success", 2800);
+            }
+            renderPreviewBar();
+          } catch (e) {
+            toast(errorMessage(e), "error", 3400);
+          }
         },
       }),
     );
@@ -1013,6 +1103,8 @@ export function renderSpaces(root: HTMLElement): () => void {
     // Geometry type + fields
     const geom = propDraft.geometry;
     const typeOptions = (single ? ["point"] : ["strip", "matrix", "ring", "sphere", "polyline", "points"]).map((t) => ({ value: t, label: t[0].toUpperCase() + t.slice(1) }));
+    const geomBox = h("div");
+    const refreshGeomFields = () => mount(geomBox, geometryParamFields(propDraft.geometry, fix?.pixel_count || 1));
     form.appendChild(
       labeled(
         "Geometry template",
@@ -1024,12 +1116,12 @@ export function renderSpaces(root: HTMLElement): () => void {
             : v === "sphere" ? { type: "sphere", radius: 0.5 }
             : v === "polyline" ? { type: "polyline", points: [[-0.5, 0, 0], [0.5, 0, 0]] }
             : { type: "points", points: [] };
-          renderProps();
+          refreshGeomFields();
         }),
       ),
     );
     propsBox.appendChild(form);
-    const geomBox = geometryParamFields(propDraft.geometry, fix?.pixel_count || 1);
+    refreshGeomFields();
     propsBox.appendChild(geomBox);
 
     // Coverage
@@ -1104,10 +1196,16 @@ export function renderSpaces(root: HTMLElement): () => void {
       btn("Apply changes", { icon: "check", variant: "primary", onClick: apply }),
       btn("Revert", { icon: "refresh", variant: "ghost", onClick: () => renderProps() }),
       h("span", { class: "grow" }),
-      btn("Identify", { icon: "target", variant: "soft", small: true, title: "Bounded white fill test on this fixture's device", onClick: async () => {
+      btn("Identify", { icon: "target", variant: "soft", small: true, title: "Bounded white pixel test on this fixture's device (auto-enables output)", onClick: async () => {
         const devObj = dev || (fix ? store.byId("devices", fix.device_id) : null);
         if (!devObj) { toast("Device not found", "error"); return; }
         try {
+          if (!devObj.output_enabled) {
+            const saved = await api(`/devices/${devObj.id}`, { method: "PUT", body: { ...devObj, output_enabled: true } });
+            await store.refreshKind("devices");
+            await store.refreshEngine();
+            toast(`Output enabled for ${saved.name || devObj.name}`, "info", 1500);
+          }
           store.engine = await api("/engine/test", { body: { device_id: devObj.id, mode: "pixel", pixel_index: fix?.start_pixel ?? 0, color: "#ffffff", duration_s: 2.0 } });
           store.notifyEngine();
           toast(`Identify sent to ${devObj.name} (2 s, pixel ${fix?.start_pixel ?? 0})`, "success");
@@ -1177,7 +1275,9 @@ export function renderSpaces(root: HTMLElement): () => void {
         ? `Preview error: ${previewError}`
         : previewMode === "effect"
           ? `effect preview · t=${previewT.toFixed(1)}s · packet-free`
-          : `active output preview · ${store.engine?.active_scene_id ? store.byId("scenes", store.engine.active_scene_id)?.name || "scene" : "no active scene"} · read-only`;
+          : store.engine?.live_effect
+            ? `live output · ${store.engine.live_effect.name} · ${store.engine.live_effect.fixture_count ?? "?"} fixture${store.engine.live_effect.fixture_count === 1 ? "" : "s"}`
+            : `active output preview · ${store.engine?.active_scene_id ? store.byId("scenes", store.engine.active_scene_id)?.name || "scene" : "no active scene"} · read-only`;
       previewStatus.classList.toggle("error", !!previewError);
       timer = window.setTimeout(previewTick, 160);
     }
@@ -1207,11 +1307,19 @@ export function renderSpaces(root: HTMLElement): () => void {
       if (what === "placements") loadGeometry();
     } else if (what === "effects" || what === "groups") {
       renderPreviewBar();
+    } else if (what === "devices") {
+      renderSide();
     }
   });
+  let lastLiveKey = "";
   const unsubEngine = store.subscribeEngine(() => {
-    if (disposed || previewMode !== "active") return;
-    // previewTick reads engine state on its own cadence
+    if (disposed) return;
+    const live = store.engine?.live_effect;
+    const key = live ? `${live.name}|${JSON.stringify(live.target || {})}` : "";
+    if (key !== lastLiveKey) {
+      lastLiveKey = key;
+      renderPreviewBar();
+    }
   });
 
   ensureSpace();

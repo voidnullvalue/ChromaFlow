@@ -281,11 +281,46 @@ function openFixtureModal(device: any, existing?: any): void {
 
 function openTestModal(dev: any): void {
   const draft: any = { mode: "fill", color: "#ffffff", pixel_index: 0, duration_s: 2.0 };
+  const enabled = { value: !!dev.output_enabled };
   const errHost = h("div");
+  const outHost = h("div", { class: "span-2" });
+  const renderOutputState = () => {
+    mount(
+      outHost,
+      h(
+        "div",
+        { class: "row gap-sm wrap", style: { alignItems: "center" } },
+        badge(enabled.value ? "Output enabled" : "Output disabled", enabled.value ? "live" : "muted"),
+        btn(enabled.value ? "Turn output OFF" : "Turn output ON", {
+          icon: "power",
+          variant: enabled.value ? "ghost" : "primary",
+          small: true,
+          onClick: async () => {
+            try {
+              mount(errHost);
+              const next = !enabled.value;
+              const saved = await api(`/devices/${dev.id}`, { method: "PUT", body: { ...dev, output_enabled: next } });
+              enabled.value = next;
+              Object.assign(dev, saved);
+              await store.refreshKind("devices");
+              await store.refreshEngine();
+              toast(next ? `${dev.name} output ON` : `${dev.name} output OFF`, "success", 1800);
+              renderOutputState();
+            } catch (e) {
+              mount(errHost, errorBox(e));
+            }
+          },
+        }),
+        h("span", { class: "muted small", text: enabled.value ? "Testing is still explicit and time-bounded." : "Tests auto-enable output when you press Start." }),
+      ),
+    );
+  };
+  renderOutputState();
   const body = h(
     "div",
     { class: "form-grid" },
     h("p", { class: "muted small span-2", text: "Explicit, bounded test playback. Nothing is sent until you press Start, and transmission stops after the chosen duration." }),
+    outHost,
     labeled("Mode", selectEl([
       { value: "fill", label: "Fill whole device" },
       { value: "pixel", label: "Light one pixel" },
@@ -298,6 +333,15 @@ function openTestModal(dev: any): void {
   const start = async () => {
     try {
       mount(errHost);
+      if (!enabled.value) {
+        const saved = await api(`/devices/${dev.id}`, { method: "PUT", body: { ...dev, output_enabled: true } });
+        enabled.value = true;
+        Object.assign(dev, saved);
+        await store.refreshKind("devices");
+        await store.refreshEngine();
+        renderOutputState();
+        toast(`${dev.name} output enabled for test`, "info", 1800);
+      }
       const res = await api("/engine/test", { body: { device_id: dev.id, ...draft } });
       store.engine = res;
       store.notifyEngine();
@@ -364,7 +408,12 @@ function openSetupWizard(dev: any): void {
   const sendTest = async (mode: "fill" | "pixel", color = state.color, index = state.pixel_index, duration = state.duration_s) => {
     try {
       mount(errHost);
-      if (!draft.output_enabled) throw new Error("Device output is disabled — enable it above before testing.");
+      if (!draft.output_enabled) {
+        const saved = await saveDevice({ output_enabled: true }, `${dev.name} output enabled for testing`);
+        if (!saved) return;
+        draft.output_enabled = true;
+        rebuild();
+      }
       store.engine = await api("/engine/test", { body: { device_id: dev.id, mode, color, pixel_index: index, duration_s: duration } });
       store.notifyEngine();
       state.startedTest = true;
@@ -877,18 +926,23 @@ export function renderDevices(root: HTMLElement): () => void {
         h(
           "div",
           { class: "device-actions" },
-          h("label", { class: "check small" }, h("input", { type: "checkbox", checked: dev.output_enabled, onChange: async (e: any) => {
-            const enabled = e.target.checked;
-            try {
-              await api(`/devices/${dev.id}`, { method: "PUT", body: { ...dev, output_enabled: enabled } });
-              await store.refreshKind("devices");
-              await store.refreshEngine();
-              toast(enabled ? `Output enabled for ${dev.name}` : `${dev.name} released (output disabled)`, "success", 2200);
-            } catch (err) {
-              toast(errorMessage(err), "error");
-              e.target.checked = !enabled;
-            }
-          } }), h("span", { text: dev.output_enabled ? "Output on" : "Released" })),
+          btn(dev.output_enabled ? "Output ON" : "Output OFF", {
+            icon: "power",
+            variant: dev.output_enabled ? "primary" : "ghost",
+            small: true,
+            title: dev.output_enabled ? "Output is on — click to release/disable" : "Output is off — click to enable",
+            onClick: async () => {
+              const enabled = !dev.output_enabled;
+              try {
+                await api(`/devices/${dev.id}`, { method: "PUT", body: { ...dev, output_enabled: enabled } });
+                await store.refreshKind("devices");
+                await store.refreshEngine();
+                toast(enabled ? `${dev.name} output ON` : `${dev.name} output OFF (released)`, "success", 2200);
+              } catch (err) {
+                toast(errorMessage(err), "error");
+              }
+            },
+          }),
           btn(test ? "Stop test" : "Identify / test", {
             icon: test ? "stop" : "target",
             variant: test ? "danger" : "soft",

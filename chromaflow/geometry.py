@@ -176,7 +176,24 @@ def validate_geometry(geometry: dict[str, Any] | None, pixel_count: int) -> dict
             raise GeometryError("polyline needs a points list with at least two [x,y,z] points")
         pts = [_vec3(p, "polyline point") for p in raw]
         resample_polyline(np.array(pts), max(pixel_count, 1))
-        return {"type": "polyline", "points": pts}
+        out = {"type": "polyline", "points": pts}
+        raw_counts = geometry.get("counts")
+        if raw_counts is not None:
+            if not isinstance(raw_counts, list) or len(raw_counts) != len(pts) - 1:
+                raise GeometryError(
+                    f"polyline counts must have one entry per segment ({len(pts) - 1})"
+                )
+            counts: list[int] = []
+            for c in raw_counts:
+                if isinstance(c, bool) or not isinstance(c, (int, float)) or int(c) != c or int(c) < 1:
+                    raise GeometryError("polyline counts must be positive integers")
+                counts.append(int(c))
+            if sum(counts) != pixel_count:
+                raise GeometryError(
+                    f"polyline counts sum ({sum(counts)}) must equal fixture pixel count ({pixel_count})"
+                )
+            out["counts"] = counts
+        return out
 
     if gtype == "points":
         raw = geometry.get("points")
@@ -287,7 +304,19 @@ def generate_geometry(geometry: dict[str, Any] | None, pixel_count: int) -> np.n
         )
 
     if gtype == "polyline":
-        return resample_polyline(np.array(geom["points"], dtype=float), n)
+        pts = np.array(geom["points"], dtype=float)
+        counts = geom.get("counts")
+        if counts:
+            chunks: list[np.ndarray] = []
+            for i, count in enumerate(counts):
+                a, b = pts[i], pts[i + 1]
+                if i == 0:
+                    ts = np.linspace(0.0, 1.0, count) if count > 1 else np.array([0.0])
+                else:
+                    ts = np.arange(1, count + 1, dtype=float) / float(count)
+                chunks.append(a + (b - a) * ts[:, None])
+            return np.vstack(chunks)
+        return resample_polyline(pts, n)
 
     if gtype == "points":
         return np.array(geom["points"], dtype=float)

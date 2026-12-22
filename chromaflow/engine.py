@@ -8,6 +8,7 @@ computed for one monotonic timestamp shared by all effects and all devices.
 from __future__ import annotations
 
 import asyncio
+import copy
 import logging
 import threading
 import time
@@ -62,6 +63,11 @@ class Engine:
         # Runtime parameter overrides for the active scene: assignment index ->
         # layer index string -> {param: value}. Never persisted; cleared on scene change.
         self.live_param_overrides: dict[int, dict[str, dict[str, Any]]] = {}
+        # Ad-hoc live effect (not persisted): plays one effect on chosen fixtures.
+        self.live_effect: dict[str, Any] | None = None
+        self.live_effect_fixture_ids: list[str] | None = None
+        self.live_effect_brightness: float = 1.0
+        self.live_effect_meta: dict[str, Any] = {}
 
         # Timers
         self._last_sent_at: dict[str, float] = {}
@@ -120,6 +126,10 @@ class Engine:
         self.resume_at = now
         self.last_linear = None
         self.transition = None
+        self.live_effect = None
+        self.live_effect_fixture_ids = None
+        self.live_effect_brightness = 1.0
+        self.live_effect_meta = {}
         self.live_param_overrides = {}
         if not keep_playlist:
             self.playlist_id = None
@@ -200,12 +210,40 @@ class Engine:
         self.active_fixture_ids = []
         self.active_device_ids = []
         self.live_param_overrides = {}
+        self.live_effect = None
+        self.live_effect_fixture_ids = None
+        self.live_effect_brightness = 1.0
+        self.live_effect_meta = {}
+        self.test_overrides.clear()
         self._last_sent_at.clear()
         self._last_keepalive_at.clear()
 
     def release_all(self) -> dict[str, Any]:
         """Stop playback and release every controlled output."""
         return self.stop_scene(mode=None)
+
+    def start_live_effect(self, effect: dict[str, Any], fixture_ids: list[str] | None = None,
+                          *, brightness: float = 1.0, meta: dict[str, Any] | None = None) -> dict[str, Any]:
+        """Ad-hoc live playback of one effect (not added to scenes/groups/effects)."""
+        with self.lock:
+            now = self.clock()
+            self.live_effect = copy.deepcopy(effect)
+            self.live_effect_fixture_ids = list(fixture_ids) if fixture_ids is not None else None
+            self.live_effect_brightness = max(0.0, min(1.0, float(brightness)))
+            self.live_effect_meta = dict(meta or {})
+            self.active_scene_id = None
+            self.playlist_id = None
+            self.playlist_index = 0
+            self.playing = True
+            self.paused = False
+            self.blackout = False
+            self.scene_time_offset = 0.0
+            self.resume_at = now
+            self.last_linear = None
+            self.transition = None
+            self.live_param_overrides = {}
+            self.test_overrides.clear()
+            return self.state()
 
     # ------------------------------------------------------------------ playlists
 
@@ -349,6 +387,8 @@ class Engine:
                 raise NotFound(f"device {device_id} not found")
             if not dev.get("output_enabled", True):
                 raise EngineError("device output is disabled (released); enable output before testing")
+            if self.live_effect is not None:
+                raise Conflict("a live effect is running; stop it before test playback")
             if self.active_scene_id and self._device_controlled_by_scene(snap, self.active_scene_id, device_id):
                 raise Conflict("device is active in the running scene; stop the scene before test playback")
             if mode == "pixel" and not (0 <= int(pixel_index) < dev["pixel_count"]):
@@ -579,21 +619,32 @@ class Engine:
                 # Active scene was deleted; stop cleanly.
                 self._stop_locked(now)
 
-            if self.active_scene_id and self.playing and scene is not None and not self.paused:
+            live_running = self.live_effect is not None
+            render_scene = not live_running and bool(self.active_scene_id and scene is not None)
+            if self.playing and not self.paused and (live_running or render_scene):
                 t = self._elapsed(now)
                 prev_scene_buffers = dict(self.last_buffers)
-                gain = float(settings.get("master_brightness", 1.0)) * float(scene.get("master_brightness", 1.0))
+                if live_running:
+                    gain = float(settings.get("master_brightness", 1.0)) * float(self.live_effect_brightness)
+                else:
+                    assert scene is not None
+                    gain = float(settings.get("master_brightness", 1.0)) * float(scene.get("master_brightness", 1.0))
                 try:
-                    new_colors = self.compositor.render_scene(
-                        scene, t, self.live_param_overrides or None
-                    )
+                    if live_running:
+                        new_colors = self.compositor.render_live_effect(
+                            self.live_effect, self.live_effect_fixture_ids, t
+                        )
+                    else:
+                        new_colors = self.compositor.render_scene(
+                            scene, t, self.live_param_overrides or None
+                        )
                 except Exception as exc:  # noqa: BLE001 - rendering failure surfaces but loop survives
                     self.last_loop_error = f"render: {exc}"
                     self.last_loop_error_at = time.time()
                     _LOGGER.exception("scene render failed")
                     new_colors = {}
                 dropped_devices: set[str] = set()
-                if self.transition is not None:
+                if render_scene and self.transition is not None:
                     tr = self.transition
                     p = (now - tr["start"]) / max(tr["duration"], 1e-6)
                     if p >= 1.0:
@@ -635,7 +686,7 @@ class Engine:
                         except Exception as exc:  # noqa: BLE001
                             _LOGGER.warning("release failed for %s: %s", did, exc)
 
-            elif self.active_scene_id and self.paused and self.last_buffers:
+            elif (self.active_scene_id or live_running) and self.paused and self.last_buffers:
                 # Hold the last frame: optional keepalive so receivers do not time out.
                 bufs = self.last_buffers
                 if self.blackout:
@@ -649,7 +700,7 @@ class Engine:
                 if now >= ov["until"] or dev is None or not dev.get("output_enabled", True):
                     del self.test_overrides[did]
                     continue
-                if did in self.active_device_ids and self.active_scene_id:
+                if did in self.active_device_ids and (self.active_scene_id or live_running):
                     continue
                 buf = ov["buffer"]
                 bpp = 3 if dev["channels"] == "RGB" else 4
@@ -738,7 +789,19 @@ class Engine:
             scene = snap["scenes"].get(self.active_scene_id) if self.active_scene_id else None
             elapsed = self._elapsed(now) if self.playing else 0.0
             master = float(settings.get("master_brightness", 1.0))
-            gain = master * (float(scene.get("master_brightness", 1.0)) if scene else 1.0)
+            if self.live_effect is not None:
+                gain = master * self.live_effect_brightness
+            else:
+                gain = master * (float(scene.get("master_brightness", 1.0)) if scene else 1.0)
+            live = None
+            if self.live_effect is not None:
+                live = {
+                    "name": self.live_effect.get("name") or self.live_effect.get("id") or "Live effect",
+                    "brightness": self.live_effect_brightness,
+                    "fixture_ids": self.live_effect_fixture_ids,
+                    "fixture_count": len(self.live_effect_fixture_ids) if self.live_effect_fixture_ids is not None else None,
+                    "target": self.live_effect_meta,
+                }
             preview: dict[str, list[int]] = {}
             if self.last_linear:
                 try:
@@ -761,6 +824,7 @@ class Engine:
             }
             return {
                 "active_scene_id": self.active_scene_id,
+                "live_effect": live,
                 "playlist_id": self.playlist_id,
                 "playlist_index": self.playlist_index,
                 "playing": self.playing,
