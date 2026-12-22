@@ -1,7 +1,8 @@
 import { api } from "../api";
-import { clone, h, mount } from "../dom";
+import { clone, h, mount, type Child } from "../dom";
 import { icon } from "../icons";
 import { Space3D, type TransformKind } from "../space3d";
+import { roomCenter, roomDims, round3, snapToSurfaces, yawToward } from "../spaceGeom";
 import { errorMessage, store } from "../store";
 import {
   badge,
@@ -21,6 +22,52 @@ import {
 } from "../ui";
 
 const FIXTURE_COLORS = ["#5eead4", "#a78bfa", "#f472b6", "#fbbf24", "#60a5fa", "#34d399", "#fb7185", "#c084fc"];
+
+const PREFS_KEY = "chromaflow.spaces.editor";
+
+/** Editor-only preferences (never sent to the backend). */
+function loadPrefs(): { surfaces: boolean; labels: boolean } {
+  try {
+    const raw = JSON.parse(localStorage.getItem(PREFS_KEY) || "{}");
+    return { surfaces: !!raw.surfaces, labels: raw.labels !== false };
+  } catch {
+    return { surfaces: false, labels: true };
+  }
+}
+
+function savePrefs(p: { surfaces: boolean; labels: boolean }): void {
+  try {
+    localStorage.setItem(PREFS_KEY, JSON.stringify(p));
+  } catch {
+    /* storage unavailable: preference just won't persist */
+  }
+}
+
+const AXES = ["x", "y", "z"] as const;
+
+function vec3Field(
+  values: number[],
+  step: number,
+  onChange: (i: number, v: number) => void,
+  opts: { tags?: string[]; min?: number } = {},
+): { el: HTMLElement; inputs: HTMLInputElement[] } {
+  const tags = opts.tags || ["X", "Y", "Z"];
+  const inputs = [0, 1, 2].map((i) => numberInput(values[i] ?? 0, { step, min: opts.min, onInput: (v) => onChange(i, v) }));
+  const el = h(
+    "div",
+    { class: "vec3-row compact" },
+    inputs.map((inp, i) => h("label", { class: `axis-field ax-${AXES[i]}` }, h("span", { class: "axis-tag", text: tags[i] }), inp)),
+  );
+  return { el, inputs };
+}
+
+function setVec(inputs: HTMLInputElement[], v: number[]): void {
+  inputs.forEach((inp, i) => (inp.value = String(round3(v[i] ?? 0))));
+}
+
+function propSection(title: string, ...children: Child[]): HTMLElement {
+  return h("section", { class: "prop-section" }, h("h5", { class: "prop-section-head", text: title }), ...children);
+}
 
 function isSingle(fix: any): boolean {
   return ["point-rgb", "point-rgbw"].includes(fix?.profile) || fix?.pixel_count === 1;
@@ -226,6 +273,9 @@ export function renderSpaces(root: HTMLElement): () => void {
   let redoStack: any[] = [];
   let historyBusy = false;
   let showAllRooms = true;
+  const prefs = loadPrefs();
+  let placingFixtureId: string | null = null;
+  let gizmoMode: "translate" | "rotate" | "scale" = "translate";
   let previewEffectId: string = "";
   let previewGroupId = "__all__";
   let previewMode: "effect" | "active" = "effect";
@@ -243,14 +293,12 @@ export function renderSpaces(root: HTMLElement): () => void {
 
   const sideBox = h("div", { class: "space-side-inner" });
   const propsBox = h("div", { class: "space-props-inner" });
-  const viewport = h("div", { class: "space-viewport" });
   const toolbar = h("div", { class: "space-toolbar" });
   const previewBar = h("div", { class: "space-preview-bar" });
-  const hint = h("div", { class: "space-hint muted small" });
+  const hint = h("div", { class: "space-hint" });
   const previewStatus = h("div", { class: "space-preview-status muted small mono" });
+  const viewport = h("div", { class: "space-viewport" }, hint, previewStatus);
   const propsTitle = h("div", { class: "panel-title", text: "Placement properties" });
-  const historyInfo = { canUndo: false, canRedo: false };
-  void historyInfo;
 
   function snapshotPlacements(): { placements: any[]; fixtures: any[] } {
     return {
@@ -259,11 +307,10 @@ export function renderSpaces(root: HTMLElement): () => void {
     };
   }
 
-  function recordHistory(): void {
-    undoStack.push(snapshotPlacements());
+  function pushHistory(before: { placements: any[]; fixtures: any[] }): void {
+    undoStack.push(before);
     if (undoStack.length > 60) undoStack.shift();
     redoStack = [];
-    renderToolbar();
   }
 
   async function applyPlacementSnapshot(snap: { placements?: any[]; fixtures?: any[] } | any[]): Promise<void> {
@@ -412,12 +459,11 @@ export function renderSpaces(root: HTMLElement): () => void {
     return false;
   }
 
-  async function applyTransformUpdates(updates: Array<{ placementId: string; kind: TransformKind; data: any }>): Promise<void> {
+  async function applyTransformUpdates(updates: Array<{ placementId: string; kind: TransformKind; data: any }>, message?: string): Promise<void> {
     if (!updates.length) return;
     const before = snapshotPlacements();
     const attempted: any[] = [];
     try {
-      let scaledAny = false;
       for (const u of updates) {
         const placement = store.byId("placements", u.placementId);
         if (!placement) continue;
@@ -429,7 +475,6 @@ export function renderSpaces(root: HTMLElement): () => void {
           if (u.data.position) payload.position = u.data.position;
         } else if (u.kind === "scale" && u.data.scale) {
           if (!scaleGeometry(payload.geometry, u.data.scale)) continue;
-          scaledAny = true;
         } else {
           continue;
         }
@@ -445,17 +490,14 @@ export function renderSpaces(root: HTMLElement): () => void {
       for (const item of attempted) {
         await api(`/placements/${item.id}`, { method: "PUT", body: { ...item.payload, id: item.id } });
       }
-      undoStack.push(before);
-      if (undoStack.length > 60) undoStack.shift();
-      redoStack = [];
+      pushHistory(before);
       await store.refreshKind("placements");
       await loadGeometry(true);
       renderProps();
       renderToolbar();
       const kind = updates[0].kind;
       const verb = kind === "translate" ? "Moved" : kind === "rotate" ? "Rotated" : "Scaled";
-      toast(attempted.length > 1 ? `${verb} ${attempted.length} fixtures` : `${verb} ${store.byId("fixtures", attempted[0].payload.fixture_id)?.name || ""}`, "success", 1300);
-      void scaledAny;
+      toast(message ?? (attempted.length > 1 ? `${verb} ${attempted.length} fixtures` : `${verb} ${store.byId("fixtures", attempted[0].payload.fixture_id)?.name || ""}`), "success", 1300);
     } catch (e) {
       toast(errorMessage(e), "error");
       await loadGeometry(true);
@@ -582,7 +624,7 @@ export function renderSpaces(root: HTMLElement): () => void {
       "div",
       { class: "spaces-layout" },
       h("aside", { class: "space-side card" }, sideBox),
-      h("section", { class: "space-center-card card" }, viewport, h("div", { class: "space-top-stack" }, toolbar, previewBar), hint, previewStatus),
+      h("section", { class: "space-center-card card" }, toolbar, viewport, previewBar),
       h("aside", { class: "space-props card" }, propsTitle, propsBox),
     ),
   );
@@ -590,6 +632,7 @@ export function renderSpaces(root: HTMLElement): () => void {
 
   function switchSpace(sid: string): void {
     if (!sid || sid === currentSpaceId) return;
+    cancelPlacement();
     currentSpaceId = sid;
     selectedIds = [];
     selectedPlacementId = null;
@@ -630,6 +673,9 @@ export function renderSpaces(root: HTMLElement): () => void {
       ),
     );
   }
+
+  view?.setSurfaceSnap(prefs.surfaces);
+  view?.setShowLabels(prefs.labels);
 
   // ------------------------------------------------------------------ rendering helpers
 
@@ -747,14 +793,15 @@ export function renderSpaces(root: HTMLElement): () => void {
       sideBox.appendChild(
         h(
           "div",
-          { class: `placed-row ${selectedIds.includes(pl.id) ? "active" : ""}` },
+          { class: `placed-row ${selectedIds.includes(pl.id) ? "active" : ""} ${pl.visible === false ? "is-hidden" : ""}` },
           h("button", { class: "placed-pick", onClick: (ev: MouseEvent) => { selectPlacement(pl.id, !!(ev.ctrlKey || ev.metaKey || ev.shiftKey)); } },
             h("span", { class: "fixture-dot", style: { background: color } }),
             h("span", { class: "placed-main" },
               h("span", { class: "chip-primary", text: fix?.name || pl.fixture_id }),
-              h("span", { class: "muted small", text: `${pl.geometry?.type || "?"}${pl.coverage ? ` · coverage ${pl.coverage.sampling}` : ""}` }),
+              h("span", { class: "muted small", text: `${pl.geometry?.type || "?"}${pl.coverage ? ` · coverage ${pl.coverage.sampling}` : ""}${pl.visible === false ? " · hidden" : ""}` }),
             ),
           ),
+          iconBtn(pl.visible === false ? "eyeOff" : "eye", pl.visible === false ? "Hidden — click to show in the 3D view and preview" : "Visible — click to hide", () => togglePlacementVisible(pl), pl.visible === false ? "vis-off" : "vis-on", 15),
           iconBtn("trash", "Remove placement", async () => {
             if (!(await confirmDialog("Remove placement?", `Remove ${fix?.name || "fixture"} from ${space.name}? Its fixture stays configured but unplaced.`, "Remove", true))) return;
             try {
@@ -785,19 +832,72 @@ export function renderSpaces(root: HTMLElement): () => void {
       sideBox.appendChild(
         h(
           "div",
-          { class: "unplaced-row" },
+          { class: `unplaced-row ${placingFixtureId === fix.id ? "armed" : ""}` },
           h("div", { class: "placed-main" }, h("span", { class: "chip-primary", text: fix.name }), h("span", { class: "muted small", text: `${dev?.name || fix.device_id} · ${fix.pixel_count} px` })),
-          btn("Place", { icon: "plus", small: true, variant: "soft", onClick: () => placeFixture(fix) }),
+          h("div", { class: "row gap-sm" },
+            placingFixtureId === fix.id
+              ? btn("Cancel", { icon: "x", small: true, variant: "danger", title: "Cancel placement (Esc)", onClick: () => cancelPlacement() })
+              : btn("Place", { icon: "plus", small: true, variant: "soft", title: "Arm placement, then click the floor in the 3D view", onClick: () => startPlacement(fix) }),
+            iconBtn("target", "Place at the room default position without clicking", () => { cancelPlacement(); placeFixture(fix); }, "", 15),
+          ),
         ),
       );
     }
   }
 
-  async function placeFixture(fix: any) {
+  /** Arm click-to-place for a fixture; the next valid floor click creates the placement. */
+  function startPlacement(fix: any): void {
+    const space = currentSpace();
+    if (!space) return;
+    if (!view) {
+      void placeFixture(fix);
+      return;
+    }
+    // The floor can only be picked from views that look at it.
+    if (view.getViewMode() === "front" || view.getViewMode() === "side") view.setViewMode("persp");
+    placingFixtureId = fix.id;
+    const done = () => {
+      placingFixtureId = null;
+      renderSide();
+      renderToolbar();
+    };
+    view.setPlaceMode(
+      true,
+      (pt) => {
+        done();
+        void placeFixture(fix, pt);
+      },
+      done,
+      `Click the floor to place ${fix.name} · Esc to cancel`,
+    );
+    renderSide();
+    renderToolbar();
+  }
+
+  function cancelPlacement(): void {
+    if (!placingFixtureId) return;
+    placingFixtureId = null;
+    view?.setPlaceMode(false);
+    renderSide();
+    renderToolbar();
+  }
+
+  async function placeFixture(fix: any, at?: number[]) {
     const space = currentSpace();
     if (!space) return;
     const single = isSingle(fix);
-    const pos = single ? [Math.round((space.width / 2) * 100) / 100, 0.15, Math.round((space.depth * 0.9) * 100) / 100] : [Math.round((space.width / 2) * 100) / 100, Math.round((space.height / 2) * 100) / 100, Math.round((space.depth / 2) * 100) / 100];
+    const [rw, rh, rd] = roomDims(space);
+    const r2 = (v: number) => Math.round(v * 100) / 100;
+    let pos: number[];
+    let covCenter: number[];
+    if (at) {
+      // Clicked floor point: single emitters sit near the floor, others float at half room height.
+      pos = [r2(at[0]), single ? 0.15 : r2(Math.min(rh, Math.max(0.5, rh / 2))), r2(at[2])];
+      covCenter = [pos[0], Math.max(0.2, rh * 0.85), pos[2]];
+    } else {
+      pos = single ? [r2(rw / 2), 0.15, r2(rd * 0.9)] : [r2(rw / 2), r2(rh / 2), r2(rd / 2)];
+      covCenter = [rw / 2, Math.max(0.2, rh * 0.85), rd / 2];
+    }
     const payload: any = {
       fixture_id: fix.id,
       space_id: currentSpaceId,
@@ -808,17 +908,15 @@ export function renderSpaces(root: HTMLElement): () => void {
     };
     if (single) {
       payload.coverage = {
-        center: [space.width / 2, Math.max(0.2, space.height * 0.85), space.depth / 2],
-        size: [Math.min(2, space.width * 0.4), 0.1, Math.min(2, space.depth * 0.4)],
+        center: covCenter,
+        size: [Math.min(2, rw * 0.4), 0.1, Math.min(2, rd * 0.4)],
         sampling: "center",
       };
     }
     try {
       const before = snapshotPlacements();
       const saved = await api("/placements", { body: payload });
-      undoStack.push(before);
-      if (undoStack.length > 60) undoStack.shift();
-      redoStack = [];
+      pushHistory(before);
       await store.refreshKind("placements");
       selectedIds = [saved.id];
       selectedPlacementId = saved.id;
@@ -828,6 +926,23 @@ export function renderSpaces(root: HTMLElement): () => void {
       renderProps();
       renderToolbar();
       toast(`Placed ${fix.name}`, "success", 1800);
+    } catch (e) {
+      toast(errorMessage(e), "error");
+    }
+  }
+
+  async function togglePlacementVisible(pl: any): Promise<void> {
+    const next = pl.visible === false;
+    const before = snapshotPlacements();
+    try {
+      await api(`/placements/${pl.id}`, { method: "PUT", body: { ...clone(pl), id: pl.id, visible: next } });
+      pushHistory(before);
+      await store.refreshKind("placements");
+      await loadGeometry(true);
+      renderSide();
+      renderProps();
+      renderToolbar();
+      toast(`${store.byId("fixtures", pl.fixture_id)?.name || "Placement"} ${next ? "shown" : "hidden"}`, "info", 1300);
     } catch (e) {
       toast(errorMessage(e), "error");
     }
@@ -880,75 +995,126 @@ export function renderSpaces(root: HTMLElement): () => void {
 
   // ------------------------------------------------------------------ toolbar
 
+  function toggleBtn(label: string, on: boolean, title: string, onClick: () => void): HTMLElement {
+    return h(
+      "button",
+      { class: `seg-btn toggle ${on ? "active" : ""}`, title, "aria-pressed": String(on), onClick },
+      h("span", { class: "tg-dot" }),
+      h("span", { text: label }),
+    );
+  }
+
   function renderToolbar() {
+    if (!view) {
+      mount(toolbar);
+      return;
+    }
     mount(toolbar);
     const viewModes: Array<[any, string, string]> = [
-      ["persp", "Perspective", "maximize"],
+      ["persp", "Persp", "maximize"],
       ["top", "Top", "arrowUp"],
       ["front", "Front", "eye"],
       ["side", "Side", "layers"],
     ];
     const viewGroup = h(
       "div",
-      { class: "segmented" },
+      { class: "segmented", title: "Camera view" },
       viewModes.map(([mode, label, ic]) =>
         h(
           "button",
-          { class: `seg-btn ${view!.getViewMode() === mode ? "active" : ""}`, title: `${label} view`, onClick: () => {
+          { class: `seg-btn ${view!.getViewMode() === mode ? "active" : ""}`, title: `${label === "Persp" ? "Perspective" : label} view`, onClick: () => {
+            if (placingFixtureId && (mode === "front" || mode === "side")) {
+              toast("Switch to Perspective or Top view to click-place on the floor", "info", 2200);
+              return;
+            }
             view?.setViewMode(mode);
             renderToolbar();
           } },
-          icon(ic, 15),
+          icon(ic, 14),
           h("span", { text: label }),
         ),
       ),
     );
     const gizmoGroup = h(
       "div",
-      { class: "segmented" },
+      { class: "segmented", title: "Gizmo mode (W / E / R)" },
       [
-        ["translate", "Move", "move"],
-        ["rotate", "Rotate", "rotate"],
-        ["scale", "Scale", "sliders"],
-      ].map(([mode, label, ic]) =>
+        ["translate", "Move", "move", "W"],
+        ["rotate", "Rotate", "rotate", "E"],
+        ["scale", "Scale", "sliders", "R"],
+      ].map(([mode, label, ic, key]) =>
         h(
           "button",
-          { class: `seg-btn ${gizmoMode === mode ? "active" : ""}`, title: `${label} gizmo`, onClick: () => {
-            gizmoMode = mode as any;
-            view?.setGizmoMode(gizmoMode);
-            renderToolbar();
-          } },
-          icon(ic as string, 15),
-          h("span", { text: label as string }),
+          { class: `seg-btn ${gizmoMode === mode ? "active" : ""}`, title: `${label} gizmo (${key})`, onClick: () => setGizmo(mode as any) },
+          icon(ic, 14),
+          h("span", { text: label }),
         ),
       ),
     );
-    const snapCheck = checkbox(!!currentSpace()?.snap, (v) => {
-      view?.setSnap(v, currentSpace()?.grid_size);
-      const sp = currentSpace();
-      if (sp) {
-        api(`/spaces/${sp.id}`, { method: "PUT", body: { ...sp, snap: v } }).then(() => store.refreshKind("spaces")).catch(() => {});
-      }
-    }, "Snap");
-    const roomsCheck = checkbox(showAllRooms, (v) => {
-      showAllRooms = v;
-      view?.setShowAllRooms(v);
-      renderToolbar();
-    }, "All rooms");
     const historyBtns = h("div", { class: "segmented" },
-      h("button", { class: "seg-btn", title: "Undo (Ctrl+Z)", disabled: undoStack.length === 0 || historyBusy, onClick: () => undo() }, icon("rotate", 14), h("span", { text: "Undo" })),
-      h("button", { class: "seg-btn", title: "Redo (Ctrl+Shift+Z)", disabled: redoStack.length === 0 || historyBusy, onClick: () => redo() }, icon("refresh", 14), h("span", { text: "Redo" })),
+      h("button", { class: "seg-btn", title: "Undo (Ctrl+Z)", "aria-label": "Undo", disabled: undoStack.length === 0 || historyBusy, onClick: () => undo() }, icon("rotate", 14), h("span", { text: "Undo" })),
+      h("button", { class: "seg-btn", title: "Redo (Ctrl+Shift+Z)", "aria-label": "Redo", disabled: redoStack.length === 0 || historyBusy, onClick: () => redo() }, icon("refresh", 14), h("span", { text: "Redo" })),
     );
-    const actions = h("div", { class: "row gap-sm wrap" },
+
+    // Row 2: place light · toggles · actions
+    const unplaced = store.entities.fixtures.filter((f: any) => !store.entities.placements.some((p: any) => p.fixture_id === f.id));
+    const placeCtl = placingFixtureId
+      ? btn("Cancel placing", { icon: "x", small: true, variant: "danger", title: "Cancel placement (Esc / right-click)", onClick: () => cancelPlacement() })
+      : (() => {
+        const sel = selectEl(
+          [{ value: "", label: unplaced.length ? "+ Place light…" : "No unplaced fixtures" }, ...unplaced.map((f: any) => ({ value: f.id, label: f.name }))],
+          "",
+          (v) => {
+            sel.value = "";
+            const fix = store.byId("fixtures", v);
+            if (fix) startPlacement(fix);
+          },
+          "place-select",
+        );
+        sel.disabled = !unplaced.length || !currentSpaceId;
+        sel.title = "Pick an unplaced fixture, then click the floor of the 3D view to place it";
+        return sel;
+      })();
+    const toggles = h("div", { class: "segmented" },
+      toggleBtn("Snap", !!currentSpace()?.snap, `Snap gizmo moves to the ${currentSpace()?.grid_size ?? 0.25} m grid`, () => {
+        const sp = currentSpace();
+        if (!sp) return;
+        const v = !sp.snap;
+        view?.setSnap(v, sp.grid_size);
+        api(`/spaces/${sp.id}`, { method: "PUT", body: { ...sp, snap: v } }).then(() => store.refreshKind("spaces")).catch((e) => toast(errorMessage(e), "error"));
+      }),
+      toggleBtn("Surfaces", prefs.surfaces, "While dragging, snap placements to the floor, ceiling and walls within ~0.2 m", () => {
+        prefs.surfaces = !prefs.surfaces;
+        view?.setSurfaceSnap(prefs.surfaces);
+        savePrefs(prefs);
+        renderToolbar();
+      }),
+      toggleBtn("Labels", prefs.labels, "Show fixture labels in the viewport", () => {
+        prefs.labels = !prefs.labels;
+        view?.setShowLabels(prefs.labels);
+        savePrefs(prefs);
+        renderToolbar();
+      }),
+      toggleBtn("All rooms", showAllRooms, "Show the other rooms of the installation for context", () => {
+        showAllRooms = !showAllRooms;
+        view?.setShowAllRooms(showAllRooms);
+        renderToolbar();
+      }),
+    );
+    const actions = h("div", { class: "row gap-sm" },
       btn("Frame", { icon: "maximize", small: true, variant: "ghost", title: "Frame selection or room (F)", onClick: () => view?.frameSelection() }),
-      btn("Duplicate", { icon: "copy", small: true, variant: "ghost", title: "Duplicate selected placement(s) (Ctrl+D)", disabled: selectedIds.length === 0, onClick: () => duplicateSelected() }),
-      btn("Delete", { icon: "trash", small: true, variant: "ghost", title: "Delete selected placement(s)", disabled: selectedIds.length === 0, onClick: () => deleteSelected() }),
+      btn("", { icon: "copy", small: true, variant: "ghost", title: "Duplicate selected placement(s) (Ctrl+D)", disabled: selectedIds.length === 0, onClick: () => duplicateSelected() }),
+      btn("", { icon: "trash", small: true, variant: "ghost", title: "Delete selected placement(s) (Del)", disabled: selectedIds.length === 0, onClick: () => deleteSelected() }),
     );
-    toolbar.appendChild(h("div", { class: "toolbar-row wrap" }, viewGroup, gizmoGroup, snapCheck, roomsCheck));
-    toolbar.appendChild(h("div", { class: "toolbar-row wrap" }, historyBtns, actions));
-    void historyInfo;
+    toolbar.appendChild(h("div", { class: "toolbar-row" }, viewGroup, gizmoGroup, h("span", { class: "grow" }), historyBtns));
+    toolbar.appendChild(h("div", { class: "toolbar-row" }, placeCtl, toggles, h("span", { class: "grow" }), actions));
   }
-  let gizmoMode: "translate" | "rotate" | "scale" = "translate";
+
+  function setGizmo(mode: "translate" | "rotate" | "scale"): void {
+    gizmoMode = mode;
+    view?.setGizmoMode(mode);
+    renderToolbar();
+  }
 
   function renderPreviewBar() {
     mount(previewBar);
@@ -970,7 +1136,7 @@ export function renderSpaces(root: HTMLElement): () => void {
     grpSel.disabled = previewMode !== "effect";
     const live = store.engine?.live_effect;
     previewBar.append(
-      h("span", { class: "preview-tag" }, icon("eye", 14), "Preview"),
+      h("span", { class: "preview-tag", title: "Preview (packet-free; never affects outputs)" }, icon("eye", 14)),
       modeSel,
       effSel,
       grpSel,
@@ -1034,6 +1200,82 @@ export function renderSpaces(root: HTMLElement): () => void {
 
   // ------------------------------------------------------------------ props panel
 
+  const AXIS_NAMES = ["X", "Y", "Z"];
+
+  /** Move every selected placement along one axis to the min / centre / max of the selection. */
+  async function alignSelected(axis: 0 | 1 | 2, mode: "min" | "center" | "max"): Promise<void> {
+    const pls = selectedIds.map((id) => store.byId("placements", id)).filter(Boolean);
+    if (pls.length < 2) return;
+    const vals = pls.map((p: any) => Number(p.position?.[axis]) || 0);
+    const lo = Math.min(...vals);
+    const hi = Math.max(...vals);
+    const target = round3(mode === "min" ? lo : mode === "max" ? hi : (lo + hi) / 2);
+    const updates = pls
+      .filter((p: any) => Math.abs((Number(p.position?.[axis]) || 0) - target) > 1e-6)
+      .map((p: any) => {
+        const position = [...(p.position || [0, 0, 0])];
+        position[axis] = target;
+        return { placementId: p.id, kind: "translate" as TransformKind, data: { position } };
+      });
+    if (!updates.length) {
+      toast(`Already aligned on ${AXIS_NAMES[axis]}`, "info", 1400);
+      return;
+    }
+    await applyTransformUpdates(updates, `Aligned ${updates.length} fixture${updates.length === 1 ? "" : "s"} · ${AXIS_NAMES[axis]} ${mode} = ${target} m`);
+  }
+
+  /** Evenly space the selection along one axis, keeping the two extremes fixed. */
+  async function distributeSelected(axis: 0 | 1 | 2): Promise<void> {
+    const pls = selectedIds.map((id) => store.byId("placements", id)).filter(Boolean);
+    if (pls.length < 3) {
+      toast("Select at least 3 placements to distribute", "info", 1800);
+      return;
+    }
+    const sorted = [...pls].sort((a: any, b: any) => (Number(a.position?.[axis]) || 0) - (Number(b.position?.[axis]) || 0));
+    const lo = Number(sorted[0].position?.[axis]) || 0;
+    const hi = Number(sorted[sorted.length - 1].position?.[axis]) || 0;
+    const step = (hi - lo) / (sorted.length - 1);
+    const updates: Array<{ placementId: string; kind: TransformKind; data: any }> = [];
+    sorted.forEach((p: any, i: number) => {
+      const target = round3(lo + step * i);
+      if (Math.abs((Number(p.position?.[axis]) || 0) - target) <= 1e-6) return;
+      const position = [...(p.position || [0, 0, 0])];
+      position[axis] = target;
+      updates.push({ placementId: p.id, kind: "translate", data: { position } });
+    });
+    if (!updates.length) {
+      toast(`Already evenly distributed along ${AXIS_NAMES[axis]}`, "info", 1400);
+      return;
+    }
+    await applyTransformUpdates(updates, `Distributed ${sorted.length} fixtures evenly along ${AXIS_NAMES[axis]}`);
+  }
+
+  function renderAlignPanel(count: number): HTMLElement {
+    const modes: Array<["min" | "center" | "max", string]> = [["min", "Min"], ["center", "Center"], ["max", "Max"]];
+    const rows = ([0, 1, 2] as const).map((axis) =>
+      h(
+        "div",
+        { class: "align-row" },
+        h("span", { class: `align-axis ax-${AXES[axis]}`, text: AXIS_NAMES[axis] }),
+        h(
+          "div",
+          { class: "segmented" },
+          modes.map(([mode, label]) =>
+            h("button", { class: "seg-btn", title: `Align ${AXIS_NAMES[axis]} to the ${mode === "center" ? "centre" : mode === "min" ? "minimum" : "maximum"} of the selection`, onClick: () => alignSelected(axis, mode) }, label),
+          ),
+        ),
+        btn("Distribute", {
+          small: true,
+          variant: "soft",
+          disabled: count < 3,
+          title: count < 3 ? "Needs 3 or more placements" : `Space the placements evenly along ${AXIS_NAMES[axis]}`,
+          onClick: () => distributeSelected(axis),
+        }),
+      ),
+    );
+    return propSection("Align & distribute", h("div", { class: "align-grid" }, rows), h("p", { class: "field-hint", text: "Uses placement positions in room coordinates. Min/Max are the lowest/highest values on that axis." }));
+  }
+
   function renderProps() {
     mount(propsBox);
     if (selectedIds.length > 1) {
@@ -1048,14 +1290,18 @@ export function renderSpaces(root: HTMLElement): () => void {
               h("div", { class: "muted small", text: "Ctrl/Cmd/Shift-click to add or remove; the last selected placement carries the gizmo. Drag to move all selected together." }),
             ),
           ),
-          h("div", { class: "member-editor" },
-            sel.map((pl) => {
-              const fix = store.byId("fixtures", pl.fixture_id);
-              return h("div", { class: "placed-row" },
-                h("span", { class: "placed-main" }, h("span", { class: "chip-primary", text: fix?.name || pl.fixture_id }), h("span", { class: "muted small", text: `(${Number(pl.position?.[0] || 0).toFixed(2)}, ${Number(pl.position?.[1] || 0).toFixed(2)}, ${Number(pl.position?.[2] || 0).toFixed(2)})` })),
-                iconBtn("target", "Focus this placement", () => { selectMany([pl.id]); view?.frameSelection(); }),
-              );
-            }),
+          renderAlignPanel(sel.length),
+          propSection(
+            "Selection",
+            h("div", { class: "member-editor" },
+              sel.map((pl) => {
+                const fix = store.byId("fixtures", pl.fixture_id);
+                return h("div", { class: "placed-row" },
+                  h("span", { class: "placed-main" }, h("span", { class: "chip-primary", text: fix?.name || pl.fixture_id }), h("span", { class: "muted small mono", text: `(${Number(pl.position?.[0] || 0).toFixed(2)}, ${Number(pl.position?.[1] || 0).toFixed(2)}, ${Number(pl.position?.[2] || 0).toFixed(2)})` })),
+                  iconBtn("target", "Focus this placement", () => { selectMany([pl.id]); view?.frameSelection(); }),
+                );
+              }),
+            ),
           ),
           h("div", { class: "prop-actions" },
             btn("Duplicate selected", { icon: "copy", variant: "soft", onClick: () => duplicateSelected() }),
@@ -1077,7 +1323,7 @@ export function renderSpaces(root: HTMLElement): () => void {
           { class: "props-empty" },
           icon("move", 26),
           h("h4", { text: "Nothing selected" }),
-          h("p", { class: "muted small", text: "Click a fixture in the viewport or the placed list to edit its position, rotation and geometry. Use the Move gizmo to drag it, Rotate to turn it and Scale to resize supported geometry." }),
+          h("p", { class: "muted small", text: "Click a fixture in the viewport or the placed list to edit its position, rotation and geometry. Use “Place light” in the toolbar to click a new fixture onto the floor." }),
           h("p", { class: "muted small", text: "Approximate projected coverage can be set for single-emitter fixtures (e.g. a water projector)." }),
         ),
       );
@@ -1088,92 +1334,13 @@ export function renderSpaces(root: HTMLElement): () => void {
     const dev = fix ? store.byId("devices", fix.device_id) : null;
     const single = isSingle(fix);
     const space = currentSpace() || { width: 5, height: 3, depth: 4 };
+    const [rw, rh, rd] = roomDims(space);
     propDraft.position = propDraft.position || [0, 0, 0];
     propDraft.rotation = propDraft.rotation || [0, 0, 0];
     propDraft.geometry = propDraft.geometry || { type: "strip", length: 1 };
-
-    propsBox.appendChild(
-      h(
-        "div",
-        { class: "prop-head" },
-        h("div", null, h("div", { class: "chip-primary big", text: fix?.name || propDraft.fixture_id }), h("div", { class: "muted small", text: `${dev?.name || fix?.device_id || ""} · ${fix?.pixel_count ?? "?"} px` })),
-        h("div", { class: "row gap-sm wrap" }, badge(fix?.profile || "?", "cyan"), single ? badge("single emitter", "violet") : null, fix?.reverse ? badge("reversed wire", "warn") : null),
-      ),
-    );
-
-    const posInputs = [0, 1, 2].map((i) =>
-      numberInput(propDraft.position[i] ?? 0, { step: 0.05, onInput: (v) => (propDraft.position[i] = v) }),
-    );
-    const rotInputs = [0, 1, 2].map((i) =>
-      numberInput(propDraft.rotation[i] ?? 0, { step: 5, onInput: (v) => (propDraft.rotation[i] = v) }),
-    );
-    const form = h("div", { class: "form-grid tight" });
-    form.appendChild(labeled("Position X / Y / Z (m)", h("div", { class: "vec3-row" }, posInputs), `Room is ${space.width} × ${space.height} × ${space.depth} m.`, "span-2"));
-    form.appendChild(labeled("Rotation X / Y / Z (deg)", h("div", { class: "vec3-row" }, rotInputs), "Euler angles; numeric values are authoritative.", "span-2"));
-    form.appendChild(labeled("Visible", checkbox(propDraft.visible !== false, (v) => (propDraft.visible = v), "Show and render")));
-
-    // Geometry type + fields
-    const geom = propDraft.geometry;
-    const typeOptions = (single ? ["point"] : ["strip", "matrix", "ring", "sphere", "polyline", "points"]).map((t) => ({ value: t, label: t[0].toUpperCase() + t.slice(1) }));
-    const geomBox = h("div");
-    const refreshGeomFields = () => mount(geomBox, geometryParamFields(propDraft.geometry, fix?.pixel_count || 1));
-    form.appendChild(
-      labeled(
-        "Geometry template",
-        selectEl(typeOptions, geom.type || "strip", (v) => {
-          propDraft.geometry = v === "point" ? { type: "point" } : v === "matrix"
-            ? { type: "matrix", rows: Math.round(Math.sqrt(fix?.pixel_count || 4)), cols: Math.round(Math.sqrt(fix?.pixel_count || 4)), width: 1, height: 1, start_corner: "top-left", order: "row", serpentine: false, shape: "plane", radius: 0.5, arc: 360 }
-            : v === "strip" ? { type: "strip", length: 1 }
-            : v === "ring" ? { type: "ring", radius: 0.5, axis: "y", start_angle: 0, clockwise: false }
-            : v === "sphere" ? { type: "sphere", radius: 0.5 }
-            : v === "polyline" ? { type: "polyline", points: [[-0.5, 0, 0], [0.5, 0, 0]] }
-            : { type: "points", points: [] };
-          refreshGeomFields();
-        }),
-      ),
-    );
-    propsBox.appendChild(form);
-    refreshGeomFields();
-    propsBox.appendChild(geomBox);
-
-    // Coverage
-    if (single) {
-      const covWrap = h("div", { class: "coverage-box" });
-      const hasCov = !!propDraft.coverage;
-      covWrap.appendChild(h("div", { class: "side-heading" }, h("span", { text: "Projected coverage" })));
-      covWrap.appendChild(
-        checkbox(hasCov, (v) => {
-          if (v) {
-            propDraft.coverage = {
-              center: propDraft.coverage?.center || [space.width / 2, Math.max(0.2, space.height * 0.85), space.depth / 2],
-              size: propDraft.coverage?.size || [Math.min(2, space.width * 0.4), 0.1, Math.min(2, space.depth * 0.4)],
-              sampling: propDraft.coverage?.sampling || "center",
-            };
-          } else {
-            delete propDraft.coverage;
-          }
-          renderProps();
-        }, "Use projected coverage"),
-      );
-      if (hasCov) {
-        const cov = propDraft.coverage;
-        const cIn = [0, 1, 2].map((i) => numberInput(cov.center[i], { step: 0.05, onInput: (v) => (cov.center[i] = v) }));
-        const sIn = [0, 1, 2].map((i) => numberInput(cov.size[i], { min: 0, step: 0.05, onInput: (v) => (cov.size[i] = Math.max(0, v)) }));
-        const cg = h("div", { class: "form-grid tight" });
-        cg.appendChild(labeled("Coverage center X / Y / Z (m)", h("div", { class: "vec3-row" }, cIn), undefined, "span-2"));
-        cg.appendChild(labeled("Coverage size W / H / D (m)", h("div", { class: "vec3-row" }, sIn), undefined, "span-2"));
-        cg.appendChild(labeled("Sampling", selectEl([
-          { value: "center", label: "Representative point (center)" },
-          { value: "area", label: "Area average over coverage" },
-        ], cov.sampling || "center", (v) => (cov.sampling = v)), "A single emitter has one output color; area sampling averages the effect over a 3×3×3 grid.", "span-2"));
-        covWrap.appendChild(cg);
-      }
-      propsBox.appendChild(covWrap);
-    }
-
     propErr = h("div");
-    propsBox.appendChild(propErr);
-    const apply = async () => {
+
+    const apply = async (message = "Placement saved") => {
       try {
         mount(propErr);
         if (!propDraft.position.every((v: number) => Number.isFinite(v))) throw new Error("Position must be finite numbers");
@@ -1190,22 +1357,152 @@ export function renderSpaces(root: HTMLElement): () => void {
           visible: propDraft.visible !== false,
         };
         await api(`/placements/${pl.id}`, { method: "PUT", body });
-        undoStack.push(before);
-        if (undoStack.length > 60) undoStack.shift();
-        redoStack = [];
+        pushHistory(before);
         await store.refreshKind("placements");
         await loadGeometry(true);
+        renderSide();
         renderProps();
         renderToolbar();
-        toast("Placement saved", "success", 1500);
+        toast(message, "success", 1500);
       } catch (e) {
         mount(propErr, errorBox(e));
       }
     };
+
+    propsBox.appendChild(
+      h(
+        "div",
+        { class: "prop-head" },
+        h("div", null, h("div", { class: "chip-primary big", text: fix?.name || propDraft.fixture_id }), h("div", { class: "muted small", text: `${dev?.name || fix?.device_id || ""} · ${fix?.pixel_count ?? "?"} px` })),
+        h("div", { class: "row gap-sm wrap" }, badge(fix?.profile || "?", "cyan"), single ? badge("single emitter", "violet") : null, fix?.reverse ? badge("reversed wire", "warn") : null, pl.visible === false ? badge("hidden", "warn") : null),
+      ),
+    );
+
+    // ---- Transform: position, rotation, orientation helpers
+    const pos = vec3Field(propDraft.position, 0.05, (i, v) => (propDraft.position[i] = v));
+    const rot = vec3Field(propDraft.rotation, 5, (i, v) => (propDraft.rotation[i] = v), { tags: ["X°", "Y°", "Z°"] });
+    const setRot = (r: number[], message: string) => {
+      propDraft.rotation = r.map(round3);
+      setVec(rot.inputs, propDraft.rotation);
+      void apply(message);
+    };
+    const orient = (label: string, ...buttons: Child[]) =>
+      h("div", { class: "orient-row" }, h("span", { class: "orient-label", text: label }), h("div", { class: "orient-btns" }, ...buttons));
+    const ob = (label: string, title: string, onClick: () => void) => h("button", { class: "mini-btn", type: "button", title, onClick }, label);
+    const dirType = propDraft.geometry?.type;
+    const upDown = single || dirType === "matrix";
+    const transform = propSection(
+      "Transform",
+      labeled("Position (m)  X · Y · Z", pos.el, `Room is ${rw} × ${rh} × ${rd} m (+X right, +Y up, +Z front→back).`),
+      h(
+        "div",
+        { class: "orient-row" },
+        h("span", { class: "orient-label", text: "Surface" }),
+        h("div", { class: "orient-btns" },
+          ob("Snap to surface", "Move to the nearest room surface: floor, ceiling or wall", () => {
+            const res = snapToSurfaces(propDraft.position, space, Infinity);
+            propDraft.position = res.position;
+            setVec(pos.inputs, res.position);
+            void apply(`Snapped to ${res.surfaces[0] || "surface"}`);
+          }),
+        ),
+      ),
+      labeled("Rotation (degrees)  X pitch · Y yaw · Z roll", rot.el, "Euler angles Rz·Ry·Rx. A fixture’s local +Z is its facing direction; numeric values are authoritative."),
+      orient("Face", 
+        ob("Face center", "Set yaw (rotation Y) so the fixture faces the room centre", () => {
+          const yaw = yawToward(propDraft.position, roomCenter(space));
+          setRot([propDraft.rotation[0], yaw, propDraft.rotation[2]], `Facing room centre (yaw ${yaw}°)`);
+        }),
+        upDown ? ob("Face up", "Point local +Z straight up (rotation X = −90°)", () => setRot([-90, 0, 0], "Facing up")) : null,
+        upDown ? ob("Face down", "Point local +Z straight down (rotation X = +90°)", () => setRot([90, 0, 0], "Facing down")) : null,
+      ),
+      orient("Yaw",
+        ob("+Z 0°", "Face +Z (front → back), yaw 0°", () => setRot([propDraft.rotation[0], 0, propDraft.rotation[2]], "Yaw 0° (+Z)")),
+        ob("+X 90°", "Face +X (right), yaw 90°", () => setRot([propDraft.rotation[0], 90, propDraft.rotation[2]], "Yaw 90° (+X)")),
+        ob("−Z 180°", "Face −Z (back → front), yaw 180°", () => setRot([propDraft.rotation[0], 180, propDraft.rotation[2]], "Yaw 180° (−Z)")),
+        ob("−X 270°", "Face −X (left), yaw 270°", () => setRot([propDraft.rotation[0], 270, propDraft.rotation[2]], "Yaw 270° (−X)")),
+        ob("Reset", "Reset rotation to 0°, 0°, 0°", () => setRot([0, 0, 0], "Rotation reset")),
+      ),
+      labeled("Visibility", checkbox(propDraft.visible !== false, (v) => (propDraft.visible = v), "Show in 3D view and preview")),
+    );
+    propsBox.appendChild(transform);
+
+    // ---- Geometry
+    const geom = propDraft.geometry;
+    const typeOptions = (single ? ["point"] : ["strip", "matrix", "ring", "sphere", "polyline", "points"]).map((t) => ({ value: t, label: t[0].toUpperCase() + t.slice(1) }));
+    const geomBox = h("div");
+    const refreshGeomFields = () => mount(geomBox, geometryParamFields(propDraft.geometry, fix?.pixel_count || 1));
+    refreshGeomFields();
+    propsBox.appendChild(
+      propSection(
+        "Geometry",
+        labeled(
+          "Template",
+          selectEl(typeOptions, geom.type || "strip", (v) => {
+            propDraft.geometry = v === "point" ? { type: "point" } : v === "matrix"
+              ? { type: "matrix", rows: Math.round(Math.sqrt(fix?.pixel_count || 4)), cols: Math.round(Math.sqrt(fix?.pixel_count || 4)), width: 1, height: 1, start_corner: "top-left", order: "row", serpentine: false, shape: "plane", radius: 0.5, arc: 360 }
+              : v === "strip" ? { type: "strip", length: 1 }
+              : v === "ring" ? { type: "ring", radius: 0.5, axis: "y", start_angle: 0, clockwise: false }
+              : v === "sphere" ? { type: "sphere", radius: 0.5 }
+              : v === "polyline" ? { type: "polyline", points: [[-0.5, 0, 0], [0.5, 0, 0]] }
+              : { type: "points", points: [] };
+            refreshGeomFields();
+          }),
+        ),
+        geomBox,
+      ),
+    );
+
+    // ---- Coverage (single emitters)
+    if (single) {
+      const hasCov = !!propDraft.coverage;
+      const covChildren: Child[] = [
+        checkbox(hasCov, (v) => {
+          if (v) {
+            propDraft.coverage = {
+              center: propDraft.coverage?.center || [rw / 2, Math.max(0.2, rh * 0.85), rd / 2],
+              size: propDraft.coverage?.size || [Math.min(2, rw * 0.4), 0.1, Math.min(2, rd * 0.4)],
+              sampling: propDraft.coverage?.sampling || "center",
+            };
+          } else {
+            delete propDraft.coverage;
+          }
+          renderProps();
+        }, "Use projected coverage"),
+      ];
+      if (hasCov) {
+        const cov = propDraft.coverage;
+        covChildren.push(
+          labeled("Center (m)  X · Y · Z", vec3Field(cov.center, 0.05, (i, v) => (cov.center[i] = v)).el),
+          labeled("Size (m)  W · H · D", vec3Field(cov.size, 0.05, (i, v) => (cov.size[i] = Math.max(0, v)), { min: 0 }).el),
+          labeled("Sampling", selectEl([
+            { value: "center", label: "Representative point (center)" },
+            { value: "area", label: "Area average over coverage" },
+          ], cov.sampling || "center", (v) => (cov.sampling = v)), "A single emitter has one output color; area sampling averages the effect over a 3×3×3 grid."),
+        );
+      }
+      propsBox.appendChild(propSection("Coverage", ...covChildren));
+    }
+
+    // ---- Fixture info (read-only)
+    const kv = (k: string, v: string) => h("div", { class: "kv" }, h("span", { class: "muted", text: k }), h("span", { class: "kv-v mono", text: v }));
+    propsBox.appendChild(
+      propSection(
+        "Fixture info",
+        kv("Fixture", fix?.name || propDraft.fixture_id),
+        kv("Device", dev?.name || fix?.device_id || "—"),
+        kv("Profile", fix?.profile || "—"),
+        kv("Pixels", `${fix?.pixel_count ?? "?"} (start ${fix?.start_pixel ?? 0})`),
+        kv("Wiring", fix?.reverse ? "reversed" : "normal"),
+        kv("Output", dev ? (dev.output_enabled ? "enabled" : "disabled") : "—"),
+      ),
+    );
+
+    propsBox.appendChild(propErr);
     const actions = h(
       "div",
       { class: "prop-actions" },
-      btn("Apply changes", { icon: "check", variant: "primary", onClick: apply }),
+      btn("Apply changes", { icon: "check", variant: "primary", onClick: () => apply() }),
       btn("Revert", { icon: "refresh", variant: "ghost", onClick: () => renderProps() }),
       h("span", { class: "grow" }),
       btn("Identify", { icon: "target", variant: "soft", small: true, title: "Bounded white pixel test on this fixture's device (auto-enables output)", onClick: async () => {
@@ -1230,9 +1527,7 @@ export function renderSpaces(root: HTMLElement): () => void {
         const before = snapshotPlacements();
         try {
           await api(`/placements/${pl.id}`, { method: "DELETE" });
-          undoStack.push(before);
-          if (undoStack.length > 60) undoStack.shift();
-          redoStack = [];
+          pushHistory(before);
           await store.refreshKind("placements");
           selectedIds = [];
           selectedPlacementId = null;
@@ -1297,7 +1592,6 @@ export function renderSpaces(root: HTMLElement): () => void {
 
   // ------------------------------------------------------------------ store wiring
 
-  let lastRevKey = "";
   const unsub = store.subscribe((what) => {
     if (disposed) return;
     if (what === "all") {
@@ -1316,6 +1610,7 @@ export function renderSpaces(root: HTMLElement): () => void {
       loadGeometry();
     } else if (what === "placements" || what === "fixtures") {
       renderSide();
+      renderToolbar();
       if (what === "placements") loadGeometry();
     } else if (what === "effects" || what === "groups") {
       renderPreviewBar();
@@ -1341,7 +1636,7 @@ export function renderSpaces(root: HTMLElement): () => void {
   renderProps();
   loadGeometry();
   previewTick();
-  hint.textContent = "Click to select · Ctrl/Cmd/Shift-click multi-select · drag gizmo · F frame · Ctrl+D duplicate · Ctrl+Z undo · Ctrl+Shift+Z redo · scroll zoom · right-drag pan";
+  hint.textContent = "Click select · Ctrl/⌘/Shift multi-select · W/E/R gizmo · F frame · Ctrl+D duplicate · Ctrl+Z undo · Esc cancel · right-drag pan";
 
   const onKeyDown = (ev: KeyboardEvent) => {
     if (disposed) return;
@@ -1364,7 +1659,10 @@ export function renderSpaces(root: HTMLElement): () => void {
       ev.preventDefault();
       deleteSelected();
     } else if (key === "escape") {
-      if (selectedIds.length) { ev.preventDefault(); selectPlacement(null); }
+      if (placingFixtureId) { ev.preventDefault(); cancelPlacement(); }
+      else if (selectedIds.length) { ev.preventDefault(); selectPlacement(null); }
+    } else if (!mod && !ev.altKey && (key === "w" || key === "e" || key === "r")) {
+      setGizmo(key === "w" ? "translate" : key === "e" ? "rotate" : "scale");
     }
   };
   window.addEventListener("keydown", onKeyDown);
@@ -1377,6 +1675,5 @@ export function renderSpaces(root: HTMLElement): () => void {
     unsubEngine();
     view?.dispose();
     view = null;
-    void lastRevKey;
   };
 }

@@ -1,6 +1,7 @@
 import * as THREE from "three";
 import { OrbitControls } from "three/addons/controls/OrbitControls.js";
 import { TransformControls } from "three/addons/controls/TransformControls.js";
+import { constrainToFloor, roomDims, snapToSurfaces } from "./spaceGeom";
 
 export interface DimPlacement {
   placement_id: string;
@@ -67,6 +68,38 @@ interface Entry {
   accentCss: string;
   colors: Float32Array;
   positions: Float32Array;
+  cov?: CoverageViz;
+}
+
+interface CoverageViz {
+  group: THREE.Group;
+  link: THREE.Line;
+  lineMat: THREE.LineDashedMaterial;
+  fillMat: THREE.MeshBasicMaterial;
+  linkMat: THREE.LineDashedMaterial;
+  label: HTMLElement;
+  anchor: THREE.Vector3;
+}
+
+const LABEL_H = 20;
+const SURFACE_SNAP_TOL = 0.2;
+
+export type PlaceHandler = (pointInRoom: [number, number, number]) => void;
+
+function fmtM(v: number): string {
+  return `${+v.toFixed(2)}`;
+}
+
+function mk(tag: string, cls: string): HTMLElement {
+  const el = document.createElement(tag);
+  el.className = cls;
+  return el;
+}
+
+function mkText(cls: string, text: string): HTMLElement {
+  const el = mk("div", cls);
+  el.textContent = text;
+  return el;
 }
 
 function round3(v: number): number {
@@ -117,7 +150,7 @@ export class Space3D {
   private transformHelper: any;
   private raycaster = new THREE.Raycaster();
   private pointer = new THREE.Vector2();
-  private pointerDown: { x: number; y: number } | null = null;
+  private pointerDown: { x: number; y: number; button: number } | null = null;
   private labelLayer: HTMLElement;
   private labels = new Map<string, HTMLElement>();
   private entries = new Map<string, Entry>();
@@ -130,6 +163,22 @@ export class Space3D {
   private pivotMaterial: THREE.PointsMaterial | null = null;
   private pivotHalo: THREE.Points | null = null;
   private pivotHaloMaterial: THREE.PointsMaterial | null = null;
+  private pivotBox: THREE.LineSegments | null = null;
+  private surfaceSnap = false;
+  private showLabels = true;
+  private placeMode: { onPlace?: PlaceHandler; onCancel?: () => void } | null = null;
+  private placeHover: { x: number; z: number; valid: boolean } | null = null;
+  private ghost = new THREE.Group();
+  private ghostMat = new THREE.MeshBasicMaterial({ color: 0x5eead4, transparent: true, opacity: 0.9, depthTest: false, side: THREE.DoubleSide });
+  private ghostLineMat = new THREE.LineBasicMaterial({ color: 0x5eead4, transparent: true, opacity: 0.8, depthTest: false });
+  private placeBanner: HTMLElement;
+  private placeTip: HTMLElement;
+  private snapBadge: HTMLElement;
+  private legend: HTMLElement;
+  private legendRoom: HTMLElement;
+  private legendCov: HTMLElement;
+  private dimLabels: Array<{ el: HTMLElement; pos: THREE.Vector3 }> = [];
+  private labelWidths = new WeakMap<HTMLElement, number>();
   private extras: THREE.Object3D[] = [];
   private radius = 4;
   private orthoHalfH = 3;
@@ -168,6 +217,20 @@ export class Space3D {
     this.labelLayer = document.createElement("div");
     this.labelLayer.className = "space-labels";
     container.appendChild(this.labelLayer);
+    this.placeBanner = mk("div", "space-place-banner");
+    this.placeTip = mk("div", "space-place-tip");
+    this.snapBadge = mk("div", "space-snap-badge");
+    this.legendRoom = mk("div", "legend-room");
+    this.legendCov = mk("div", "legend-item");
+    this.legendCov.append(mk("span", "legend-sw cov"), document.createTextNode("Coverage area"));
+    const legendSel = mk("div", "legend-item");
+    legendSel.append(mk("span", "legend-sw sel"), document.createTextNode("Selected"));
+    const legendFix = mk("div", "legend-item");
+    legendFix.append(mk("span", "legend-sw fix"), document.createTextNode("Fixture pixels"));
+    this.legend = mk("div", "space-legend");
+    this.legend.append(this.legendRoom, legendFix, legendSel, this.legendCov);
+    this.labelLayer.append(this.placeBanner, this.placeTip, this.snapBadge, this.legend);
+    this.buildGhost();
 
     this.scene = new THREE.Scene();
     this.scene.background = new THREE.Color(0x0a0d16);
@@ -214,6 +277,7 @@ export class Space3D {
           }
         }
       } else if (this.commitPending) {
+        this.snapBadge.style.display = "none";
         this.commitPending = false;
         this.commitTransform();
         this.dragStart = null;
@@ -221,6 +285,7 @@ export class Space3D {
     });
     this.transform.addEventListener("objectChange", () => {
       this.commitPending = true;
+      if (this.gizmoMode === "translate") this.applySurfaceSnapToPivot();
     });
 
     this.pivot.visible = false;
@@ -228,9 +293,12 @@ export class Space3D {
     this.scene.add(this.roomGroup);
     this.scene.add(this.contextGroup);
     this.scene.add(this.fixturesGroup);
+    this.scene.add(this.ghost);
 
     this.renderer.domElement.addEventListener("pointerdown", this.onPointerDown);
     this.renderer.domElement.addEventListener("pointerup", this.onPointerUp);
+    this.renderer.domElement.addEventListener("pointermove", this.onPointerMove);
+    this.renderer.domElement.addEventListener("pointerleave", this.onPointerLeave);
 
     this.resizeObs = new ResizeObserver(() => this.resize());
     this.resizeObs.observe(container);
@@ -259,6 +327,8 @@ export class Space3D {
       data.space?.origin, data.space?.yaw, data.space?.shape, data.space?.footprint]);
     const spaceChanged = sig !== this.spaceSig;
     this.spaceSig = sig;
+    const [rw, rh, rd] = roomDims(data.space);
+    this.legendRoom.textContent = `Room ${fmtM(rw)} × ${fmtM(rh)} × ${fmtM(rd)} m (W × H × D)`;
     this.snapEnabled = data.space?.snap !== false;
     this.gridSize = Number(data.space?.grid_size) || 0.25;
     this.updateSnap();
@@ -416,6 +486,22 @@ export class Space3D {
     (axes.material as THREE.Material).transparent = true;
     (axes.material as THREE.Material).opacity = 0.7;
     this.roomGroup.add(axes);
+    this.rebuildDimLabels(space, w, h, d);
+  }
+
+  private rebuildDimLabels(space: any, w: number, h: number, d: number): void {
+    for (const dl of this.dimLabels) dl.el.remove();
+    this.dimLabels = [];
+    const specs: Array<[string, number[], string]> = [
+      [`X · ${fmtM(w)} m`, [w / 2, 0, -0.14], "x"],
+      [`Y · ${fmtM(h)} m`, [-0.14, h / 2, -0.14], "y"],
+      [`Z · ${fmtM(d)} m`, [-0.14, 0, d / 2], "z"],
+    ];
+    for (const [text, p, axis] of specs) {
+      const el = mkText("space-dim ax-" + axis, text);
+      this.labelLayer.appendChild(el);
+      this.dimLabels.push({ el, pos: roomToWorld(p, space) });
+    }
   }
 
   private buildContextRooms(): void {
@@ -461,10 +547,6 @@ export class Space3D {
     }
   }
 
-  private clearExtras(): void {
-    /* extras (coverage wireframes) are disposed on fixture rebuild */
-  }
-
   private buildFixtures(data: SpaceGeometryData): void {
     this.fixturesGroup.clear();
     for (const obj of this.extras) {
@@ -480,6 +562,7 @@ export class Space3D {
       e.material.dispose();
       e.haloMaterial.dispose();
     }
+    for (const e of this.entries.values()) e.cov?.label.remove();
     this.entries.clear();
     for (const [id, el] of this.labels) {
       el.remove();
@@ -538,20 +621,11 @@ export class Space3D {
       this.fixturesGroup.add(halo);
       this.fixturesGroup.add(mesh);
 
-      // Coverage footprint box for single-emitter projections
+      // Coverage footprint for single-emitter projections: tinted volume, dashed
+      // wireframe, a link line back to the emitter and a caption.
+      let covViz: CoverageViz | undefined;
       if ((pl as any).coverage) {
-        const cov = (pl as any).coverage;
-        const sizeV = new THREE.Vector3(cov.size[0], cov.size[1], cov.size[2]);
-        const boxGeo = new THREE.BoxGeometry(Math.max(sizeV.x, 0.04), Math.max(sizeV.y, 0.04), Math.max(sizeV.z, 0.04));
-        const edges = new THREE.EdgesGeometry(boxGeo);
-        boxGeo.dispose();
-        const lineMat = new THREE.LineBasicMaterial({ color: accent, transparent: true, opacity: 0.85 });
-        const wire = new THREE.LineSegments(edges, lineMat);
-        wire.position.copy(roomToWorld(cov.center, space));
-        wire.rotation.y = yaw;
-        wire.visible = vis;
-        this.fixturesGroup.add(wire);
-        this.extras.push(wire);
+        covViz = this.buildCoverage(pl, accent, accentCss, space, yaw, vis);
       }
 
       // label
@@ -578,10 +652,45 @@ export class Space3D {
         accentCss,
         colors,
         positions,
+        cov: covViz,
       });
     }
+    this.legendCov.style.display = [...this.entries.values()].some((e) => e.cov) ? "" : "none";
     this.paintColors();
     this.applyMaterialView();
+  }
+
+  private buildCoverage(pl: DimPlacement, accent: THREE.Color, accentCss: string, space: any, yaw: number, vis: boolean): CoverageViz {
+    const cov = (pl as any).coverage;
+    const sx = Math.max(Number(cov.size[0]) || 0, 0.04);
+    const sy = Math.max(Number(cov.size[1]) || 0, 0.04);
+    const sz = Math.max(Number(cov.size[2]) || 0, 0.04);
+    const boxGeo = new THREE.BoxGeometry(sx, sy, sz);
+    const lineMat = new THREE.LineDashedMaterial({ color: accent, dashSize: 0.09, gapSize: 0.055, transparent: true, opacity: 0.75, depthWrite: false });
+    const wire = new THREE.LineSegments(new THREE.EdgesGeometry(boxGeo), lineMat);
+    wire.computeLineDistances();
+    const fillMat = new THREE.MeshBasicMaterial({ color: accent, transparent: true, opacity: 0.06, depthWrite: false, side: THREE.DoubleSide });
+    const fill = new THREE.Mesh(boxGeo, fillMat);
+    const group = new THREE.Group();
+    group.add(fill, wire);
+    group.position.copy(roomToWorld(cov.center, space));
+    group.rotation.y = yaw;
+    group.visible = vis;
+
+    const from = roomToWorld(pl.position || [0, 0, 0], space);
+    const linkGeo = new THREE.BufferGeometry().setFromPoints([from, group.position.clone()]);
+    const linkMat = new THREE.LineDashedMaterial({ color: accent, dashSize: 0.05, gapSize: 0.07, transparent: true, opacity: 0.35, depthWrite: false });
+    const link = new THREE.Line(linkGeo, linkMat);
+    link.computeLineDistances();
+    link.visible = vis;
+
+    this.fixturesGroup.add(group, link);
+    this.extras.push(group, link);
+
+    const label = mkText("space-cov-label", `coverage ${fmtM(cov.size[0])} × ${fmtM(cov.size[1])} × ${fmtM(cov.size[2])} m`);
+    label.style.borderColor = accentCss;
+    this.labelLayer.appendChild(label);
+    return { group, link, lineMat, fillMat, linkMat, label, anchor: group.position.clone().add(new THREE.Vector3(0, sy / 2, 0)) };
   }
 
   private paintColors(): void {
@@ -627,6 +736,12 @@ export class Space3D {
     const geo = this.pivotMesh?.geometry ?? null;
     if (this.pivotMesh) this.pivot.remove(this.pivotMesh);
     if (this.pivotHalo) this.pivot.remove(this.pivotHalo);
+    if (this.pivotBox) {
+      this.pivot.remove(this.pivotBox);
+      this.pivotBox.geometry.dispose();
+      (this.pivotBox.material as THREE.Material).dispose();
+      this.pivotBox = null;
+    }
     this.pivotMesh = null;
     this.pivotHalo = null;
     if (geo) geo.dispose();
@@ -667,11 +782,11 @@ export class Space3D {
       toneMapped: false,
     });
     const haloMat = new THREE.PointsMaterial({
-      size: 0.27,
+      size: 0.3,
       sizeAttenuation: true,
-      color: entry.accent,
+      color: entry.accent.clone().lerp(new THREE.Color(0xffffff), 0.35),
       transparent: true,
-      opacity: 0.4,
+      opacity: 0.55,
       depthWrite: false,
       toneMapped: false,
     });
@@ -684,13 +799,26 @@ export class Space3D {
     this.pivotMesh.frustumCulled = false;
     this.pivot.add(this.pivotHalo);
     this.pivot.add(this.pivotMesh);
+    // Selection bounding box that rides along with the gizmo transform.
+    const pts = entry.data.points.map((p) => new THREE.Vector3(p[0] - worldPos.x, p[1] - worldPos.y, p[2] - worldPos.z));
+    const bb = new THREE.Box3().setFromPoints(pts.length ? pts : [new THREE.Vector3()]);
+    const bbSize = bb.getSize(new THREE.Vector3()).addScalar(0.12);
+    const bbGeo = new THREE.BoxGeometry(Math.max(bbSize.x, 0.14), Math.max(bbSize.y, 0.14), Math.max(bbSize.z, 0.14));
+    const bbCenter = bb.getCenter(new THREE.Vector3());
+    bbGeo.translate(bbCenter.x, bbCenter.y, bbCenter.z);
+    const bbEdges = new THREE.EdgesGeometry(bbGeo);
+    bbGeo.dispose();
+    this.pivotBox = new THREE.LineSegments(bbEdges, new THREE.LineBasicMaterial({ color: entry.accent.clone().lerp(new THREE.Color(0xffffff), 0.5), transparent: true, opacity: 0.95, depthTest: false }));
+    this.pivotBox.renderOrder = 5;
+    this.pivot.add(this.pivotBox);
     const vis = entry.data.visible !== false;
+    this.pivotBox.visible = vis;
     this.pivot.visible = vis;
     this.pivotMesh.visible = vis;
     this.pivotHalo.visible = vis;
     this.applyMaterialView();
 
-    if (!vis) {
+    if (!vis || this.placeMode) {
       this.transform.detach();
     } else {
       this.transform.attach(this.pivot);
@@ -716,6 +844,14 @@ export class Space3D {
       lab.classList.toggle("selected", this.selectedIds.has(lid));
       lab.classList.toggle("primary", lid === this.selectedId);
     }
+    for (const [eid, e] of this.entries) {
+      if (!e.cov) continue;
+      const sel = this.selectedIds.has(eid);
+      e.cov.lineMat.opacity = sel ? 1 : 0.7;
+      e.cov.fillMat.opacity = sel ? 0.15 : 0.05;
+      e.cov.linkMat.opacity = sel ? 0.7 : 0.3;
+      e.cov.label.classList.toggle("selected", sel);
+    }
   }
 
   private applySelectionVisuals(): void {
@@ -727,6 +863,7 @@ export class Space3D {
       this.transform.detach();
       this.clearPivot();
       this.pivot.visible = false;
+      this.applyMaterialView();
       this.updateSelectionLabels();
       return;
     }
@@ -746,6 +883,135 @@ export class Space3D {
     this.snapEnabled = enabled;
     if (gridSize) this.gridSize = gridSize;
     this.updateSnap();
+  }
+
+  /** Snap dragged placements to room surfaces (floor/ceiling/walls) within ~0.2 m. */
+  setSurfaceSnap(enabled: boolean): void {
+    this.surfaceSnap = enabled;
+    if (!enabled) this.snapBadge.style.display = "none";
+  }
+
+  setShowLabels(enabled: boolean): void {
+    this.showLabels = enabled;
+  }
+
+  private applySurfaceSnapToPivot(): void {
+    if (!this.surfaceSnap || !this.space) return;
+    const room = this.worldToRoom(this.pivot.position);
+    const res = snapToSurfaces(room, this.space, SURFACE_SNAP_TOL);
+    if (res.surfaces.length) {
+      this.pivot.position.copy(this.roomToWorld(res.position));
+      this.snapBadge.textContent = `Snapped to ${res.surfaces.join(" + ")}`;
+      this.snapBadge.style.display = "block";
+    } else {
+      this.snapBadge.style.display = "none";
+    }
+  }
+
+  // ------------------------------------------------------------------ click-to-place
+
+  private buildGhost(): void {
+    const ring = new THREE.Mesh(new THREE.RingGeometry(0.16, 0.2, 40).rotateX(-Math.PI / 2), this.ghostMat);
+    const dot = new THREE.Mesh(new THREE.CircleGeometry(0.045, 20).rotateX(-Math.PI / 2), this.ghostMat);
+    const pole = new THREE.LineSegments(
+      new THREE.BufferGeometry().setFromPoints([new THREE.Vector3(0, 0, 0), new THREE.Vector3(0, 0.5, 0)]),
+      this.ghostLineMat,
+    );
+    for (const o of [ring, dot, pole]) o.renderOrder = 10;
+    this.ghost.add(ring, dot, pole);
+    this.ghost.visible = false;
+  }
+
+  /**
+   * Arm or disarm click-to-place. While armed the cursor is a crosshair and a ghost
+   * marker follows the floor. A valid click calls `onPlace` with the ROOM-space point
+   * (y = 0 floor) and disarms; right-click / `cancelPlace` calls `onCancel`.
+   * Calling with `enabled = false` disarms silently.
+   */
+  setPlaceMode(enabled: boolean, onPlace?: PlaceHandler, onCancel?: () => void, hint = "Click the floor to place · Esc to cancel"): void {
+    if (!enabled) {
+      this.exitPlaceMode();
+      return;
+    }
+    this.placeMode = { onPlace, onCancel };
+    this.container.classList.add("placing");
+    this.transform.detach();
+    this.placeBanner.textContent = hint;
+    this.placeBanner.style.display = "block";
+    this.placeHover = null;
+  }
+
+  isPlacing(): boolean {
+    return this.placeMode !== null;
+  }
+
+  cancelPlace(): void {
+    const cb = this.placeMode?.onCancel;
+    this.exitPlaceMode();
+    cb?.();
+  }
+
+  private exitPlaceMode(): void {
+    if (!this.placeMode) return;
+    this.placeMode = null;
+    this.placeHover = null;
+    this.container.classList.remove("placing");
+    this.ghost.visible = false;
+    this.placeBanner.style.display = "none";
+    this.placeTip.style.display = "none";
+    this.applySelectionVisuals();
+  }
+
+  /** Raycast the pointer to the room floor plane and constrain to the room. */
+  private floorHit(ev: PointerEvent): { x: number; z: number; valid: boolean } | null {
+    const rect = this.renderer.domElement.getBoundingClientRect();
+    this.pointer.x = ((ev.clientX - rect.left) / rect.width) * 2 - 1;
+    this.pointer.y = -((ev.clientY - rect.top) / rect.height) * 2 + 1;
+    this.raycaster.setFromCamera(this.pointer, this.camera);
+    const originY = Number(this.space?.origin?.[1]) || 0;
+    const plane = new THREE.Plane(new THREE.Vector3(0, 1, 0), -originY);
+    const hit = new THREE.Vector3();
+    if (!this.raycaster.ray.intersectPlane(plane, hit)) return null;
+    const room = this.worldToRoom(hit);
+    return constrainToFloor(room[0], room[2], this.space, this.gridSize, this.snapEnabled);
+  }
+
+  private onPointerMove = (ev: PointerEvent): void => {
+    if (!this.placeMode) return;
+    const hit = this.floorHit(ev);
+    this.placeHover = hit;
+    const rect = this.container.getBoundingClientRect();
+    if (!hit) {
+      this.ghost.visible = false;
+      this.placeTip.style.display = "none";
+      return;
+    }
+    this.ghost.visible = true;
+    this.ghost.position.copy(this.roomToWorld([hit.x, 0, hit.z]));
+    this.ghost.position.y += 0.004;
+    this.ghost.rotation.y = (((this.space?.yaw || 0) * Math.PI) / 180);
+    const col = hit.valid ? 0x5eead4 : 0xfb7185;
+    this.ghostMat.color.setHex(col);
+    this.ghostLineMat.color.setHex(col);
+    this.placeTip.textContent = hit.valid ? `x ${hit.x.toFixed(2)} · z ${hit.z.toFixed(2)} m` : "Outside room footprint";
+    this.placeTip.classList.toggle("invalid", !hit.valid);
+    this.placeTip.style.display = "block";
+    this.placeTip.style.transform = `translate(${(ev.clientX - rect.left + 16).toFixed(0)}px, ${(ev.clientY - rect.top + 14).toFixed(0)}px)`;
+  };
+
+  private onPointerLeave = (): void => {
+    if (!this.placeMode) return;
+    this.ghost.visible = false;
+    this.placeTip.style.display = "none";
+  };
+
+  private confirmPlace(ev: PointerEvent): void {
+    const pm = this.placeMode;
+    if (!pm) return;
+    const hit = this.floorHit(ev);
+    if (!hit || !hit.valid) return;
+    this.exitPlaceMode();
+    pm.onPlace?.([hit.x, 0, hit.z]);
   }
 
   private updateSnap(): void {
@@ -925,22 +1191,25 @@ export class Space3D {
 
   private applyMaterialView(): void {
     const ortho = this.viewMode !== "persp";
-    for (const e of this.entries.values()) {
+    for (const [id, e] of this.entries) {
+      const sel = this.selectedIds.has(id);
       e.material.sizeAttenuation = !ortho;
-      e.material.size = ortho ? 6.5 : 0.105;
+      e.material.size = (ortho ? 6.5 : 0.105) * (sel ? 1.2 : 1);
       e.material.needsUpdate = true;
       e.haloMaterial.sizeAttenuation = !ortho;
-      e.haloMaterial.size = ortho ? 11 : 0.185;
+      e.haloMaterial.size = (ortho ? 11 : 0.185) * (sel ? 1.55 : 1);
+      e.haloMaterial.opacity = sel ? 0.68 : 0.34;
+      e.haloMaterial.color.copy(sel ? e.accent.clone().lerp(new THREE.Color(0xffffff), 0.4) : e.accent);
       e.haloMaterial.needsUpdate = true;
     }
     if (this.pivotMaterial) {
       this.pivotMaterial.sizeAttenuation = !ortho;
-      this.pivotMaterial.size = ortho ? 9 : 0.15;
+      this.pivotMaterial.size = ortho ? 10 : 0.17;
       this.pivotMaterial.needsUpdate = true;
     }
     if (this.pivotHaloMaterial) {
       this.pivotHaloMaterial.sizeAttenuation = !ortho;
-      this.pivotHaloMaterial.size = ortho ? 14 : 0.245;
+      this.pivotHaloMaterial.size = ortho ? 19 : 0.32;
       this.pivotHaloMaterial.needsUpdate = true;
     }
   }
@@ -974,16 +1243,27 @@ export class Space3D {
   // ------------------------------------------------------------------ picking
 
   private onPointerDown = (ev: PointerEvent): void => {
-    if (ev.button !== 0) return;
-    this.pointerDown = { x: ev.clientX, y: ev.clientY };
+    if (ev.button !== 0 && ev.button !== 2) return;
+    this.pointerDown = { x: ev.clientX, y: ev.clientY, button: ev.button };
   };
 
   private onPointerUp = (ev: PointerEvent): void => {
-    if (ev.button !== 0 || !this.pointerDown) return;
-    const moved = Math.hypot(ev.clientX - this.pointerDown.x, ev.clientY - this.pointerDown.y);
+    const down = this.pointerDown;
+    if (!down || ev.button !== down.button) return;
+    const moved = Math.hypot(ev.clientX - down.x, ev.clientY - down.y);
     this.pointerDown = null;
+    if (ev.button === 2) {
+      // A right-click (not a pan drag) cancels an armed placement.
+      if (this.placeMode && moved <= 5) this.cancelPlace();
+      return;
+    }
+    if (ev.button !== 0) return;
     if (moved > 5 || this.dragging) return;
     if (this.transform.dragging) return;
+    if (this.placeMode) {
+      this.confirmPlace(ev);
+      return;
+    }
     // Ignore clicks on the gizmo helper
     const rect = this.renderer.domElement.getBoundingClientRect();
     this.pointer.x = ((ev.clientX - rect.left) / rect.width) * 2 - 1;
@@ -1003,13 +1283,25 @@ export class Space3D {
 
   // ------------------------------------------------------------------ loop
 
+  private labelWidth(el: HTMLElement): number {
+    let w = this.labelWidths.get(el);
+    if (!w) {
+      el.style.display = "";
+      w = el.offsetWidth || 60;
+      this.labelWidths.set(el, w);
+    }
+    return w;
+  }
+
   private updateLabels(): void {
     const w = this.container.clientWidth;
     const h = this.container.clientHeight;
     const v = new THREE.Vector3();
+    interface Item { el: HTMLElement; x: number; y: number; prio: number; depth: number }
+    const items: Item[] = [];
     for (const [pid, label] of this.labels) {
       const entry = this.entries.get(pid);
-      if (!entry || entry.data.visible === false) {
+      if (!this.showLabels || !entry || entry.data.visible === false) {
         label.style.display = "none";
         continue;
       }
@@ -1020,15 +1312,56 @@ export class Space3D {
       }
       v.y += 0.12;
       v.project(this.camera);
-      if (v.z > 1 || v.z < -1) {
+      const x = (v.x * 0.5 + 0.5) * w;
+      const y = (-v.y * 0.5 + 0.5) * h;
+      if (v.z > 1 || v.z < -1 || x < -80 || x > w + 80 || y < -40 || y > h + 40) {
         label.style.display = "none";
         continue;
       }
-      const x = (v.x * 0.5 + 0.5) * w;
-      const y = (-v.y * 0.5 + 0.5) * h;
-      label.style.display = "";
-      const lift = pid === this.selectedId ? -270 : this.selectedIds.has(pid) ? -200 : -135;
-      label.style.transform = `translate(-50%, ${lift}%) translate(${x.toFixed(1)}px, ${y.toFixed(1)}px)`;
+      items.push({ el: label, x, y, prio: pid === this.selectedId ? 2 : this.selectedIds.has(pid) ? 1 : 0, depth: v.z });
+    }
+    // Greedy collision avoidance: selected first, then nearest; overlapping pills stack upward.
+    items.sort((a, b) => b.prio - a.prio || a.depth - b.depth);
+    const placed: Array<{ x0: number; y0: number; x1: number; y1: number }> = [];
+    for (const it of items) {
+      const lw = this.labelWidth(it.el);
+      const x0 = it.x - lw / 2;
+      let y0 = it.y - LABEL_H - 10;
+      for (let tries = 0; tries < 12; tries++) {
+        const hit = placed.find((r) => x0 < r.x1 + 2 && x0 + lw > r.x0 - 2 && y0 < r.y1 + 2 && y0 + LABEL_H > r.y0 - 2);
+        if (!hit) break;
+        y0 = hit.y0 - LABEL_H - 2;
+      }
+      placed.push({ x0, y0, x1: x0 + lw, y1: y0 + LABEL_H });
+      it.el.style.display = "";
+      it.el.classList.toggle("stacked", y0 < it.y - LABEL_H - 12);
+      it.el.style.transform = `translate(${x0.toFixed(1)}px, ${y0.toFixed(1)}px)`;
+    }
+    // Coverage captions (only for selected placements, to limit clutter)
+    for (const [pid, e] of this.entries) {
+      if (!e.cov) continue;
+      if (!this.showLabels || !this.selectedIds.has(pid) || e.data.visible === false) {
+        e.cov.label.style.display = "none";
+        continue;
+      }
+      v.copy(e.cov.anchor).project(this.camera);
+      if (v.z > 1 || v.z < -1) {
+        e.cov.label.style.display = "none";
+        continue;
+      }
+      const cw = this.labelWidth(e.cov.label);
+      e.cov.label.style.display = "";
+      e.cov.label.style.transform = `translate(${((v.x * 0.5 + 0.5) * w - cw / 2).toFixed(1)}px, ${((-v.y * 0.5 + 0.5) * h + 6).toFixed(1)}px)`;
+    }
+    // Room dimension hints
+    for (const dl of this.dimLabels) {
+      v.copy(dl.pos).project(this.camera);
+      if (v.z > 1 || v.z < -1) {
+        dl.el.style.display = "none";
+        continue;
+      }
+      dl.el.style.display = "";
+      dl.el.style.transform = `translate(-50%, -50%) translate(${((v.x * 0.5 + 0.5) * w).toFixed(1)}px, ${((-v.y * 0.5 + 0.5) * h).toFixed(1)}px)`;
     }
     // Room name labels for multi-room context view
     for (const [sid, lab] of this.roomLabels) {
@@ -1112,6 +1445,7 @@ export class Space3D {
     if (this.disposed) return;
     this.raf = requestAnimationFrame(this.animate);
     this.controls.update();
+    if (this.pivotHaloMaterial) this.pivotHaloMaterial.opacity = 0.55 + 0.2 * Math.sin(performance.now() / 260);
     this.renderer.render(this.scene, this.camera);
     this.updateLabels();
   };
@@ -1122,6 +1456,12 @@ export class Space3D {
     this.resizeObs.disconnect();
     this.renderer.domElement.removeEventListener("pointerdown", this.onPointerDown);
     this.renderer.domElement.removeEventListener("pointerup", this.onPointerUp);
+    this.renderer.domElement.removeEventListener("pointermove", this.onPointerMove);
+    this.renderer.domElement.removeEventListener("pointerleave", this.onPointerLeave);
+    this.ghostMat.dispose();
+    this.ghostLineMat.dispose();
+    this.ghost.traverse((o: any) => o.geometry?.dispose?.());
+    this.dimLabels = [];
     this.transform.detach();
     this.transform.dispose();
     this.controls.dispose();
