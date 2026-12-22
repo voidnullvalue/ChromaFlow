@@ -369,6 +369,23 @@ def test_settings_redaction_and_preservation(client, store):
     assert client.put("/api/settings", json={"autoplay_scene_id": "nope"}).status_code == 400
 
 
+def test_trust_lan_auto_authorizes_private_clients_and_protects_public(tmp_path):
+    store = Store(tmp_path / "t.db")
+    eng = Engine(store, send_enabled=False)
+    app = create_app(store=store, engine=eng, start_loop=False, start_mqtt=False, trust_lan=True)
+    with TestClient(app, client=("192.168.88.50", 5555)) as lan:
+        assert lan.get("/api/health").status_code == 200
+        assert lan.get("/api/devices").status_code == 200
+    with TestClient(app, client=("100.101.102.103", 5555)) as tailnet:
+        assert tailnet.get("/api/health").status_code == 200
+    with TestClient(app, client=("203.0.113.9", 5555)) as public:
+        assert public.get("/api/health").status_code == 403
+        store.set_settings({"api_token": "s3cret"})
+        assert public.get("/api/health").status_code == 403
+        assert public.get("/api/health", headers={"X-API-Token": "s3cret"}).status_code == 200
+    store.close()
+
+
 def test_remote_access_requires_token(tmp_path):
     store = Store(tmp_path / "t.db")
     eng = Engine(store, send_enabled=False)

@@ -40,7 +40,7 @@ To control real fixtures: open **Devices**, edit each device's host/port/protoco
 ### CLI
 
 ```
-chromaflow serve [--host 127.0.0.1] [--port 8090] [--data-dir DIR] [--api-token TOKEN] [--log-level info]
+chromaflow serve [--host 127.0.0.1] [--port 8090] [--data-dir DIR] [--api-token TOKEN] [--trust-lan] [--log-level info]
 chromaflow demo [--data-dir DIR]
 chromaflow import-ledfx PATH_OR_URL [--apply] [--data-dir DIR]
 chromaflow export PATH [--data-dir DIR]
@@ -67,7 +67,7 @@ CI (`.github/workflows/ci.yml`) runs the backend suite on Python 3.11 and 3.13, 
 
 - **Systemd**: see [deploy/chromaflow.service](deploy/chromaflow.service) (hardened unit, runs as a dedicated user; enable a LAN bind/token only when needed).
 - **Docker / Compose**: `Dockerfile` builds the frontend and runs the package; `docker-compose.yml` uses host networking for mDNS discovery and multicast, with `/data` volume and `CHROMAFLOW_API_TOKEN` required for the `0.0.0.0` bind.
-- **Remote access**: set a strong token (Automation → Backup & config, or `chromaflow serve --host 0.0.0.0 --api-token ...`, or `CHROMAFLOW_API_TOKEN`). The UI prompts for the token on 401 and sends it on REST/WebSocket requests.
+- **Remote access**: set a strong token (Automation → Backup & config, or `chromaflow serve --host 0.0.0.0 --api-token ...`, or `CHROMAFLOW_API_TOKEN`). The UI prompts for the token on 401/403 and sends it on REST/WebSocket requests. For a home LAN where you do not want to enter a token in every browser, add `--trust-lan`: private/loopback/link-local/Tailscale (`100.64.0.0/10`) clients are authorized automatically while public clients still require the token (and are denied if no token is configured).
 - See [docs/USAGE.md](docs/USAGE.md) for multi-room setup, calibration workflow, MQTT topics and benchmark results in [docs/PERFORMANCE.md](docs/PERFORMANCE.md).
 
 Coverage includes DDP/sACN wire formats and termination, geometry templates, effect determinism and transforms, compositor rules/coordinate modes/device encoding, engine rate limiting/tests/playlists/schedules/transitions/blackout, LedFx import/audit, and the REST API (validation, conflicts, previews, engine control, MQTT settings, export/import/backup).

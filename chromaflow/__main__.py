@@ -35,22 +35,30 @@ def cmd_serve(args: argparse.Namespace) -> int:
     base = _data_dir(args.data_dir)
     token = args.api_token or os.environ.get("CHROMAFLOW_API_TOKEN")
     if args.host not in ("127.0.0.1", "localhost", "::1"):
-        # Remote binding requires a token unless one is already stored.
+        # Remote binding requires a token unless explicitly trusting the LAN.
         from .storage import Store
         store = Store(base / "chromaflow.db")
         stored = store.get_settings().get("api_token")
-        if not token and not stored:
+        if not token and not stored and not args.trust_lan:
             print(
                 "Refusing to bind non-loopback host without authentication.\n"
-                "Set --api-token or CHROMAFLOW_API_TOKEN (or configure api_token in settings via localhost) first.",
+                "Set --api-token or CHROMAFLOW_API_TOKEN, configure api_token in settings via localhost,\n"
+                "or pass --trust-lan to auto-authorize private LAN clients (public clients still need a token).",
                 file=sys.stderr,
             )
             return 2
         if token:
             store.set_settings({"api_token": token})
         store.close()
-        print(f"Remote access enabled on {args.host}:{args.port} with token authentication", file=sys.stderr)
-    app = create_app(db_path=base / "chromaflow.db")
+        if args.trust_lan:
+            print(
+                f"Remote access enabled on {args.host}:{args.port}; private LAN clients are trusted without a token"
+                + (", public clients require the API token" if token or stored else ", public clients are denied"),
+                file=sys.stderr,
+            )
+        else:
+            print(f"Remote access enabled on {args.host}:{args.port} with token authentication", file=sys.stderr)
+    app = create_app(db_path=base / "chromaflow.db", trust_lan=args.trust_lan)
     import uvicorn
 
     uvicorn.run(app, host=args.host, port=args.port, log_level=args.log_level)
@@ -140,6 +148,8 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--port", type=int, default=8090)
     p.add_argument("--data-dir", default=None)
     p.add_argument("--api-token", default=None)
+    p.add_argument("--trust-lan", action="store_true",
+                   help="Auto-authorize private LAN clients without a token (public clients still require one)")
     p.add_argument("--log-level", default="info")
     p.set_defaults(func=cmd_serve)
 

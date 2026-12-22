@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import hmac
+import ipaddress
 import json
 import logging
 import os
@@ -154,8 +155,33 @@ def _request_is_local(host: str | None) -> bool:
     return (host or "") in LOCAL_HOSTS
 
 
-def _authorize(store: Store, host: str | None, token: str | None) -> tuple[bool, str]:
+def _request_is_lan(host: str | None) -> bool:
+    """True for explicitly private LAN/overlay source ranges (not test/docs ranges)."""
+    raw = (host or "").split("%", 1)[0]
+    try:
+        ip = ipaddress.ip_address(raw)
+    except ValueError:
+        return False
+    if ip.is_loopback:
+        return True
+    if ip.is_unspecified:
+        return False
+    nets = (
+        ipaddress.ip_network("10.0.0.0/8"),
+        ipaddress.ip_network("172.16.0.0/12"),
+        ipaddress.ip_network("192.168.0.0/16"),
+        ipaddress.ip_network("169.254.0.0/16"),
+        ipaddress.ip_network("100.64.0.0/10"),  # Tailscale / CGNAT overlay
+        ipaddress.ip_network("fc00::/7"),       # IPv6 ULA
+        ipaddress.ip_network("fe80::/10"),      # IPv6 link-local
+    )
+    return any(ip.version == net.version and ip in net for net in nets)
+
+
+def _authorize(store: Store, host: str | None, token: str | None, *, trust_lan: bool = False) -> tuple[bool, str]:
     if _request_is_local(host):
+        return True, ""
+    if trust_lan and _request_is_lan(host):
         return True, ""
     configured = (store.get_settings().get("api_token") or "").strip()
     if not configured:
@@ -268,7 +294,8 @@ def create_app(*, db_path: str | os.PathLike[str] | None = None,
                data_dir: str | os.PathLike[str] | None = None,
                store: Store | None = None, engine: Engine | None = None,
                start_loop: bool = True, start_mqtt: bool = True,
-               frontend_dir: str | os.PathLike[str] | None = None) -> FastAPI:
+               frontend_dir: str | os.PathLike[str] | None = None,
+               trust_lan: bool = False) -> FastAPI:
     if store is None:
         if db_path is None:
             base = Path(data_dir or os.environ.get("CHROMAFLOW_DATA_DIR") or (Path.home() / ".local" / "share" / "chromaflow"))
@@ -359,7 +386,7 @@ def create_app(*, db_path: str | os.PathLike[str] | None = None,
             auth = request.headers.get("authorization", "")
             if not token and auth.lower().startswith("bearer "):
                 token = auth[7:].strip()
-            allowed, reason = _authorize(store, host, token)
+            allowed, reason = _authorize(store, host, token, trust_lan=trust_lan)
             if not allowed:
                 return JSONResponse(status_code=403, content={"detail": reason})
         return await call_next(request)
@@ -782,7 +809,7 @@ def create_app(*, db_path: str | os.PathLike[str] | None = None,
     async def ws_state(websocket: WebSocket):
         host = websocket.client.host if websocket.client else ""
         token = websocket.query_params.get("token") or websocket.headers.get("x-api-token")
-        allowed, reason = _authorize(store, host, token)
+        allowed, reason = _authorize(store, host, token, trust_lan=trust_lan)
         if not allowed:
             await websocket.close(code=1008, reason=reason)
             return
@@ -799,7 +826,7 @@ def create_app(*, db_path: str | os.PathLike[str] | None = None,
     async def ws_pixels(websocket: WebSocket):
         host = websocket.client.host if websocket.client else ""
         token = websocket.query_params.get("token") or websocket.headers.get("x-api-token")
-        allowed, reason = _authorize(store, host, token)
+        allowed, reason = _authorize(store, host, token, trust_lan=trust_lan)
         if not allowed:
             await websocket.close(code=1008, reason=reason)
             return
