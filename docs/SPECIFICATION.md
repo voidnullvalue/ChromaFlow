@@ -144,8 +144,9 @@ Provide deterministic behavior for degenerate/zero-width axes and unplaced fixtu
 | Spatial | Directional wave, wipe, chase, radial pulse, rotation |
 | Modulation | Sine/breathing, triangle, noise, seeded random, phase offsets |
 | Procedural | Ocean/water, fire, cloud/plasma, lightning simulation |
+| Immersive scenes | Aurora curtains, fireworks, meteors, rain, vortex, galaxy nebula, matrix rain, laser fan, embers, kaleidoscope, DNA helix, confetti, ripple interference, silk/flame curtains, cyber tunnel |
 | Timing | Looping keyframes, easing, playback speed and phase |
-| Composition | Replace/normal, add, multiply, screen and mix |
+| Composition | Replace/normal, add, multiply, screen, mix, overlay, soft light, lighten, darken and difference |
 | Transition | Fade, crossfade, dissolve, directional wipe |
 
 Effect definitions should be portable, versioned JSON documents with validation, generator type, parameters, palette, layers, blend mode, timing and coordinate mode. GUI controls are generated from parameter schemas (color pickers, sliders, selectors, curves). Keep parameters bounded and show units. Trusted local Python plugins may be added later; arbitrary uploaded executable code is not part of the initial GUI.

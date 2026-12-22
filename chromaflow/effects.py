@@ -96,6 +96,33 @@ PALETTES: dict[str, dict[str, Any]] = {
                                              (1.0, "#ffffff")])},
     "aurora": {"name": "Aurora", "stops": _p([(0.0, "#00ffb3"), (0.35, "#00a6ff"), (0.65, "#7a5cff"),
                                                (1.0, "#ff4fd8")])},
+    "neon": {"name": "Neon", "stops": _p([(0.0, "#05010f"), (0.25, "#ff2bd6"), (0.5, "#7a2bff"),
+                                           (0.75, "#00e5ff"), (1.0, "#f2fdff")])},
+    "matrix": {"name": "Matrix", "stops": _p([(0.0, "#000a02"), (0.3, "#006b1f"), (0.65, "#00ff55"),
+                                               (0.9, "#b8ffcc"), (1.0, "#ffffff")])},
+    "ember": {"name": "Ember", "stops": _p([(0.0, "#050100"), (0.3, "#5a0a00"), (0.55, "#d92b00"),
+                                             (0.8, "#ff8a1f"), (1.0, "#ffe9a3")])},
+    "nebula": {"name": "Nebula", "stops": _p([(0.0, "#02000a"), (0.3, "#2a0a6b"), (0.55, "#b0239e"),
+                                              (0.8, "#2fb8d8"), (1.0, "#ffd9f2")])},
+    "ice": {"name": "Ice", "stops": _p([(0.0, "#02060f"), (0.3, "#12385f"), (0.6, "#4aa8e0"),
+                                          (0.85, "#bfeaff"), (1.0, "#ffffff")])},
+    "candy": {"name": "Candy", "stops": _p([(0.0, "#ff5fa2"), (0.22, "#ffb86b"), (0.45, "#fff27a"),
+                                             (0.65, "#6bf0c2"), (0.85, "#7aa8ff"), (1.0, "#ff5fa2")])},
+    "midnight": {"name": "Midnight", "stops": _p([(0.0, "#010208"), (0.45, "#0b1647"),
+                                                   (0.8, "#3a4fa8"), (1.0, "#c9d6ff")])},
+    "enchanted": {"name": "Enchanted", "stops": _p([(0.0, "#020a06"), (0.3, "#0d4a35"),
+                                                     (0.6, "#2fd1a0"), (0.85, "#b49bff"),
+                                                     (1.0, "#ffe6a8")])},
+    "laser": {"name": "Laser", "stops": _p([(0.0, "#ff0030"), (0.2, "#00ff40"), (0.4, "#0050ff"),
+                                             (0.6, "#ff00ff"), (0.75, "#00ffff"), (0.9, "#ffff00"),
+                                             (1.0, "#ff0030")])},
+    "party": {"name": "Party", "stops": _p([(0.0, "#ff3b3b"), (0.17, "#ffb300"), (0.33, "#ffe94d"),
+                                             (0.5, "#37f26b"), (0.67, "#2bb8ff"), (0.83, "#b04dff"),
+                                             (1.0, "#ff3b3b")])},
+    "lava": {"name": "Lava", "stops": _p([(0.0, "#1a0000"), (0.3, "#8a0f00"), (0.55, "#ff3c00"),
+                                           (0.8, "#ff9a00"), (1.0, "#fff0b0")])},
+    "gold": {"name": "Gold", "stops": _p([(0.0, "#1a0e00"), (0.4, "#a86b00"), (0.75, "#ffc83d"),
+                                          (1.0, "#fff6d6")])},
 }
 
 
@@ -609,6 +636,514 @@ def _g_sparkle(ctx: Ctx) -> np.ndarray:
     return sample_palette(ctx.palette, pos) * b[:, None]
 
 
+# --------------------------------------------------------------------------- shared helpers (v2 generators)
+
+_AXIS_OPTIONS = [
+    {"value": "y", "label": "Y (vertical)"},
+    {"value": "x", "label": "X (left → right)"},
+    {"value": "z", "label": "Z (front → back)"},
+]
+# axis -> (index along the axis, first transverse index, second transverse index)
+_AXIS_INDEX = {"x": (0, 1, 2), "y": (1, 0, 2), "z": (2, 0, 1)}
+_DIRECTION_PARAMS = [
+    P_select("direction", "Direction", "down", DIRECTION_OPTIONS),
+    P_vec3("custom_dir", "Custom direction vector", [0.0, -1.0, 0.0]),
+]
+_TWO_PI = 2.0 * math.pi
+
+
+def _axis_split(coords: np.ndarray, axis: str) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    a, u, w = _AXIS_INDEX[axis]
+    return coords[:, a], coords[:, u], coords[:, w]
+
+
+def _smooth01(x: np.ndarray | float) -> np.ndarray:
+    x = np.clip(x, 0.0, 1.0)
+    return x * x * (3.0 - 2.0 * x)
+
+
+def _gauss(d: np.ndarray, width: float) -> np.ndarray:
+    """exp(-(d/width)^2): 1 at d=0, ~0.37 at |d|=width."""
+    return np.exp(-np.square(d / max(float(width), 1e-6)))
+
+
+def _noise3(a: np.ndarray | float, b: np.ndarray | float, c: np.ndarray | float, seed: int,
+            n: int) -> np.ndarray:
+    cols = [np.broadcast_to(np.asarray(v, dtype=float), (n,)) for v in (a, b, c)]
+    return value_noise(np.stack(cols, axis=1), seed)
+
+
+def _perp_basis(d: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    ref = np.array([0.0, 0.0, 1.0]) if abs(d[2]) < 0.9 else np.array([1.0, 0.0, 0.0])
+    e1 = np.cross(d, ref)
+    e1 = e1 / max(float(np.linalg.norm(e1)), 1e-9)
+    e2 = np.cross(d, e1)
+    return e1, e2
+
+
+def _scaled(col: np.ndarray, b: np.ndarray) -> np.ndarray:
+    return col * b[:, None]
+
+
+def _streak_field(coords: np.ndarray, d: np.ndarray, t: float, lanes: int, speed: float,
+                  tail: float, density: float, jitter: float, seed: int) -> dict[str, np.ndarray]:
+    """Seeded streaks travelling along ``d`` in a lattice of lanes.
+
+    Returns arrays: ``sn`` normalized travel position (0..1), ``behind`` distance behind the
+    streak head (negative ahead of it), ``hash`` per-lane hash, ``r2`` squared offset from the
+    lane axis (lane units), ``on`` active-lane mask and ``head`` the head position.
+    """
+    n = len(coords)
+    lo = float(np.minimum(d, 0.0).sum())
+    hi = float(np.maximum(d, 0.0).sum())
+    sn = (coords @ d - lo) / max(hi - lo, 1e-6)
+    e1, e2 = _perp_basis(d)
+    ca = (coords @ e1) * lanes
+    cb = (coords @ e2) * lanes
+    ia, ib = np.floor(ca), np.floor(cb)
+    zero = np.zeros(n)
+    h_phase = _lattice_hash(ia, ib, zero, seed)
+    h_speed = _lattice_hash(ia, ib, zero, seed + 57)
+    h_on = _lattice_hash(ia, ib, zero, seed + 31)
+    cyc = (t * speed * (1.0 + jitter * (2.0 * h_speed - 1.0)) + h_phase) % 1.0
+    head = cyc * (1.0 + tail)
+    behind = head - sn
+    fa, fb = ca - ia - 0.5, cb - ib - 0.5
+    return {"sn": sn, "behind": behind, "hash": h_phase, "r2": fa * fa + fb * fb,
+            "on": h_on < density, "head": head}
+
+
+# --------------------------------------------------------------------------- generators (v2)
+
+
+def _g_aurora_curtains(ctx: Ctx) -> np.ndarray:
+    p = ctx.p
+    n = len(ctx.coords)
+    if n == 0:
+        return np.zeros((0, 3))
+    x, y, z = ctx.coords.T
+    u = x * 0.85 + z * 0.5
+    seed = int(p["seed"])
+    count = int(p["curtains"])
+    t = ctx.t * p["speed"]
+    thick = p["thickness"]
+    out = np.zeros((n, 3))
+    for k in range(count):
+        sway = _noise3(u * p["fold"] + k * 3.1, t * 0.6 + k * 1.7, 0.5 + k, seed + k, n)
+        centre = p["altitude"] + (sway - 0.5) * p["ripple"] + (k - (count - 1) / 2.0) * 0.06
+        dy = y - centre
+        below = _gauss(dy, thick * 0.3)
+        above = np.exp(-np.power(np.maximum(dy, 0.0) / thick, 1.5))
+        body = np.where(dy < 0.0, below, above)
+        rays = _noise3(u * p["rays"] + k * 11.0, t * 1.3, y * 0.8, seed + 50 + k, n)
+        rays = 0.15 + 0.85 * np.clip(rays * rays * (1.0 + 0.9 * rays), 0.0, 1.0)
+        level = 0.55 + 0.45 * _hash01(seed, k, 9)
+        b = np.clip(body * rays * level * 1.25, 0.0, 1.0)
+        pos = 0.12 * k + 0.7 * _smooth01(dy / (thick * 2.2))
+        out += _scaled(sample_palette(ctx.palette, np.clip(pos, 0.0, 1.0)), b)
+    return np.clip(out, 0.0, 1.0)
+
+
+def _g_fireworks(ctx: Ctx) -> np.ndarray:
+    p = ctx.p
+    n = len(ctx.coords)
+    if n == 0:
+        return np.zeros((0, 3))
+    x, y, z = ctx.coords.T
+    rate, seed = p["rate"], int(p["seed"])
+    rise, fade, radius = p["rise"], p["fade"], p["radius"]
+    life = rise + fade * 4.0
+    sparks = int(p["sparks"])
+    k = int(math.floor(ctx.t * rate))
+    out = np.zeros((n, 3))
+    for j in range(k - int(math.ceil(life * rate)) - 2, k + 1):
+        start = (j + 0.8 * _hash01(seed, j, 1)) / rate
+        dt = ctx.t - start
+        if dt < 0.0 or dt > life:
+            continue
+        hx = 0.15 + 0.7 * _hash01(seed, j, 3)
+        hz = 0.15 + 0.7 * _hash01(seed, j, 4)
+        hy = 0.5 + 0.4 * _hash01(seed, j, 6)
+        hue = _hash01(seed, j, 5)
+        c1 = sample_palette(ctx.palette, np.array([hue]))[0]
+        c2 = sample_palette(ctx.palette, np.array([(hue + 0.3) % 1.0]))[0]
+        if dt < rise:  # rocket climbing with a short trail
+            frac = dt / rise
+            ry = hy * frac ** 1.6
+            lat2 = (x - hx) ** 2 + (z - hz) ** 2
+            head = np.exp(-(lat2 + (y - ry) ** 2) / (2.0 * 0.035 ** 2))
+            trail = (y <= ry) * np.exp(-(ry - y) / 0.12) * np.exp(-lat2 / (2.0 * 0.025 ** 2))
+            glow = np.clip(head + 0.45 * trail, 0.0, 1.0) * (0.5 + 0.5 * frac)
+            warm = 0.5 * c1 + 0.5 * np.array([1.0, 0.75, 0.4])
+            out += _scaled(np.tile(warm, (n, 1)), glow)
+            continue
+        e = dt - rise
+        rel = ctx.coords - np.array([hx, hy, hz])
+        d = np.linalg.norm(rel, axis=1)
+        front = radius * (1.0 - math.exp(-e * 3.2))
+        width = 0.045 + 0.05 * e
+        shell = _gauss(d - front, width)
+        inner = np.where(d < front, 0.18 * (1.0 - d / max(front, 1e-6)), 0.0)
+        unit = rel / np.maximum(d, 1e-6)[:, None]
+        grain = value_noise(unit * (sparks * 0.5), seed + 7 * (j % 997))
+        spark = _smooth01((grain - 0.35) / 0.45)
+        twinkle = 1.0 - p["glitter"] * (0.5 + 0.5 * np.sin(_TWO_PI * (e * 7.0 + grain * 13.0)))
+        env = math.exp(-e / fade)
+        core = np.exp(-(d * d) / (2.0 * (0.12 * radius) ** 2)) * math.exp(-e * 9.0)
+        b = np.clip(env * (shell * (0.3 + 0.7 * spark * twinkle) + inner * spark) + 1.2 * core, 0.0, 1.0)
+        mixv = np.clip(d / max(front, 1e-6), 0.0, 1.0)[:, None]
+        out += (c1 * (1.0 - mixv) + c2 * mixv) * b[:, None]
+    return np.clip(out, 0.0, 1.0)
+
+
+def _g_meteors(ctx: Ctx) -> np.ndarray:
+    p = ctx.p
+    if len(ctx.coords) == 0:
+        return np.zeros((0, 3))
+    d = direction_vector(p)
+    tail = p["tail"]
+    sf = _streak_field(ctx.coords, d, ctx.t, int(p["lanes"]), p["speed"], tail, p["density"],
+                       p["chaos"], int(p["seed"]))
+    behind, h = sf["behind"], sf["hash"]
+    cross = np.exp(-sf["r2"] / 0.1) * sf["on"]
+    body = np.where(behind >= 0.0, np.exp(-np.maximum(behind, 0.0) / (tail * 0.33)), 0.0)
+    core = _gauss(behind, 0.025 + 0.02 * tail)
+    b = np.clip((body * 0.9 + core * 0.6) * cross, 0.0, 1.0)
+    pos = 1.0 - 0.8 * np.clip(behind / tail, 0.0, 1.0) + 0.08 * (h - 0.5)
+    return _scaled(sample_palette(ctx.palette, np.clip(pos, 0.0, 1.0)), b)
+
+
+def _g_rain(ctx: Ctx) -> np.ndarray:
+    p = ctx.p
+    if len(ctx.coords) == 0:
+        return np.zeros((0, 3))
+    d = direction_vector(p)
+    tail = p["tail"]
+    sf = _streak_field(ctx.coords, d, ctx.t, int(p["lanes"]), p["speed"], tail, p["density"],
+                       0.12, int(p["seed"]))
+    behind, sn, head = sf["behind"], sf["sn"], sf["head"]
+    cross = np.exp(-sf["r2"] / 0.085) * sf["on"]
+    drop = np.where(behind >= 0.0, np.exp(-np.maximum(behind, 0.0) / (tail * 0.4)), 0.0)
+    tip = _gauss(behind, 0.012)
+    # splash: a soft flash on the far end where a drop lands
+    landed = (head >= 1.0) * np.exp(-(head - 1.0) / max(tail * 0.8, 1e-3))
+    near_end = _gauss(1.0 - sn, 0.05)
+    splash = p["splash"] * landed * near_end * sf["on"] * np.exp(-sf["r2"] / 0.25)
+    b = np.clip((drop * 0.75 + tip * 0.5) * cross + splash * 0.9, 0.0, 1.0)
+    pos = 0.35 + 0.65 * (1.0 - np.clip(behind / tail, 0.0, 1.0)) * (behind >= 0.0) + splash * 0.2
+    return _scaled(sample_palette(ctx.palette, np.clip(pos, 0.0, 1.0)), b)
+
+
+def _g_vortex(ctx: Ctx) -> np.ndarray:
+    p = ctx.p
+    n = len(ctx.coords)
+    if n == 0:
+        return np.zeros((0, 3))
+    seed = int(p["seed"])
+    ai, ui, wi = _AXIS_INDEX[p["axis"]]
+    c = np.asarray(p["center"], dtype=float)
+    hgt = ctx.coords[:, ai]
+    du, dw = ctx.coords[:, ui] - c[ui], ctx.coords[:, wi] - c[wi]
+    r = np.hypot(du, dw)
+    ang = np.arctan2(dw, du) / _TWO_PI
+    arms = int(round(p["arms"]))
+    big_r = 0.14 + p["funnel"] * 0.45 * np.clip(hgt, 0.0, 1.0)
+    jitter = (_noise3(du * 4.0, dw * 4.0, hgt * 3.0 - ctx.t * 0.5, seed, n) - 0.5) * p["turbulence"]
+    phase = arms * ang + p["twist"] * hgt - p["speed"] * ctx.t + jitter
+    arm = (0.5 + 0.5 * np.cos(_TWO_PI * phase)) ** 2.2
+    envelope = np.exp(-np.square(r / (big_r * 1.1)))
+    core = np.exp(-np.square(r / (big_r * 0.3))) * 0.5
+    debris = _noise3(du * 9.0, dw * 9.0, hgt * 6.0 - ctx.t * 1.5, seed + 3, n)
+    b = np.clip(envelope * (arm * (0.55 + 0.45 * debris) + core), 0.0, 1.0)
+    pos = 0.2 + 0.8 * np.clip(1.0 - r / (big_r * 1.4), 0.0, 1.0) * (0.5 + 0.5 * arm)
+    return _scaled(sample_palette(ctx.palette, np.clip(pos, 0.0, 1.0)), b)
+
+
+def _g_nebula(ctx: Ctx) -> np.ndarray:
+    p = ctx.p
+    n = len(ctx.coords)
+    if n == 0:
+        return np.zeros((0, 3))
+    seed = int(p["seed"])
+    x, y, z = ctx.coords.T
+    rx, ry = x - 0.5, y - 0.5
+    r = np.hypot(rx, ry)
+    a = p["swirl"] * (0.6 - r) + ctx.t * p["speed"] * 0.5
+    ca, sa = np.cos(a), np.sin(a)
+    sx, sy = 0.5 + rx * ca - ry * sa, 0.5 + rx * sa + ry * ca
+    sc = p["scale"]
+    drift = ctx.t * p["speed"]
+    pts = np.stack([sx * sc + drift, sy * sc, z * sc * 0.7 + drift * 0.4], axis=1)
+    q1 = fbm(pts, seed, 2)
+    q2 = fbm(pts + 7.7, seed + 11, 2)
+    warped = pts + p["warp"] * np.stack([q1 - 0.5, q2 - 0.5, q1 - q2], axis=1) * 2.0
+    v = fbm(warped, seed + 23, 3)
+    cloud = _smooth01((v - (1.0 - p["coverage"]) * 0.75) / 0.35)
+    dust = fbm(pts * 1.7 + 3.3, seed + 41, 2)
+    cloud = cloud * (1.0 - 0.7 * _smooth01((dust - 0.55) / 0.2))
+    col = sample_palette(ctx.palette, np.clip(0.1 + 0.9 * v + 0.25 * (q1 - 0.5), 0.0, 1.0))
+    out = _scaled(col, 0.08 + 0.92 * cloud * cloud ** 0.5)
+    cell = np.floor(ctx.coords * 28.0).astype(np.int64)
+    ch = _lattice_hash(cell[:, 0], cell[:, 1], cell[:, 2], seed + 77)
+    star = (_lattice_hash(cell[:, 0], cell[:, 1], cell[:, 2], seed + 78) < p["stars"] * 0.12) * (
+        0.55 + 0.45 * np.sin(_TWO_PI * (ctx.t * (0.15 + 0.4 * ch) + ch * 20.0)))
+    star_col = sample_palette(ctx.palette, np.clip(0.85 + 0.15 * ch, 0.0, 1.0))
+    return np.clip(out + _scaled(star_col, star * (1.0 - 0.6 * cloud)), 0.0, 1.0)
+
+
+def _g_matrix_rain(ctx: Ctx) -> np.ndarray:
+    p = ctx.p
+    n = len(ctx.coords)
+    if n == 0:
+        return np.zeros((0, 3))
+    seed = int(p["seed"])
+    cols, rows = int(p["columns"]), int(p["rows"])
+    x, y, z = ctx.coords.T
+    q = y if p["reverse"] else 1.0 - y
+    cx, cz = x * cols, z * cols
+    ix, iz = np.floor(cx), np.floor(cz)
+    h1 = _lattice_hash(ix, iz, np.zeros(n), seed)
+    h2 = _lattice_hash(ix, iz, np.zeros(n), seed + 11)
+    h3 = _lattice_hash(ix, iz, np.zeros(n), seed + 23)
+    speed_k = p["speed"] * (0.55 + 0.9 * h2)
+    tail_k = p["tail"] * (0.6 + 0.8 * h3)
+    head = ((ctx.t * speed_k + h1) % 1.0) * (1.0 + tail_k)
+    behind = head - q
+    row = np.floor(q * rows)
+    step = np.floor(ctx.t * p["flicker"] * (0.5 + h2))
+    glyph = 0.3 + 0.7 * _lattice_hash(row, ix + iz * 131.0, step, seed + 5)
+    in_tail = behind >= 0.0
+    trail = np.where(in_tail, np.exp(-np.maximum(behind, 0.0) / (tail_k * 0.4)), 0.0)
+    lead = in_tail & (behind < 1.2 / rows)
+    colmask = _smooth01((0.42 - np.abs(cx - ix - 0.5)) / 0.12)
+    body = trail * glyph * colmask
+    tip = lead * colmask * p["head_glow"]
+    out = _scaled(sample_palette(ctx.palette, np.clip(0.12 + 0.55 * trail, 0.0, 1.0)), body)
+    out += _scaled(sample_palette(ctx.palette, np.ones(n)), tip)
+    return np.clip(out, 0.0, 1.0)
+
+
+def _g_laser_fan(ctx: Ctx) -> np.ndarray:
+    p = ctx.p
+    n = len(ctx.coords)
+    if n == 0:
+        return np.zeros((0, 3))
+    o = np.asarray(p["origin"], dtype=float)
+    ia, ib = {"xy": (0, 1), "xz": (0, 2), "zy": (2, 1)}[p["plane"]]
+    ra, rb = ctx.coords[:, ia] - o[ia], ctx.coords[:, ib] - o[ib]
+    theta = np.arctan2(ra, rb) / _TWO_PI  # turns, 0 = along +second axis
+    dist = np.hypot(ra, rb)
+    fade = 1.0 / (1.0 + 1.4 * dist)
+    beams = int(p["beams"])
+    width, haze = p["width"], p["haze"]
+    out = np.zeros((n, 3))
+    for i in range(beams):
+        centre = (p["fan"] * ((i + 0.5) / beams - 0.5)
+                  + p["sweep"] * math.sin(_TWO_PI * (p["speed"] * ctx.t + i / beams)))
+        delta = (theta - centre + 0.5) % 1.0 - 0.5
+        b = _gauss(delta, width) + 0.35 * haze * _gauss(delta, width * 7.0)
+        col = sample_palette(ctx.palette, np.array([(i + 0.5) / beams]))[0]
+        out += _scaled(np.tile(col, (n, 1)), b * fade)
+    return np.clip(out, 0.0, 1.0)
+
+
+def _g_embers(ctx: Ctx) -> np.ndarray:
+    p = ctx.p
+    n = len(ctx.coords)
+    if n == 0:
+        return np.zeros((0, 3))
+    seed = int(p["seed"])
+    x, y, z = ctx.coords.T
+    out = np.zeros((n, 3))
+    height = np.clip(y, 0.0, 1.0)
+    for layer, (dens_mul, spd_mul) in enumerate(((1.0, 1.0), (0.55, 0.65))):
+        dens = p["density"] * dens_mul
+        s0 = seed + layer * 101
+        q = np.stack([x, y - ctx.t * p["speed"] * spd_mul, z], axis=1) * dens
+        cell = np.floor(q)
+        frac = q - cell
+        ix, iy, iz = cell[:, 0], cell[:, 1], cell[:, 2]
+        h1 = _lattice_hash(ix, iy, iz, s0 + 1)
+        h2 = _lattice_hash(ix, iy, iz, s0 + 2)
+        h3 = _lattice_hash(ix, iy, iz, s0 + 3)
+        h4 = _lattice_hash(ix, iy, iz, s0 + 4)
+        wobble = np.sin(_TWO_PI * (ctx.t * 0.35 * (0.5 + h3) + h1 * 6.0))
+        cx = 0.5 + 0.2 * (2.0 * h1 - 1.0) + 0.15 * p["sway"] * wobble
+        cy = 0.5 + 0.25 * (2.0 * h2 - 1.0)
+        cz = 0.5 + 0.2 * (2.0 * h3 - 1.0)
+        d2 = (frac[:, 0] - cx) ** 2 + (frac[:, 1] - cy) ** 2 + (0.4 * (frac[:, 2] - cz)) ** 2
+        glow = np.maximum(np.exp(-d2 / (2.0 * p["size"] ** 2)) - 0.03, 0.0)
+        flick = 1.0 - p["flicker"] * (0.5 + 0.5 * np.sin(_TWO_PI * (ctx.t * (2.0 + 4.0 * h2) + h1 * 10.0)))
+        alive = (h4 < p["amount"]) * (0.15 + 0.85 * (1.0 - height) ** 0.8)
+        b = np.clip(glow * flick * alive * 1.3, 0.0, 1.0)
+        pos = 0.3 + 0.7 * np.clip((1.0 - height) * (0.6 + 0.4 * h3) + 0.15 * flick, 0.0, 1.0)
+        out += _scaled(sample_palette(ctx.palette, np.clip(pos, 0.0, 1.0)), b)
+    haze = p["glow"] * (1.0 - height) ** 3 * (0.75 + 0.25 * _noise3(x * 3.0, z * 3.0, ctx.t * 0.6, seed + 9, n))
+    out += _scaled(sample_palette(ctx.palette, np.full(n, 0.32)), haze * 0.5)
+    return np.clip(out, 0.0, 1.0)
+
+
+def _g_kaleidoscope(ctx: Ctx) -> np.ndarray:
+    p = ctx.p
+    n = len(ctx.coords)
+    if n == 0:
+        return np.zeros((0, 3))
+    ai, ui, wi = _AXIS_INDEX[p["axis"]]
+    c = np.asarray(p["center"], dtype=float)
+    du, dw = ctx.coords[:, ui] - c[ui], ctx.coords[:, wi] - c[wi]
+    r = np.hypot(du, dw)
+    seg = int(p["segments"])
+    wedge = 1.0 / seg
+    ang = np.arctan2(dw, du) / _TWO_PI + p["rotation"] * ctx.t
+    f = (ang % wedge) / wedge
+    phi = np.abs(2.0 * f - 1.0) * 0.5 * wedge * _TWO_PI  # mirrored fold into one wedge
+    px, py = r * np.cos(phi), r * np.sin(phi)
+    s, tt = p["scale"], ctx.t * p["speed"]
+    hgt = ctx.coords[:, ai]
+    v = (np.sin(_TWO_PI * (px * s + tt)) + np.sin(_TWO_PI * (py * s * 1.3 - tt * 0.8))
+         + np.sin(_TWO_PI * ((px + py) * s * 0.7 + tt * 0.5))
+         + 2.0 * (_noise3(px * s * 2.0, py * s * 2.0, tt * 0.6 + hgt * 0.5, int(p["seed"]), n) - 0.5))
+    v = np.clip(v / 6.0 + 0.5, 0.0, 1.0)
+    v = np.clip(0.5 + (v - 0.5) * p["contrast"], 0.0, 1.0)
+    return _scaled(sample_palette(ctx.palette, v), 0.25 + 0.75 * v)
+
+
+def _g_helix(ctx: Ctx) -> np.ndarray:
+    p = ctx.p
+    n = len(ctx.coords)
+    if n == 0:
+        return np.zeros((0, 3))
+    along, u, _w = _axis_split(ctx.coords, p["axis"])
+    strands = int(p["strands"])
+    radius, thick = p["radius"], p["thickness"]
+    phase = p["turns"] * along - p["speed"] * ctx.t
+    out = np.zeros((n, 3))
+    for k in range(strands):
+        th = _TWO_PI * (phase + k / strands)
+        pu = 0.5 + radius * np.cos(th)
+        depth = np.sin(th)
+        dist = u - pu
+        b = _gauss(dist, thick) + p["glow"] * 0.4 * _gauss(dist, thick * 3.5)
+        b = b * (0.6 + 0.4 * depth)
+        pos = np.clip(0.25 + 0.5 * k / strands + 0.3 * along + 0.1 * depth, 0.0, 1.0)
+        out += _scaled(sample_palette(ctx.palette, pos), np.clip(b, 0.0, 1.0))
+    rungs = int(p["rungs"])
+    if rungs > 0:
+        cell = np.floor(along * rungs)
+        centre_along = (cell + 0.5) / rungs
+        th_r = _TWO_PI * (p["turns"] * centre_along - p["speed"] * ctx.t)
+        span = radius * np.abs(np.cos(th_r))
+        frac = along * rungs - cell - 0.5
+        line = _gauss(frac, float(np.clip(thick * rungs * 0.35, 0.06, 0.4)))
+        inside = _smooth01((span - np.abs(u - 0.5)) / max(thick, 1e-3) + 0.5)
+        rung = line * inside * (0.35 + 0.65 * span / max(radius, 1e-3))
+        out += _scaled(sample_palette(ctx.palette, np.full(n, 0.5)), np.clip(rung * 0.6, 0.0, 1.0))
+    return np.clip(out, 0.0, 1.0)
+
+
+def _g_confetti(ctx: Ctx) -> np.ndarray:
+    p = ctx.p
+    n = len(ctx.coords)
+    if n == 0:
+        return np.zeros((0, 3))
+    seed = int(p["seed"])
+    dens = p["density"]
+    x, y, z = ctx.coords.T
+    flutter = p["flutter"] * 0.05 * np.sin(_TWO_PI * (0.6 * ctx.t + y * 2.5 + z))
+    q = np.stack([x + flutter, y + p["fall"] * ctx.t, z], axis=1) * dens
+    cell = np.floor(q)
+    frac = q - cell
+    ix, iy, iz = cell[:, 0], cell[:, 1], cell[:, 2]
+    h0 = _lattice_hash(ix, iy, iz, seed)
+    phase = ctx.t * p["rate"] * (0.7 + 0.6 * h0) + h0 * 31.0
+    k = np.floor(phase)
+    age = phase - k
+    zk = iz + k * 97.0
+    on = _lattice_hash(ix, iy, zk, seed + 1) < p["amount"]
+    hue = _lattice_hash(ix, iy, zk, seed + 2)
+    cx = 0.5 + 0.25 * (2.0 * _lattice_hash(ix, iy, zk, seed + 3) - 1.0)
+    cy = 0.5 + 0.25 * (2.0 * _lattice_hash(ix, iy, zk, seed + 4) - 1.0)
+    cz = 0.5 + 0.25 * (2.0 * _lattice_hash(ix, iy, zk, seed + 5) - 1.0)
+    d2 = (frac[:, 0] - cx) ** 2 + (frac[:, 1] - cy) ** 2 + (0.4 * (frac[:, 2] - cz)) ** 2
+    dot = _smooth01(1.0 - np.sqrt(d2) / p["size"])
+    env = np.where(age < 0.08, age / 0.08, np.exp(-(age - 0.08) * 4.5))
+    glint = 0.75 + 0.25 * np.cos(_TWO_PI * (ctx.t * 3.0 + h0 * 9.0))
+    b = np.clip(on * env * dot * glint * 1.4, 0.0, 1.0)
+    return _scaled(sample_palette(ctx.palette, hue), b)
+
+
+def _g_interference(ctx: Ctx) -> np.ndarray:
+    p = ctx.p
+    n = len(ctx.coords)
+    if n == 0:
+        return np.zeros((0, 3))
+    seed = int(p["seed"])
+    count = int(p["sources"])
+    total = np.zeros(n)
+    weight = 0.0
+    for i in range(count):
+        h1, h2 = _hash01(seed, i, 1), _hash01(seed, i, 2)
+        a = _TWO_PI * (i / count + 0.15 * h1 + p["drift"] * ctx.t * (1.0 if i % 2 == 0 else -0.7))
+        rad = p["spread"] * (0.55 + 0.45 * h2)
+        src = np.array([0.5 + rad * math.cos(a) * 0.5, 0.5 + rad * math.sin(a) * 0.5,
+                        0.5 + rad * math.sin(a * 1.7 + h1 * 6.0) * 0.4])
+        dist = np.linalg.norm(ctx.coords - src, axis=1)
+        total += np.cos(_TWO_PI * (dist / p["wavelength"] - p["speed"] * ctx.t + h2)) * np.exp(
+            -dist * p["falloff"])
+        weight += math.exp(-0.25 * p["falloff"])
+    v = np.clip(0.5 + 0.5 * total / max(weight, 1e-6) * 1.6, 0.0, 1.0)
+    v = v ** p["sharpness"]
+    return _scaled(sample_palette(ctx.palette, v), 0.12 + 0.88 * v)
+
+
+def _g_silk(ctx: Ctx) -> np.ndarray:
+    p = ctx.p
+    n = len(ctx.coords)
+    if n == 0:
+        return np.zeros((0, 3))
+    d = direction_vector(p)
+    e1, e2 = _perp_basis(d)
+    s = ctx.coords @ d
+    a = ctx.coords @ e1
+    b = ctx.coords @ e2
+    warp = (_noise3(a * 1.6 + 2.0, b * 1.6, s * 1.1 - ctx.t * 0.08, int(p["seed"]), n) - 0.5) * 2.0 * p["warp"]
+    phase = p["folds"] * (a * 0.9 + b * 0.45 + warp * 0.35) + 0.6 * s - p["speed"] * ctx.t
+    fold = np.sin(_TWO_PI * phase)
+    slope = np.cos(_TWO_PI * (phase + 0.07 * np.sin(_TWO_PI * (s * 2.0 - ctx.t * 0.2))))
+    shade = (0.5 + 0.5 * slope) ** 1.3
+    sheen = np.maximum(slope, 0.0) ** (3.0 + 14.0 * p["gloss"]) * p["gloss"]
+    col = _scaled(sample_palette(ctx.palette, 0.5 + 0.5 * fold * 0.9), 0.2 + 0.8 * shade)
+    col += _scaled(sample_palette(ctx.palette, np.ones(n)), sheen * 0.6)
+    return np.clip(col, 0.0, 1.0)
+
+
+def _g_tunnel(ctx: Ctx) -> np.ndarray:
+    p = ctx.p
+    n = len(ctx.coords)
+    if n == 0:
+        return np.zeros((0, 3))
+    _ai, ui, wi = _AXIS_INDEX[p["axis"]]
+    c = np.asarray(p["center"], dtype=float)
+    du, dw = ctx.coords[:, ui] - c[ui], ctx.coords[:, wi] - c[wi]
+    r = np.hypot(du, dw)
+    ang = np.arctan2(dw, du) / _TWO_PI
+    rho = p["rings"] * 0.2 / (r + 0.06) - p["speed"] * ctx.t
+    frac = rho % 1.0
+    ring = _gauss(np.minimum(frac, 1.0 - frac), p["glow"] * 0.5)
+    spokes = int(p["spokes"])
+    spoke = np.zeros(n)
+    if spokes > 0:
+        sp = ang * spokes + p["twist"] * (ctx.t + 0.3 * rho)
+        ds = np.abs(sp - np.round(sp))
+        spoke = _gauss(ds, p["glow"] * 0.4) * np.clip(r * 3.0, 0.0, 1.0)
+    vanish = np.clip(r / 0.14, 0.0, 1.0)
+    b = np.clip(np.maximum(ring * 0.95, spoke * 0.8) * (0.25 + 0.75 * vanish), 0.0, 1.0)
+    pos = 0.2 + 0.8 * ((np.floor(rho + 0.5) * 0.137) % 1.0)
+    out = _scaled(sample_palette(ctx.palette, pos), b)
+    out += _scaled(sample_palette(ctx.palette, np.ones(n)), np.exp(-np.square(r / 0.05)) * 0.55)
+    return np.clip(out, 0.0, 1.0)
+
+
 # --------------------------------------------------------------------------- registry
 
 GENERATORS: dict[str, Generator] = {}
@@ -835,6 +1370,245 @@ _register(Generator(
     _g_sparkle, palette_default="white",
 ))
 
+_register(Generator(
+    "aurora_curtains", "Aurora Curtains",
+    "Layered northern-lights curtains: sharp glowing lower edges, long soft upper veils and "
+    "vertical ray streaks that fold and sway horizontally.",
+    [
+        P_int("curtains", "Curtain layers", 3, 1, 6),
+        P_number("altitude", "Altitude", 0.62, 0.1, 1.0, 0.01),
+        P_number("thickness", "Veil height", 0.28, 0.05, 0.8, 0.01),
+        P_number("fold", "Fold frequency", 2.0, 0.3, 8.0, 0.1),
+        P_number("ripple", "Fold depth", 0.6, 0.0, 1.5, 0.01),
+        P_number("rays", "Ray density", 9.0, 1.0, 40.0, 0.5),
+        P_number("speed", "Drift speed", 0.25, 0.0, 3.0, 0.01),
+        P_int("seed", "Seed", 1, 0, 9999),
+    ],
+    _g_aurora_curtains, palette_default="aurora",
+    keyframe_params=("altitude", "thickness", "ripple", "speed", "fold"),
+))
+_register(Generator(
+    "fireworks", "Fireworks",
+    "Seeded rockets that climb, burst into expanding spark shells with a flash, then fade. "
+    "Each burst picks its own palette color.",
+    [
+        P_number("rate", "Launch rate", 0.6, 0.05, 3.0, 0.05, "bursts/s"),
+        P_number("radius", "Burst radius", 0.45, 0.1, 1.2, 0.01),
+        P_number("fade", "Fade time", 1.0, 0.2, 3.0, 0.05, "s"),
+        P_number("rise", "Rocket rise time", 0.5, 0.1, 1.5, 0.05, "s"),
+        P_int("sparks", "Spark grain", 14, 3, 40),
+        P_number("glitter", "Glitter", 0.6, 0.0, 1.0, 0.01),
+        P_int("seed", "Seed", 1, 0, 999999),
+    ],
+    _g_fireworks, palette_default="party",
+    keyframe_params=("rate", "radius", "fade", "glitter"),
+))
+_register(Generator(
+    "meteors", "Meteor Shower",
+    "Long comet streaks with bright heads and fading tails, falling in seeded lanes "
+    "at varied speeds along any direction.",
+    _DIRECTION_PARAMS + [
+        P_int("lanes", "Lane count", 12, 2, 40),
+        P_number("speed", "Speed", 0.35, 0.02, 3.0, 0.01, "cycles/s"),
+        P_number("tail", "Tail length", 0.45, 0.05, 1.5, 0.01),
+        P_number("density", "Active lanes", 0.4, 0.0, 1.0, 0.01),
+        P_number("chaos", "Speed variation", 0.5, 0.0, 0.9, 0.01),
+        P_int("seed", "Seed", 1, 0, 9999),
+    ],
+    _g_meteors, palette_default="storm",
+    keyframe_params=("speed", "tail", "density", "chaos"),
+))
+_register(Generator(
+    "rain", "Rain Streaks",
+    "Dense, fast, short raindrop streaks with soft splashes where drops land.",
+    _DIRECTION_PARAMS + [
+        P_int("lanes", "Lane count", 20, 4, 80),
+        P_number("speed", "Fall speed", 1.6, 0.2, 6.0, 0.05, "cycles/s"),
+        P_number("tail", "Streak length", 0.2, 0.02, 0.6, 0.01),
+        P_number("density", "Rain density", 0.6, 0.0, 1.0, 0.01),
+        P_number("splash", "Splash", 0.5, 0.0, 1.0, 0.01),
+        P_int("seed", "Seed", 1, 0, 9999),
+    ],
+    _g_rain, palette_default="ice",
+    keyframe_params=("speed", "tail", "density", "splash"),
+))
+_register(Generator(
+    "vortex", "Vortex Twister",
+    "Spiral arms winding up a funnel-shaped column, with a glowing core and turbulent debris.",
+    [
+        P_select("axis", "Column axis", "y", _AXIS_OPTIONS),
+        P_vec3("center", "Center", [0.5, 0.5, 0.5]),
+        P_int("arms", "Spiral arms", 4, 1, 8),
+        P_number("twist", "Twist", 2.5, -6.0, 6.0, 0.1, "turns"),
+        P_number("speed", "Spin speed", 0.5, -3.0, 3.0, 0.01, "rev/s"),
+        P_number("funnel", "Funnel flare", 0.8, 0.0, 1.5, 0.01),
+        P_number("turbulence", "Turbulence", 0.35, 0.0, 1.0, 0.01),
+        P_int("seed", "Seed", 1, 0, 9999),
+    ],
+    _g_vortex, palette_default="storm",
+    keyframe_params=("arms", "twist", "speed", "funnel", "turbulence"),
+))
+_register(Generator(
+    "nebula", "Galaxy Nebula",
+    "Domain-warped, swirling gas clouds with dark dust lanes and a field of twinkling stars.",
+    [
+        P_number("scale", "Cloud scale", 1.8, 0.3, 8.0, 0.1),
+        P_number("speed", "Drift & swirl speed", 0.04, 0.0, 1.0, 0.005),
+        P_number("swirl", "Swirl", 1.2, 0.0, 4.0, 0.05),
+        P_number("warp", "Warp", 1.0, 0.0, 2.0, 0.05),
+        P_number("coverage", "Cloud coverage", 0.6, 0.1, 1.0, 0.01),
+        P_number("stars", "Star density", 0.35, 0.0, 1.0, 0.01),
+        P_int("seed", "Seed", 1, 0, 9999),
+    ],
+    _g_nebula, palette_default="nebula",
+    keyframe_params=("scale", "speed", "swirl", "warp", "coverage", "stars"),
+))
+_register(Generator(
+    "matrix_rain", "Matrix Rain",
+    "Columns of falling glyph-like cells with bright heads, flickering characters and fading tails.",
+    [
+        P_int("columns", "Columns", 14, 2, 64),
+        P_int("rows", "Glyph rows", 18, 4, 64),
+        P_number("speed", "Fall speed", 0.4, 0.05, 3.0, 0.01, "cycles/s"),
+        P_number("tail", "Tail length", 0.6, 0.1, 2.0, 0.01),
+        P_number("flicker", "Glyph flicker", 6.0, 0.0, 30.0, 0.5, "Hz"),
+        P_number("head_glow", "Head glow", 0.9, 0.0, 1.0, 0.01),
+        P_bool("reverse", "Rise instead of fall", False),
+        P_int("seed", "Seed", 1, 0, 9999),
+    ],
+    _g_matrix_rain, palette_default="matrix",
+    keyframe_params=("speed", "tail", "flicker", "head_glow"),
+))
+_register(Generator(
+    "laser_fan", "Laser Fan",
+    "A fan of thin laser beams radiating from an origin, sweeping back and forth with a soft haze.",
+    [
+        P_select("plane", "Beam plane", "xy", [
+            {"value": "xy", "label": "Front (X/Y)"},
+            {"value": "xz", "label": "Floor / ceiling (X/Z)"},
+            {"value": "zy", "label": "Side (Z/Y)"},
+        ]),
+        P_vec3("origin", "Origin", [0.5, 0.0, 0.5]),
+        P_int("beams", "Beams", 6, 1, 16),
+        P_number("fan", "Fan spread", 0.35, 0.02, 1.0, 0.01, "turns"),
+        P_number("sweep", "Sweep amount", 0.12, 0.0, 0.5, 0.005, "turns"),
+        P_number("speed", "Sweep speed", 0.35, 0.0, 4.0, 0.01, "Hz"),
+        P_number("width", "Beam width", 0.012, 0.002, 0.08, 0.001, "turns"),
+        P_number("haze", "Haze", 0.25, 0.0, 1.0, 0.01),
+    ],
+    _g_laser_fan, palette_default="laser",
+    keyframe_params=("fan", "sweep", "speed", "width", "haze"),
+))
+_register(Generator(
+    "embers", "Rising Embers",
+    "Glowing sparks drifting upward in two depth layers, cooling from yellow-white to deep red "
+    "as they rise above a warm base glow.",
+    [
+        P_number("density", "Grid density", 7.0, 2.0, 40.0, 0.5),
+        P_number("speed", "Rise speed", 0.25, 0.0, 2.0, 0.01),
+        P_number("size", "Ember size", 0.14, 0.04, 0.3, 0.01),
+        P_number("amount", "Active fraction", 0.45, 0.0, 1.0, 0.01),
+        P_number("flicker", "Flicker", 0.5, 0.0, 1.0, 0.01),
+        P_number("sway", "Sway", 0.6, 0.0, 1.0, 0.01),
+        P_number("glow", "Base glow", 0.4, 0.0, 1.0, 0.01),
+        P_int("seed", "Seed", 1, 0, 9999),
+    ],
+    _g_embers, palette_default="ember",
+    keyframe_params=("speed", "amount", "flicker", "sway", "glow"),
+))
+_register(Generator(
+    "kaleidoscope", "Kaleidoscope",
+    "Mirror-folds an animated sine/noise pattern into radial wedges around a center.",
+    [
+        P_select("axis", "View axis", "z", _AXIS_OPTIONS),
+        P_vec3("center", "Center", [0.5, 0.5, 0.5]),
+        P_int("segments", "Mirror segments", 6, 2, 16),
+        P_number("rotation", "Rotation", 0.05, -1.0, 1.0, 0.005, "rev/s"),
+        P_number("scale", "Pattern scale", 2.5, 0.5, 8.0, 0.1),
+        P_number("speed", "Pattern speed", 0.3, 0.0, 2.0, 0.01),
+        P_number("contrast", "Contrast", 1.5, 0.3, 3.0, 0.05),
+        P_int("seed", "Seed", 1, 0, 9999),
+    ],
+    _g_kaleidoscope, palette_default="candy",
+    keyframe_params=("rotation", "scale", "speed", "contrast"),
+))
+_register(Generator(
+    "helix", "DNA Helix",
+    "Twisting double (or triple/quad) helix strands with depth shading and rotating base-pair rungs.",
+    [
+        P_select("axis", "Helix axis", "y", _AXIS_OPTIONS),
+        P_int("strands", "Strands", 2, 2, 4),
+        P_number("turns", "Turns along axis", 2.5, 0.5, 8.0, 0.1),
+        P_number("speed", "Spin speed", 0.35, -2.0, 2.0, 0.01, "rev/s"),
+        P_number("radius", "Helix radius", 0.28, 0.05, 0.5, 0.01),
+        P_number("thickness", "Strand thickness", 0.05, 0.01, 0.3, 0.005),
+        P_int("rungs", "Rungs", 12, 0, 32),
+        P_number("glow", "Glow", 0.5, 0.0, 1.0, 0.01),
+    ],
+    _g_helix, palette_default="neon",
+    keyframe_params=("turns", "speed", "radius", "thickness", "glow"),
+))
+_register(Generator(
+    "confetti", "Confetti Pops",
+    "Falling, fluttering flakes that pop into existence in random palette colors and fade away.",
+    [
+        P_number("density", "Grid density", 8.0, 3.0, 40.0, 0.5),
+        P_number("rate", "Pop rate", 0.8, 0.1, 5.0, 0.05, "Hz"),
+        P_number("amount", "Active fraction", 0.4, 0.0, 1.0, 0.01),
+        P_number("size", "Flake size", 0.28, 0.06, 0.3, 0.01),
+        P_number("fall", "Fall speed", 0.25, 0.0, 2.0, 0.01),
+        P_number("flutter", "Flutter", 0.5, 0.0, 1.0, 0.01),
+        P_int("seed", "Seed", 1, 0, 9999),
+    ],
+    _g_confetti, palette_default="party",
+    keyframe_params=("rate", "amount", "size", "fall", "flutter"),
+))
+_register(Generator(
+    "interference", "Ripple Interference",
+    "Several drifting point sources emit circular waves whose interference makes moiré ripples.",
+    [
+        P_int("sources", "Wave sources", 3, 1, 8),
+        P_number("wavelength", "Wavelength", 0.22, 0.03, 1.0, 0.01),
+        P_number("speed", "Wave speed", 0.2, 0.0, 2.0, 0.01, "cycles/s"),
+        P_number("sharpness", "Sharpness", 2.0, 0.3, 6.0, 0.1),
+        P_number("spread", "Source spread", 0.55, 0.0, 1.0, 0.01),
+        P_number("drift", "Source drift", 0.03, -1.0, 1.0, 0.005, "rev/s"),
+        P_number("falloff", "Distance falloff", 0.8, 0.0, 4.0, 0.05),
+        P_int("seed", "Seed", 1, 0, 9999),
+    ],
+    _g_interference, palette_default="ocean",
+    keyframe_params=("wavelength", "speed", "sharpness", "spread", "drift", "falloff"),
+))
+_register(Generator(
+    "silk", "Silk Curtains",
+    "Flowing folded fabric: warped sine pleats with shaded slopes and glossy highlights; "
+    "with a fire palette it reads as a flame curtain.",
+    _DIRECTION_PARAMS + [
+        P_number("folds", "Folds", 5.0, 1.0, 16.0, 0.1),
+        P_number("speed", "Flow speed", 0.12, -2.0, 2.0, 0.01),
+        P_number("warp", "Warp", 0.8, 0.0, 2.0, 0.01),
+        P_number("gloss", "Gloss", 0.5, 0.0, 1.0, 0.01),
+        P_int("seed", "Seed", 1, 0, 9999),
+    ],
+    _g_silk, palette_default="lava",
+    keyframe_params=("folds", "speed", "warp", "gloss"),
+))
+_register(Generator(
+    "tunnel", "Cyber Tunnel",
+    "Perspective tunnel of glowing rings and spokes rushing toward a bright vanishing point.",
+    [
+        P_select("axis", "View axis", "z", _AXIS_OPTIONS),
+        P_vec3("center", "Vanishing point", [0.5, 0.5, 0.5]),
+        P_int("rings", "Rings", 6, 1, 24),
+        P_int("spokes", "Spokes", 8, 0, 24),
+        P_number("speed", "Fly speed", 0.6, -3.0, 3.0, 0.01, "rings/s"),
+        P_number("twist", "Twist", 0.15, -2.0, 2.0, 0.01),
+        P_number("glow", "Line glow", 0.25, 0.03, 1.0, 0.01),
+    ],
+    _g_tunnel, palette_default="neon",
+    keyframe_params=("rings", "speed", "twist", "glow"),
+))
+
 # Fix palette defaults referencing non-existent names.
 GENERATORS["radial_pulse"].palette_default = "aurora"
 
@@ -844,7 +1618,13 @@ BLEND_MODES = [
     {"value": "multiply", "label": "Multiply"},
     {"value": "screen", "label": "Screen"},
     {"value": "mix", "label": "Mix 50%"},
+    {"value": "overlay", "label": "Overlay (contrast)"},
+    {"value": "soft_light", "label": "Soft light"},
+    {"value": "lighten", "label": "Lighten (max)"},
+    {"value": "darken", "label": "Darken (min)"},
+    {"value": "difference", "label": "Difference"},
 ]
+BLEND_MODE_NAMES = frozenset(m["value"] for m in BLEND_MODES)
 
 
 # --------------------------------------------------------------------------- validation
@@ -910,7 +1690,8 @@ def validate_params(gen_type: str, params: dict[str, Any] | None) -> dict[str, A
     for name, spec in specs.items():
         out[name] = _coerce_param(spec, params.get(name, spec["default"]), name)
     # Prohibited combinations
-    if gen_type in ("wave", "wipe", "chase") and out.get("direction") == "custom":
+    if gen_type in ("wave", "wipe", "chase", "meteors", "rain", "silk") and (
+            out.get("direction") == "custom"):
         v = out.get("custom_dir")
         if not v or (abs(v[0]) + abs(v[1]) + abs(v[2])) <= 1e-9:
             raise ValidationError("custom_dir must be a non-zero vector when direction is custom")
@@ -924,6 +1705,9 @@ def validate_layer(layer: dict[str, Any], loop_duration: float) -> None:
     if gen is None:
         raise ValidationError(f"unknown generator type {layer['type']!r}")
     params = validate_params(layer["type"], layer.get("params", {}))
+    mode = layer.get("blend_mode", "normal")
+    if mode not in BLEND_MODE_NAMES:
+        raise ValidationError(f"unknown blend mode {mode!r}; expected one of {sorted(BLEND_MODE_NAMES)}")
     if layer.get("palette") is not None:
         if len(layer["palette"]) == 0:
             raise ValidationError("layer palette must contain at least one color stop")
@@ -1023,7 +1807,20 @@ def _blend(acc: np.ndarray, layer: np.ndarray, mode: str, opacity: float) -> np.
         return 1.0 - (1.0 - acc) * (1.0 - layer * a)
     if mode == "mix":
         return acc + ((acc + layer) * 0.5 - acc) * a
-    raise ValidationError(f"unknown blend mode {mode!r}")
+    # The remaining modes compute a fully-opaque result and lerp towards it by opacity.
+    if mode == "overlay":
+        result = np.where(acc < 0.5, 2.0 * acc * layer, 1.0 - 2.0 * (1.0 - acc) * (1.0 - layer))
+    elif mode == "soft_light":  # Pegtop soft light: smooth, no branches
+        result = (1.0 - 2.0 * layer) * acc * acc + 2.0 * layer * acc
+    elif mode == "lighten":
+        result = np.maximum(acc, layer)
+    elif mode == "darken":
+        result = np.minimum(acc, layer)
+    elif mode == "difference":
+        result = np.abs(acc - layer)
+    else:
+        raise ValidationError(f"unknown blend mode {mode!r}")
+    return acc + (result - acc) * a
 
 
 def render_effect(effect: dict[str, Any], coords: np.ndarray, t: float,
@@ -1084,12 +1881,20 @@ def render_effect(effect: dict[str, Any], coords: np.ndarray, t: float,
 
 
 def _layer(ltype: str, palette: str | None = None, blend: str = "normal", opacity: float = 1.0,
-           enabled: bool = True, **params: Any) -> dict[str, Any]:
+           enabled: bool = True, keyframes: dict[str, list[dict[str, Any]]] | None = None,
+           **params: Any) -> dict[str, Any]:
     out: dict[str, Any] = {"type": ltype, "params": params, "blend_mode": blend,
                            "opacity": opacity, "enabled": enabled}
     if palette is not None:
         out["palette"] = default_palette(palette)
+    if keyframes:
+        out["keyframes"] = keyframes
     return out
+
+
+def _kf(*points: tuple[float, float], easing: str = "ease_in_out") -> list[dict[str, Any]]:
+    """Cyclic keyframes from (time, value) pairs; the loop wraps from the last back to the first."""
+    return [{"t": float(t), "value": float(v), "easing": easing} for t, v in points]
 
 
 def preset_effects() -> list[dict[str, Any]]:
@@ -1222,6 +2027,302 @@ def preset_effects() -> list[dict[str, Any]]:
             "layers": [_layer("solid", color="#ffd9a0")],
         },
     ]
+    new_presets: list[dict[str, Any]] = [
+        {
+            "id": "preset-midnight-aurora", "name": "Midnight Aurora",
+            "description": "Slow northern lights curtains rising and falling over a deep blue night sky "
+                           "with faint nebula haze and distant twinkling stars. 60 s loop.",
+            "coordinate_mode": "group", "loop_duration": 60.0,
+            "layers": [
+                _layer("solid", color="#02030c"),
+                _layer("nebula", "midnight", blend="screen", opacity=0.55, scale=1.4, speed=0.02,
+                       swirl=0.6, warp=0.8, coverage=0.5, stars=0.3, seed=11),
+                _layer("aurora_curtains", "aurora", blend="add", opacity=0.95, curtains=3,
+                       altitude=0.62, thickness=0.3, fold=2.0, ripple=0.6, rays=9.0, speed=0.2, seed=4,
+                       keyframes={
+                           "altitude": _kf((0, 0.55), (30, 0.72), (60, 0.55)),
+                           "ripple": _kf((0, 0.45), (20, 0.9), (40, 0.5), (60, 0.45)),
+                       }),
+                _layer("sparkle", "white", blend="add", opacity=0.35, density=48.0, density_ratio=0.07,
+                       rate=0.35, sharpness=3.0, base=0.0, amplitude=0.8, palette_span=0.0,
+                       palette_offset=0.0, seed=21),
+            ],
+        },
+        {
+            "id": "preset-fireworks-finale", "name": "Fireworks Finale",
+            "description": "Two overlapping firework shows - party colors and gold - that ramp up to a "
+                           "rapid-fire finale each loop over a night sky. 30 s loop.",
+            "coordinate_mode": "group", "loop_duration": 30.0,
+            "layers": [
+                _layer("solid", color="#01010a"),
+                _layer("fireworks", "party", blend="add", radius=0.5, fade=1.1, rise=0.55, sparks=14,
+                       glitter=0.7, seed=3,
+                       keyframes={"rate": _kf((0, 0.35), (20, 0.5), (26, 1.8), (30, 0.35))}),
+                _layer("fireworks", "gold", blend="add", opacity=0.8, rate=0.3, radius=0.35, fade=0.8,
+                       rise=0.4, sparks=20, glitter=0.9, seed=17,
+                       keyframes={"rate": _kf((0, 0.2), (20, 0.3), (26, 1.4), (30, 0.2))}),
+                _layer("sparkle", "white", blend="add", opacity=0.2, density=48.0, density_ratio=0.07,
+                       rate=0.5, sharpness=3.0, base=0.0, amplitude=0.8, palette_span=0.0,
+                       palette_offset=0.0, seed=8),
+            ],
+        },
+        {
+            "id": "preset-rainy-neon", "name": "Rainy Neon",
+            "description": "A night street in the rain: magenta-to-cyan neon wash, cold rain streaks "
+                           "with splashes, neon-colored drops and distant lightning. 40 s loop.",
+            "coordinate_mode": "group", "loop_duration": 40.0,
+            "layers": [
+                _layer("solid", color="#050414"),
+                _layer("gradient", "neon", blend="screen", opacity=0.04, axis="y", reverse=True,
+                       center=[0.5, 0.5, 0.5]),
+                _layer("rain", "ice", blend="add", direction="down", lanes=20, speed=1.6,
+                       tail=0.24, density=0.7, splash=0.6, seed=2,
+                       keyframes={"density": _kf((0, 0.45), (20, 0.8), (40, 0.45))}),
+                _layer("rain", "neon", blend="add", opacity=0.55, direction="custom",
+                       custom_dir=[0.15, -1.0, 0.0], lanes=14, speed=1.1, tail=0.28, density=0.35,
+                       splash=0.3, seed=9),
+                _layer("lightning", "storm", blend="screen", opacity=0.25, rate=0.12, decay=0.2,
+                       radius=0.4, base=0.0, amplitude=1.0, seed=6),
+            ],
+        },
+        {
+            "id": "preset-ember-storm", "name": "Ember Storm",
+            "description": "A roaring fire swept by two layers of rising embers, with smoky lava "
+                           "texture soft-lit over the top. 40 s loop.",
+            "coordinate_mode": "group", "loop_duration": 40.0,
+            "layers": [
+                _layer("fire", "fire", opacity=0.4, scale=2.0, speed=1.0, intensity=0.55,
+                       turbulence=1.2, seed=5),
+                _layer("embers", "ember", blend="add", density=7.0, speed=0.3, size=0.14, amount=0.5,
+                       flicker=0.6, sway=0.7, glow=0.5, seed=2,
+                       keyframes={"speed": _kf((0, 0.2), (20, 0.5), (40, 0.2))}),
+                _layer("embers", "ember", blend="add", opacity=0.8, density=11.0, speed=0.5, size=0.1,
+                       amount=0.35, flicker=0.8, sway=1.0, glow=0.0, seed=14),
+                _layer("noise", "lava", blend="soft_light", opacity=0.3, scale=2.4, speed=0.3,
+                       octaves=3, offset=[0.0, 0.0, 0.0], seed=7),
+            ],
+        },
+        {
+            "id": "preset-deep-space", "name": "Deep Space",
+            "description": "Slowly swirling galactic gas clouds in two depths, dust lanes, thousands "
+                           "of stars and the occasional streaking meteor. 120 s loop.",
+            "coordinate_mode": "group", "loop_duration": 120.0,
+            "layers": [
+                _layer("nebula", "nebula", scale=1.8, speed=0.03, swirl=1.6, warp=1.1, coverage=0.42,
+                       stars=0.5, seed=3,
+                       keyframes={"swirl": _kf((0, 1.2), (60, 2.4), (120, 1.2))}),
+                _layer("nebula", "ice", blend="screen", opacity=0.2, scale=3.2, speed=0.05,
+                       swirl=0.8, warp=1.4, coverage=0.3, stars=0.0, seed=19),
+                _layer("meteors", "storm", blend="add", opacity=0.9, direction="custom",
+                       custom_dir=[-0.5, -1.0, 0.0], lanes=14, speed=0.18, tail=0.6, density=0.15,
+                       chaos=0.6, seed=12),
+                _layer("sparkle", "white", blend="add", opacity=0.3, density=48.0, density_ratio=0.07,
+                       rate=0.25, sharpness=3.0, base=0.0, amplitude=0.9, palette_span=0.0,
+                       palette_offset=0.0, seed=33),
+            ],
+        },
+        {
+            "id": "preset-laser-club", "name": "Laser Club",
+            "description": "Crossing laser fans from the floor and ceiling over a pulsing beat, with a "
+                           "slowly rotating color wash and haze. 16 s loop.",
+            "coordinate_mode": "group", "loop_duration": 16.0,
+            "layers": [
+                _layer("solid", color="#02000a"),
+                _layer("laser_fan", "laser", blend="add", plane="xy", origin=[0.5, 0.0, 0.5], beams=8,
+                       fan=0.4, sweep=0.12, speed=0.25, width=0.012, haze=0.35,
+                       keyframes={
+                           "sweep": _kf((0, 0.08), (8, 0.22), (16, 0.08)),
+                           "fan": _kf((0, 0.3), (8, 0.55), (16, 0.3)),
+                       }),
+                _layer("laser_fan", "laser", blend="add", opacity=0.8, plane="zy", origin=[0.5, 1.0, 0.5],
+                       beams=5, fan=0.3, sweep=0.15, speed=0.4, width=0.015, haze=0.2),
+                _layer("hsv_cycle", blend="overlay", opacity=0.3, hue_start=0.0, hue_speed=0.0625,
+                       hue_span=0.5, axis="x", saturation=1.0, value=1.0),
+                _layer("breathe", "white", blend="multiply", opacity=0.5, period=0.5, min_brightness=0.55,
+                       max_brightness=1.0, phase=0.0, axis="none", palette_span=0.0,
+                       palette_offset=0.0, palette_cycle_seconds=0.0),
+            ],
+        },
+        {
+            "id": "preset-enchanted-forest", "name": "Enchanted Forest",
+            "description": "Mossy emerald canopy drifting with faint aurora veils, golden fireflies "
+                           "and pinpoint magic dust. 90 s loop.",
+            "coordinate_mode": "group", "loop_duration": 90.0,
+            "layers": [
+                _layer("nebula", "enchanted", scale=2.4, speed=0.03, swirl=0.4, warp=0.9, coverage=0.55,
+                       stars=0.0, seed=5),
+                _layer("aurora_curtains", "enchanted", blend="screen", opacity=0.4, curtains=2,
+                       altitude=0.7, thickness=0.35, fold=1.6, ripple=0.5, rays=6.0, speed=0.12, seed=8),
+                _layer("embers", "gold", blend="add", opacity=0.9, density=6.0, speed=0.05, size=0.12,
+                       amount=0.3, flicker=0.9, sway=1.0, glow=0.0, seed=31,
+                       keyframes={"amount": _kf((0, 0.2), (45, 0.45), (90, 0.2))}),
+                _layer("sparkle", "gold", blend="add", opacity=0.45, density=48.0, density_ratio=0.07,
+                       rate=0.4, sharpness=3.0, base=0.0, amplitude=0.9, palette_span=0.0,
+                       palette_offset=0.0, seed=15),
+            ],
+        },
+        {
+            "id": "preset-cyber-tunnel", "name": "Cyber Tunnel",
+            "description": "Fly through a neon wireframe tunnel with falling code in the walls and a "
+                           "cycling neon color wash. 20 s loop.",
+            "coordinate_mode": "group", "loop_duration": 20.0,
+            "layers": [
+                _layer("solid", color="#02000a"),
+                _layer("tunnel", "neon", blend="add", axis="z", center=[0.5, 0.5, 0.5], rings=7,
+                       spokes=10, twist=0.15, glow=0.25,
+                       keyframes={"speed": _kf((0, 0.5), (10, 1.6), (20, 0.5))}),
+                _layer("matrix_rain", "matrix", blend="add", opacity=0.35, columns=16, rows=20, speed=0.5,
+                       tail=0.5, flicker=8.0, head_glow=0.8, reverse=False, seed=6),
+                _layer("palette_cycle", "rainbow", blend="overlay", opacity=0.3, cycle_seconds=20.0,
+                       axis="diag", span=1.0, offset=0.0),
+            ],
+        },
+        {
+            "id": "preset-matrix-code", "name": "Matrix Code",
+            "description": "Two depths of falling green code over a faint noise haze; tails lengthen "
+                           "and shrink across the loop. 30 s loop.",
+            "coordinate_mode": "group", "loop_duration": 30.0,
+            "layers": [
+                _layer("noise", "matrix", scale=1.8, speed=0.08, octaves=2, offset=[0.0, 0.0, 0.0],
+                       seed=2, opacity=0.1),
+                _layer("matrix_rain", "matrix", blend="add", columns=22, rows=24, speed=0.45,
+                       flicker=7.0, head_glow=1.0, reverse=False, seed=1,
+                       keyframes={"tail": _kf((0, 0.45), (15, 1.0), (30, 0.45))}),
+                _layer("matrix_rain", "matrix", blend="add", opacity=0.55, columns=40, rows=36,
+                       speed=0.25, tail=0.8, flicker=4.0, head_glow=0.5, reverse=False, seed=9),
+            ],
+        },
+        {
+            "id": "preset-meteor-night", "name": "Meteor Night",
+            "description": "A clear midnight gradient crossed by slanted meteors, with a cool second "
+                           "shower in the distance and faint stars. 60 s loop.",
+            "coordinate_mode": "group", "loop_duration": 60.0,
+            "layers": [
+                _layer("gradient", "midnight", opacity=0.22, axis="y", reverse=True,
+                       center=[0.5, 0.5, 0.5]),
+                _layer("meteors", "storm", blend="add", direction="custom", custom_dir=[-0.5, -1.0, 0.0],
+                       lanes=12, speed=0.35, tail=0.5, density=0.35, chaos=0.5, seed=1,
+                       keyframes={"density": _kf((0, 0.2), (30, 0.55), (60, 0.2))}),
+                _layer("meteors", "ice", blend="add", opacity=0.6, direction="custom",
+                       custom_dir=[-0.35, -1.0, 0.1], lanes=20, speed=0.2, tail=0.8, density=0.2,
+                       chaos=0.7, seed=9),
+                _layer("sparkle", "white", blend="add", opacity=0.3, density=48.0, density_ratio=0.07,
+                       rate=0.3, sharpness=3.0, base=0.0, amplitude=0.9, palette_span=0.0,
+                       palette_offset=0.0, seed=44),
+            ],
+        },
+        {
+            "id": "preset-galactic-vortex", "name": "Galactic Vortex",
+            "description": "A glowing spiral twister cutting through a swirling nebula, with a "
+                           "spin that accelerates and relaxes. 40 s loop.",
+            "coordinate_mode": "group", "loop_duration": 40.0,
+            "layers": [
+                _layer("nebula", "nebula", scale=2.0, speed=0.05, swirl=2.4, warp=1.2, coverage=0.4,
+                       stars=0.4, seed=23),
+                _layer("vortex", "neon", blend="add", opacity=0.85, axis="y", center=[0.5, 0.5, 0.5],
+                       arms=4, twist=2.5, funnel=0.9, turbulence=0.45, seed=3,
+                       keyframes={"speed": _kf((0, 0.3), (20, 1.2), (40, 0.3))}),
+                _layer("sparkle", "white", blend="add", opacity=0.25, density=48.0, density_ratio=0.07,
+                       rate=0.4, sharpness=3.0, base=0.0, amplitude=0.9, palette_span=0.0,
+                       palette_offset=0.0, seed=51),
+            ],
+        },
+        {
+            "id": "preset-dna-lab", "name": "DNA Lab",
+            "description": "Counter-rotating ice-blue and neon helixes with glowing rungs over a cold "
+                           "lab backdrop and subtle interference ripples. 30 s loop.",
+            "coordinate_mode": "group", "loop_duration": 30.0,
+            "layers": [
+                _layer("solid", color="#020812"),
+                _layer("helix", "ice", blend="add", axis="y", strands=2, turns=2.5, speed=0.3,
+                       radius=0.28, thickness=0.05, rungs=12, glow=0.6,
+                       keyframes={"turns": _kf((0, 2.0), (15, 3.5), (30, 2.0))}),
+                _layer("helix", "neon", blend="add", opacity=0.6, axis="y", strands=2, turns=4.0,
+                       speed=-0.2, radius=0.18, thickness=0.035, rungs=0, glow=0.5),
+                _layer("interference", "ice", blend="soft_light", opacity=0.5, sources=3,
+                       wavelength=0.25, speed=0.12, sharpness=1.5, spread=0.6, drift=0.02,
+                       falloff=0.6, seed=4),
+            ],
+        },
+        {
+            "id": "preset-confetti-party", "name": "Confetti Party",
+            "description": "A drifting candy-colored wash with two depths of falling, fluttering "
+                           "confetti pops. 20 s loop.",
+            "coordinate_mode": "group", "loop_duration": 20.0,
+            "layers": [
+                _layer("solid", color="#0a0612"),
+                _layer("palette_cycle", "candy", blend="screen", opacity=0.06, cycle_seconds=20.0,
+                       axis="diag", span=1.0, offset=0.0),
+                _layer("confetti", "party", blend="add", density=6.0, rate=0.9, amount=0.45, size=0.28,
+                       fall=0.3, flutter=0.6, seed=3,
+                       keyframes={"rate": _kf((0, 0.6), (10, 1.6), (20, 0.6))}),
+                _layer("confetti", "candy", blend="add", opacity=0.8, density=4.0, rate=0.6, amount=0.4,
+                       size=0.3, fall=0.5, flutter=0.9, seed=27),
+            ],
+        },
+        {
+            "id": "preset-ripple-pond", "name": "Ripple Pond",
+            "description": "Moonlit pond water with interfering ripples spreading from several "
+                           "points and a light sprinkle of raindrops. 40 s loop.",
+            "coordinate_mode": "group", "loop_duration": 40.0,
+            "layers": [
+                _layer("ocean", "midnight", scale=2.0, speed=0.08, foam=0.1, churn=0.6, seed=3),
+                _layer("interference", "ice", blend="screen", opacity=0.65, sources=4, wavelength=0.2,
+                       speed=0.18, sharpness=2.2, spread=0.7, drift=0.025, falloff=0.7, seed=6,
+                       keyframes={"wavelength": _kf((0, 0.2), (20, 0.32), (40, 0.2))}),
+                _layer("rain", "ice", blend="add", opacity=0.4, direction="down", lanes=16, speed=1.4,
+                       tail=0.15, density=0.2, splash=0.9, seed=13),
+            ],
+        },
+        {
+            "id": "preset-flame-curtains", "name": "Flame Curtains",
+            "description": "Glossy, folding curtains of molten color lit from within by real flames "
+                           "and rising sparks. 30 s loop.",
+            "coordinate_mode": "group", "loop_duration": 30.0,
+            "layers": [
+                _layer("silk", "lava", direction="right", folds=5.0, speed=0.15, warp=0.9, gloss=0.6,
+                       seed=2, keyframes={"folds": _kf((0, 4.0), (15, 7.0), (30, 4.0))}),
+                _layer("fire", "fire", blend="overlay", opacity=0.55, scale=2.2, speed=0.9,
+                       intensity=1.0, turbulence=1.0, seed=9),
+                _layer("embers", "ember", blend="add", opacity=0.8, density=8.0, speed=0.35, size=0.12,
+                       amount=0.4, flicker=0.7, sway=0.8, glow=0.0, seed=22),
+            ],
+        },
+        {
+            "id": "preset-kaleidoscope-bloom", "name": "Kaleidoscope Bloom",
+            "description": "A mirror-folded candy kaleidoscope whose segment count and rotation "
+                           "evolve, with expanding rings and a rainbow soft-light wash. 30 s loop.",
+            "coordinate_mode": "group", "loop_duration": 30.0,
+            "layers": [
+                _layer("kaleidoscope", "candy", axis="z", center=[0.5, 0.5, 0.5], segments=6, rotation=0.04,
+                       scale=2.5, speed=0.3, contrast=1.6, seed=5,
+                       keyframes={"segments": _kf((0, 4), (10, 8), (20, 12), (30, 4), easing="step"),
+                                  "rotation": _kf((0, 0.03), (15, -0.06), (30, 0.03))}),
+                _layer("radial_pulse", "aurora", blend="overlay", opacity=0.4, origin=[0.5, 0.5, 0.5],
+                       wavelength=0.3, speed=0.2, phase=0.0, sharpness=1.5, base=0.1, amplitude=0.9,
+                       palette_span=1.0, palette_offset=0.0, palette_cycle_seconds=30.0),
+                _layer("palette_cycle", "rainbow", blend="soft_light", opacity=0.45, cycle_seconds=30.0,
+                       axis="x", span=1.0, offset=0.0),
+            ],
+        },
+        {
+            "id": "preset-storm-front", "name": "Storm Front",
+            "description": "Churning storm clouds, slanted heavy rain with splashes and forking "
+                           "lightning flashes. 40 s loop.",
+            "coordinate_mode": "group", "loop_duration": 40.0,
+            "layers": [
+                _layer("noise", "storm", scale=2.2, speed=0.18, octaves=4, offset=[0.0, 0.0, 0.0], seed=4,
+                       opacity=0.75),
+                _layer("rain", "ice", blend="add", direction="custom",
+                       custom_dir=[0.25, -1.0, 0.0], lanes=24, speed=2.2, tail=0.25, density=0.8,
+                       splash=0.5, seed=5),
+                _layer("lightning", "storm", blend="screen", rate=0.35, decay=0.14, radius=0.35,
+                       base=0.0, amplitude=1.0, seed=8,
+                       keyframes={"rate": _kf((0, 0.15), (20, 0.8), (40, 0.15))}),
+            ],
+        },
+    ]
+    presets.extend(new_presets)
     for e in presets:
         validate_effect(e)
     return presets

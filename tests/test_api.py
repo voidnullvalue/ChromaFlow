@@ -5,6 +5,7 @@ import json
 import pytest
 from fastapi.testclient import TestClient
 
+from chromaflow import effects as fx
 from chromaflow.api import create_app
 from chromaflow.engine import Engine
 from chromaflow.storage import Store
@@ -564,3 +565,28 @@ def test_mqtt_disabled_status_and_settings(client, store):
     assert r.json()["mqtt"]["enabled"] is True
     # invalid topic prefix
     assert client.put("/api/settings", json={"mqtt": {"topic_prefix": "bad/#"}}).status_code == 400
+
+
+def test_catalog_exposes_new_generators_palettes_blends_and_presets_preview(client, store):
+    make_room(store)
+    cat = client.get("/api/catalog").json()
+    gen_types = {g["type"] for g in cat["generators"]}
+    assert {"aurora_curtains", "fireworks", "meteors", "rain", "vortex", "nebula", "matrix_rain",
+            "laser_fan", "embers", "kaleidoscope", "helix", "confetti", "interference", "silk",
+            "tunnel"} <= gen_types
+    assert {"neon", "matrix", "ember", "nebula", "ice", "candy"} <= {p["id"] for p in cat["palettes"]}
+    blends = {b["value"] for b in cat["blend_modes"]}
+    assert {"normal", "add", "multiply", "screen", "mix",
+            "overlay", "soft_light", "lighten", "darken", "difference"} <= blends
+    # every advertised blend mode is accepted by the effect API; unknown ones are rejected
+    for mode in sorted(blends):
+        r = client.post("/api/effects", json={"name": f"blend-{mode}", "layers": [
+            {"type": "solid", "params": {"color": "#202020"}},
+            {"type": "solid", "params": {"color": "#40a0ff"}, "blend_mode": mode, "opacity": 0.7}]})
+        assert r.status_code == 200, (mode, r.text)
+    assert client.post("/api/effects", json={"name": "bad", "layers": [
+        {"type": "solid", "blend_mode": "dodge"}]}).status_code in (400, 422)
+    # a new-generator preset previews without transmitting
+    eff = next(e for e in fx.preset_effects() if e["id"] == "preset-midnight-aurora")
+    r = client.post("/api/preview/effect", json={"effect": eff, "group_ids": ["g1"], "t": 3.0})
+    assert r.status_code == 200 and r.json()["transmits"] is False

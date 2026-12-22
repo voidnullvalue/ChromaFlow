@@ -412,7 +412,10 @@ class Layer(StrictModel):
     type: str
     params: dict[str, Any] = Field(default_factory=dict)
     palette: list[PaletteStop] | None = None
-    blend_mode: Literal["normal", "add", "multiply", "screen", "mix"] = "normal"
+    blend_mode: Literal[
+        "normal", "add", "multiply", "screen", "mix",
+        "overlay", "soft_light", "lighten", "darken", "difference",
+    ] = "normal"
     opacity: float = Field(default=1.0, ge=0.0, le=1.0)
     enabled: bool = True
     keyframes: dict[str, list[Keyframe]] = Field(default_factory=dict)
