@@ -1,6 +1,6 @@
 import "./styles.css";
 
-import { api } from "./api";
+import { api, getApiToken, setApiToken } from "./api";
 import { debounce, h, mount } from "./dom";
 import { icon } from "./icons";
 import { errorMessage, store } from "./store";
@@ -12,7 +12,7 @@ import { renderEffects } from "./views/effects";
 import { renderScenes } from "./views/scenes";
 import { renderAutomation } from "./views/automation";
 import { renderDiagnostics } from "./views/diagnostics";
-import { badge, toast } from "./ui";
+import { badge, btn, modal, textInput, toast } from "./ui";
 
 interface Route {
   id: string;
@@ -254,9 +254,50 @@ function hideSplash() {
   window.setTimeout(() => el.remove(), 350);
 }
 
+let tokenDialogOpen = false;
+
+export function openTokenDialog(reason: string = "This server requires an API token for remote access."): void {
+  if (tokenDialogOpen) return;
+  tokenDialogOpen = true;
+  const input = textInput(getApiToken(), { type: "password", placeholder: "API token" });
+  const err = h("div");
+  const save = () => {
+    const val = input.value.trim();
+    if (!val) {
+      mount(err, h("div", { class: "notice error" }, icon("warning", 16), h("span", { text: "Enter the API token configured on the server." })));
+      return;
+    }
+    setApiToken(val);
+    tokenDialogOpen = false;
+    m.close();
+    window.location.reload();
+  };
+  const m = modal({
+    title: "API token required",
+    body: h(
+      "div",
+      { class: "stack" },
+      h("p", { class: "muted small", text: reason }),
+      h("p", { class: "muted small", text: "The token is stored in this browser's local storage and sent as an X-API-Token header (and WebSocket query token). It is never written to configuration exports." }),
+      h("div", { class: "field" }, h("span", { class: "field-label", text: "API token" }), input),
+      err,
+    ),
+    footer: h("div", { class: "modal-actions" },
+      btn("Cancel", { variant: "ghost", onClick: () => { tokenDialogOpen = false; m.close(); } }),
+      btn("Use token", { variant: "primary", icon: "check", onClick: save }),
+    ),
+  });
+  input.addEventListener("keydown", (e) => { if (e.key === "Enter") save(); });
+  input.focus();
+}
+
 async function boot() {
   const app = document.getElementById("app")!;
   showSplash("Starting the engine…");
+  window.addEventListener("chromaflow:unauthorized", ((ev: Event) => {
+    const detail = (ev as CustomEvent).detail;
+    openTokenDialog(typeof detail === "string" ? detail : "This server requires an API token for remote access.");
+  }) as EventListener);
   try {
     await store.refreshAll();
     await store.refreshEngine();

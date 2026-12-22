@@ -1,4 +1,4 @@
-import { api } from "../api";
+import { api, clearApiToken, getApiToken, setApiToken } from "../api";
 import { clone, h, mount } from "../dom";
 import { icon } from "../icons";
 import { errorMessage, store } from "../store";
@@ -555,6 +555,44 @@ ${mq.topic_prefix || "chromaflow"}/release/set     any payload releases all outp
             h("div", { class: "row gap wrap" }, btn("Backup now", { icon: "save", variant: "primary", onClick: doBackup })),
             backupsBox,
           ),
+        ),
+        card(
+          h("h3", { class: "card-title", text: "Remote access & API token" }),
+          h("p", { class: "muted small", text: "Remote binding requires a server API token. Browser requests and WebSocket connections include the token below; it is stored only in this browser." }),
+          (() => {
+            const browserTok = textInput(getApiToken(), { type: "password", placeholder: "Token for this browser" });
+            const serverTok = textInput("", { type: "password", placeholder: "New server API token (localhost only)" });
+            const status = h("div");
+            const saveBrowser = () => {
+              setApiToken(browserTok.value.trim());
+              status.appendChild(h("div", { class: "notice success" }, "Browser token saved; reloading…"));
+              window.setTimeout(() => window.location.reload(), 500);
+            };
+            const setServer = async () => {
+              try {
+                mount(status);
+                const tok = serverTok.value.trim();
+                if (!tok) throw new Error("Enter a server token first");
+                await api("/settings", { method: "PUT", body: { api_token: tok } });
+                setApiToken(tok);
+                toast("Server API token set", "success");
+                window.setTimeout(() => window.location.reload(), 500);
+              } catch (e) {
+                mount(status, errorBox(e));
+              }
+            };
+            const clear = () => { clearApiToken(); window.setTimeout(() => window.location.reload(), 200); };
+            return h("div", { class: "stack" },
+              labeled("Token for this browser", browserTok, "Sent as X-API-Token and ws ?token=. Required when ChromaFlow is bound beyond loopback."),
+              h("div", { class: "row gap wrap" },
+                btn("Save browser token", { icon: "check", variant: "soft", onClick: saveBrowser }),
+                btn("Clear browser token", { icon: "trash", variant: "ghost", onClick: clear }),
+              ),
+              labeled("Set server API token", serverTok, "Configures the server-side token (requests must already be authorized, e.g. from localhost)."),
+              h("div", { class: "row gap wrap" }, btn("Set token on server", { icon: "lock", variant: "soft", onClick: setServer })),
+              status,
+            );
+          })(),
         ),
         card(
           h("h3", { class: "card-title", text: "Security notes" }),

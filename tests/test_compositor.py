@@ -6,7 +6,6 @@ import pytest
 from chromaflow import effects as fx
 from chromaflow.compositor import Compositor
 from chromaflow.storage import Store, ValidationError
-from chromaflow import geometry as geo
 
 
 @pytest.fixture

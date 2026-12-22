@@ -524,16 +524,23 @@ input[type="number"].input { font-variant-numeric: tabular-nums; }
 .space-label { position: absolute; top: 0; left: 0; pointer-events: auto; padding: 2px 7px 2px 6px; border-radius: 6px; background: rgba(7, 11, 19, 0.82); border: 1px solid rgba(148, 163, 184, 0.22); border-left: 3px solid transparent; color: #d2ddf2; font-family: var(--font); font-size: 11px; font-weight: 600; white-space: nowrap; cursor: pointer; backdrop-filter: blur(4px); opacity: 0.8; transition: background 0.12s ease, color 0.12s ease, border-color 0.12s ease, opacity 0.12s ease; }
 .space-label:hover { color: #fff; border-color: rgba(148, 163, 184, 0.5); opacity: 1; }
 .space-label.selected { background: rgba(94, 234, 212, 0.16); border-color: rgba(94, 234, 212, 0.65); color: #ecfffc; opacity: 1; }
-.space-toolbar { position: absolute; top: 12px; left: 12px; right: 12px; display: flex; flex-direction: column; gap: 8px; pointer-events: none; z-index: 5; }
-.space-toolbar > * { pointer-events: auto; }
+.space-label.primary { border-color: rgba(94, 234, 212, 0.9); box-shadow: 0 0 0 1px rgba(94, 234, 212, 0.35); }
+.room-label { position: absolute; top: 0; left: 0; pointer-events: auto; padding: 2px 8px; border-radius: 5px; background: rgba(10, 15, 26, 0.82); border: 1px dashed rgba(148, 163, 184, 0.35); color: #9faecb; font-family: var(--font); font-size: 11px; font-weight: 600; letter-spacing: 0.02em; white-space: nowrap; cursor: pointer; opacity: 0.85; }
+.room-label:hover { color: #fff; border-color: rgba(148, 163, 184, 0.7); opacity: 1; }
+.room-label.active { border-style: solid; border-color: rgba(139, 140, 255, 0.75); color: #e6e4ff; background: rgba(60, 62, 120, 0.35); }
+.swatch { width: 10px; height: 10px; border-radius: 3px; display: inline-block; border: 1px solid rgba(255, 255, 255, 0.35); }
+.toolbar-row.wrap { flex-wrap: wrap; row-gap: 6px; }
+.space-top-stack { position: absolute; top: 12px; left: 12px; right: 12px; display: flex; flex-direction: column; gap: 8px; z-index: 5; pointer-events: none; }
+.space-top-stack > * { pointer-events: auto; }
+.space-toolbar { position: static; display: flex; flex-direction: column; gap: 8px; }
 .toolbar-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .segmented { display: inline-flex; gap: 2px; padding: 3px; border-radius: 10px; background: rgba(7, 11, 19, 0.82); border: 1px solid var(--line); backdrop-filter: blur(8px); }
 .seg-btn { display: inline-flex; align-items: center; gap: 5px; padding: 5px 9px; border-radius: 7px; border: none; background: transparent; color: #98a8c6; font-size: 12px; font-weight: 570; cursor: pointer; white-space: nowrap; transition: all 0.13s ease; }
 .seg-btn:hover { color: #fff; }
 .seg-btn.active { background: linear-gradient(145deg, rgba(94, 234, 212, 0.2), rgba(139, 140, 255, 0.2)); color: #fff; box-shadow: inset 0 0 0 1px rgba(94, 234, 212, 0.35); }
 .toolbar-row .check { background: rgba(7, 11, 19, 0.82); border: 1px solid var(--line); padding: 6px 10px; border-radius: 10px; font-size: 12px; }
-.space-preview-bar { position: absolute; top: 58px; left: 12px; right: 12px; display: flex; align-items: center; gap: 7px; flex-wrap: wrap; padding: 6px 8px; border-radius: 12px; background: rgba(7, 11, 19, 0.82); border: 1px solid var(--line); backdrop-filter: blur(8px); z-index: 5; }
-.space-preview-bar .select { width: auto; max-width: 168px; padding: 5px 24px 5px 8px; font-size: 12px; background-position: right 6px center; }
+.space-preview-bar { position: static; display: inline-flex; align-self: flex-start; align-items: center; gap: 7px; flex-wrap: wrap; padding: 6px 8px; border-radius: 12px; background: rgba(7, 11, 19, 0.82); border: 1px solid var(--line); backdrop-filter: blur(8px); max-width: 100%; }
+.space-preview-bar .select { width: auto; max-width: 138px; padding: 5px 24px 5px 8px; font-size: 12px; background-position: right 6px center; }
 .preview-tag { display: inline-flex; align-items: center; gap: 5px; font-size: 10px; font-weight: 750; text-transform: uppercase; letter-spacing: 0.1em; color: #b9b5ff; padding: 0 3px; }
 .space-hint { position: absolute; left: 14px; bottom: 11px; z-index: 4; pointer-events: none; font-size: 11.5px; color: #a3b1cc; text-shadow: 0 1px 3px #000; max-width: 62%; }
 .space-preview-status { position: absolute; right: 14px; bottom: 11px; z-index: 4; font-size: 11px; color: #8f9fbd; pointer-events: none; }

@@ -10,11 +10,10 @@ from __future__ import annotations
 import copy
 import json
 import os
-import shutil
 import sqlite3
 import threading
 import time
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -23,9 +22,7 @@ from . import geometry
 from .models import (
     ENTITY_MODELS,
     PROFILES,
-    Device,
     EngineSettings,
-    Fixture,
     ValidationError,
     validate_model,
 )
@@ -505,7 +502,7 @@ class Store:
                 "format": "chromaflow-export",
                 "version": 1,
                 "schema_version": SCHEMA_VERSION,
-                "exported_at": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
+                "exported_at": datetime.now(UTC).isoformat().replace("+00:00", "Z"),
                 "entities": copy.deepcopy(self._data),
                 "settings": settings,
             }
@@ -535,7 +532,7 @@ class Store:
                 if d["id"] != key:
                     raise ValidationError(f"export {kind}/{key} id mismatch ({d['id']})")
                 data[kind][key] = validate_model(kind, d)
-        for kind in ("fixtures", "placements", "groups", "scenes", "playlists", "schedules"):
+        for _ in ("fixtures", "placements", "groups", "scenes", "playlists", "schedules"):
             pass
         self.validate_graph(data)
         settings_in = payload.get("settings")

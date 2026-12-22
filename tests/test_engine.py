@@ -3,13 +3,10 @@ from __future__ import annotations
 import asyncio
 import select
 import socket
-from datetime import datetime, timezone
-from zoneinfo import ZoneInfo
+from datetime import UTC, datetime
 
-import numpy as np
 import pytest
 
-from chromaflow import effects as fx
 from chromaflow.engine import Engine, EngineError
 from chromaflow.models import ValidationError
 from chromaflow.protocols import ddp, sacn
@@ -485,7 +482,7 @@ def test_schedules_match_timezone_day_and_no_missed_replay(store):
                             "times": ["07:30"], "days": [0], "timezone": "UTC"})  # Monday
     eng = Engine(store, send_enabled=False)
     # Monday 2026-12-21 07:30 UTC triggers
-    dt = datetime(2026, 12, 21, 7, 30, tzinfo=timezone.utc)
+    dt = datetime(2026, 12, 21, 7, 30, tzinfo=UTC)
     assert eng.check_schedules(dt) == ["sA"]
     assert eng.state()["active_scene_id"] == "sA"
     # same minute again does not re-trigger
@@ -493,19 +490,19 @@ def test_schedules_match_timezone_day_and_no_missed_replay(store):
     assert eng.check_schedules(dt) == []
     assert eng.state()["active_scene_id"] is None
     # another time does not trigger
-    assert eng.check_schedules(datetime(2026, 12, 21, 7, 31, tzinfo=timezone.utc)) == []
+    assert eng.check_schedules(datetime(2026, 12, 21, 7, 31, tzinfo=UTC)) == []
     # wrong weekday doesn't trigger
-    assert eng.check_schedules(datetime(2026, 12, 22, 7, 30, tzinfo=timezone.utc)) == []
+    assert eng.check_schedules(datetime(2026, 12, 22, 7, 30, tzinfo=UTC)) == []
     # timezone conversion: schedule in America/Chicago at 07:30 (CST = UTC-6) => 13:30 UTC
     store.put("schedules", {"id": "sch2", "name": "Chicago", "enabled": True, "scene_id": "sB",
                             "times": ["07:30"], "days": [], "timezone": "America/Chicago"})
     eng2 = Engine(store, send_enabled=False)
-    assert eng2.check_schedules(datetime(2026, 12, 21, 13, 30, tzinfo=timezone.utc)) == ["sB"]
+    assert eng2.check_schedules(datetime(2026, 12, 21, 13, 30, tzinfo=UTC)) == ["sB"]
     # disabled schedule ignored
     store.put("schedules", {"id": "sch2", "name": "Chicago", "enabled": False, "scene_id": "sB",
                             "times": ["07:30"], "days": [], "timezone": "America/Chicago"})
     eng3 = Engine(store, send_enabled=False)
-    assert eng3.check_schedules(datetime(2026, 12, 21, 13, 30, tzinfo=timezone.utc)) == []
+    assert eng3.check_schedules(datetime(2026, 12, 21, 13, 30, tzinfo=UTC)) == []
     # naive datetime rejected
     with pytest.raises(ValidationError):
         eng3.check_schedules(datetime(2026, 12, 21, 7, 30))

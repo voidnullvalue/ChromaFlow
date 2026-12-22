@@ -387,11 +387,57 @@ def points_bounds(points_list: list[np.ndarray]) -> tuple[np.ndarray, np.ndarray
     return allp.min(axis=0), allp.max(axis=0)
 
 
-def space_world_bounds(space: dict[str, Any]) -> tuple[np.ndarray, np.ndarray]:
+def space_floor_polygon(space: dict[str, Any]) -> np.ndarray:
+    """Room-local floor polygon (N,2) in X/Z. Rectangle unless shape=polygon."""
+    fp = space.get("footprint") or []
+    if space.get("shape") == "polygon" and len(fp) >= 3:
+        return np.asarray(fp, dtype=float)
+    w, d = float(space["width"]), float(space["depth"])
+    return np.array([[0.0, 0.0], [w, 0.0], [w, d], [0.0, d]], dtype=float)
+
+
+def space_outline_world(space: dict[str, Any]) -> np.ndarray:
+    """World-space floor outline polygon (N,3) with y at room floor level."""
+    poly = space_floor_polygon(space)
+    pts = np.column_stack([poly[:, 0], np.zeros(len(poly)), poly[:, 1]])
+    return room_to_world(pts, space)
+
+
+def space_room_corners(space: dict[str, Any]) -> np.ndarray:
+    """World-space outline of the room at floor and ceiling height.
+
+    For box rooms this is the 8 box corners (same ordering as before). For
+    polygon rooms it is the floor outline followed by the ceiling outline.
+    """
+    outline = space_outline_world(space)
+    top = outline.copy()
+    top[:, 1] += float(space["height"])
+    if space.get("shape") == "polygon" and len(space.get("footprint") or []) >= 3:
+        return np.vstack([outline, top])
+    # box: preserve the historical 8-corner ordering (x, y, z loops)
     corners = np.array(
         [[x, y, z] for x in (0.0, space["width"]) for y in (0.0, space["height"])
          for z in (0.0, space["depth"])],
         dtype=float,
     )
-    world = room_to_world(corners, space)
+    return room_to_world(corners, space)
+
+
+def space_world_bounds(space: dict[str, Any]) -> tuple[np.ndarray, np.ndarray]:
+    world = space_room_corners(space)
     return world.min(axis=0), world.max(axis=0)
+
+
+def world_bounds(spaces: dict[str, dict[str, Any]] | list[dict[str, Any]]
+                 ) -> tuple[np.ndarray, np.ndarray] | None:
+    """Union world bounds across all supplied rooms; None when there are no rooms."""
+    items = spaces.values() if isinstance(spaces, dict) else spaces
+    lowers: list[np.ndarray] = []
+    uppers: list[np.ndarray] = []
+    for sp in items:
+        lo, hi = space_world_bounds(sp)
+        lowers.append(lo)
+        uppers.append(hi)
+    if not lowers:
+        return None
+    return np.min(np.vstack(lowers), axis=0), np.max(np.vstack(uppers), axis=0)

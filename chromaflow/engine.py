@@ -9,12 +9,12 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import re
 import threading
 import time
 from collections import deque
+from collections.abc import Callable
 from datetime import datetime, timedelta
-from typing import Any, Callable
+from typing import Any
 from zoneinfo import ZoneInfo
 
 import numpy as np
@@ -59,6 +59,9 @@ class Engine:
         self.active_fixture_ids: list[str] = []
         self.active_device_ids: list[str] = []
         self.test_overrides: dict[str, dict[str, Any]] = {}
+        # Runtime parameter overrides for the active scene: assignment index ->
+        # layer index string -> {param: value}. Never persisted; cleared on scene change.
+        self.live_param_overrides: dict[int, dict[str, dict[str, Any]]] = {}
 
         # Timers
         self._last_sent_at: dict[str, float] = {}
@@ -117,6 +120,7 @@ class Engine:
         self.resume_at = now
         self.last_linear = None
         self.transition = None
+        self.live_param_overrides = {}
         if not keep_playlist:
             self.playlist_id = None
         trans = transition_override if transition_override is not None else scene.get("transition") or {}
@@ -195,6 +199,7 @@ class Engine:
         self.last_buffers = {}
         self.active_fixture_ids = []
         self.active_device_ids = []
+        self.live_param_overrides = {}
         self._last_sent_at.clear()
         self._last_keepalive_at.clear()
 
@@ -374,6 +379,50 @@ class Engine:
                 self.test_overrides.pop(device_id, None)
             return self.state()
 
+    # ------------------------------------------------------------------ live effect parameters
+
+    def set_effect_param(self, assignment_index: int, layer: int, param: str,
+                         value: Any) -> dict[str, Any]:
+        """Temporarily override one effect parameter of the active scene (not persisted)."""
+        with self.lock:
+            if not self.active_scene_id:
+                raise EngineError("no active scene to adjust")
+            snap = self.store.view()
+            scene = snap["scenes"].get(self.active_scene_id)
+            if scene is None:
+                raise NotFound(f"active scene {self.active_scene_id} not found")
+            assignments = list(scene.get("assignments", []))
+            if not (0 <= int(assignment_index) < len(assignments)):
+                raise ValidationError("assignment_index out of range for active scene")
+            assignment = assignments[int(assignment_index)]
+            effect = snap["effects"].get(assignment["effect_id"])
+            if effect is None:
+                raise ValidationError("assignment references missing effect")
+            layers = effect.get("layers", [])
+            if not (0 <= int(layer) < len(layers)):
+                raise ValidationError("layer index out of range for effect")
+            layer_obj = layers[int(layer)]
+            gen = fx.GENERATORS.get(layer_obj["type"])
+            if gen is None:
+                raise ValidationError(f"unknown generator {layer_obj['type']!r}")
+            if param not in {s["name"] for s in gen.params}:
+                raise ValidationError(f"unknown parameter {param!r} for generator {layer_obj['type']!r}")
+            # Validate and coerce through the generator's parameter schema.
+            trial = dict(layer_obj.get("params", {}))
+            trial[param] = value
+            coerced = fx.validate_params(layer_obj["type"], trial)[param]
+            bucket = self.live_param_overrides.setdefault(int(assignment_index), {})
+            bucket.setdefault(str(int(layer)), {})[param] = coerced
+            return self.state()
+
+    def clear_effect_overrides(self, assignment_index: int | None = None) -> dict[str, Any]:
+        with self.lock:
+            if assignment_index is None:
+                self.live_param_overrides = {}
+            else:
+                self.live_param_overrides.pop(int(assignment_index), None)
+            return self.state()
+
     # ------------------------------------------------------------------ transitions
 
     def _blend_transition(self, from_c: dict[str, np.ndarray], new_c: dict[str, np.ndarray],
@@ -530,13 +579,14 @@ class Engine:
                 # Active scene was deleted; stop cleanly.
                 self._stop_locked(now)
 
-            prev_test_buffers = {did: ov["buffer"] for did, ov in self.test_overrides.items()}
             if self.active_scene_id and self.playing and scene is not None and not self.paused:
                 t = self._elapsed(now)
                 prev_scene_buffers = dict(self.last_buffers)
                 gain = float(settings.get("master_brightness", 1.0)) * float(scene.get("master_brightness", 1.0))
                 try:
-                    new_colors = self.compositor.render_scene(scene, t)
+                    new_colors = self.compositor.render_scene(
+                        scene, t, self.live_param_overrides or None
+                    )
                 except Exception as exc:  # noqa: BLE001 - rendering failure surfaces but loop survives
                     self.last_loop_error = f"render: {exc}"
                     self.last_loop_error_at = time.time()
@@ -726,6 +776,7 @@ class Engine:
                 "active_devices": list(self.active_device_ids),
                 "preview": preview,
                 "test_overrides": test,
+                "live_overrides": self.live_param_overrides,
                 "loop_running": self.loop_running,
                 "uptime_s": max(0.0, now - self.started_at),
                 "last_loop_error": self.last_loop_error,

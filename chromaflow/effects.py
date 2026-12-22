@@ -13,8 +13,9 @@ t): identical inputs always produce identical colors.
 from __future__ import annotations
 
 import math
+from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Any, Callable
+from typing import Any
 
 import numpy as np
 
@@ -329,7 +330,6 @@ def _g_hsv_cycle(ctx: Ctx) -> np.ndarray:
 
 def _g_gradient(ctx: Ctx) -> np.ndarray:
     p = ctx.p
-    n = len(ctx.coords)
     axis = p["axis"]
     if axis == "x":
         q = ctx.coords[:, 0]

@@ -162,6 +162,21 @@ def main(argv: list[str] | None = None) -> int:
     p = sub.add_parser("version", help="Print version")
     p.set_defaults(func=lambda a: (print(__version__), 0)[1])
 
+    p = sub.add_parser("benchmark", help="Benchmark the render/compositor path (no packets sent)")
+    p.add_argument("--samples", type=int, default=10000)
+    p.add_argument("--devices", type=int, default=10)
+    p.add_argument("--rooms", type=int, default=4)
+    p.add_argument("--seconds", type=float, default=5.0)
+    p.add_argument("--target-fps", type=float, default=30.0)
+
+    def _cmd_benchmark(a: argparse.Namespace) -> int:
+        from .benchmark import run_benchmark
+
+        print(json.dumps(run_benchmark(a.samples, a.devices, a.seconds, a.target_fps, a.rooms), indent=2))
+        return 0
+
+    p.set_defaults(func=_cmd_benchmark)
+
     args = parser.parse_args(argv)
     if not getattr(args, "func", None):
         parser.print_help()

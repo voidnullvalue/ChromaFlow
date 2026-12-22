@@ -15,7 +15,6 @@ from typing import Any
 
 import numpy as np
 
-from .models import PROFILES
 from .protocols.ddp import DDPFrameEncoder
 from .protocols.sacn import (
     SACN_PORT,

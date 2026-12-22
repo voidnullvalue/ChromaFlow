@@ -7,6 +7,7 @@ The coordinate convention is right-handed, meters: +X right, +Y up, +Z front to 
 from __future__ import annotations
 
 import ipaddress
+import math
 import re
 import secrets
 from typing import Any, Literal
@@ -145,7 +146,7 @@ class Device(StrictModel):
         return v
 
     @model_validator(mode="after")
-    def _protocol(self) -> "Device":
+    def _protocol(self) -> Device:
         if self.port is None:
             self.port = 4048 if self.protocol == "ddp" else 5568
         if self.protocol == "ddp":
@@ -200,7 +201,7 @@ class Fixture(StrictModel):
     notes: str = ""
 
     @model_validator(mode="after")
-    def _profile(self) -> "Fixture":
+    def _profile(self) -> Fixture:
         if self.profile not in PROFILES:
             raise ValueError(f"unknown fixture profile: {self.profile}")
         return self
@@ -212,7 +213,12 @@ Vec3 = list[float]
 
 
 class Space(StrictModel):
-    """A room volume in meters. Placements are expressed in room coordinates."""
+    """A room volume in meters. Placements are expressed in room coordinates.
+
+    Rectangular rooms use width/height/depth. Complex room shapes can define a
+    polygon footprint (local X/Z vertices in the 0..width / 0..depth box); the
+    height extrudes the footprint into a room volume.
+    """
 
     id: str = ""
     name: str = Field(min_length=1, max_length=120)
@@ -223,6 +229,8 @@ class Space(StrictModel):
     yaw: float = 0.0  # degrees around +Y, applied about the space origin
     grid_size: float = Field(default=0.25, gt=0, le=10)
     snap: bool = True
+    shape: Literal["box", "polygon"] = "box"
+    footprint: list[list[float]] = Field(default_factory=list)
 
     @field_validator("origin")
     @classmethod
@@ -230,6 +238,89 @@ class Space(StrictModel):
         if len(v) != 3:
             raise ValueError("origin must be [x, y, z]")
         return [float(c) for c in v]
+
+    @field_validator("footprint")
+    @classmethod
+    def _footprint(cls, v: Any) -> list[list[float]]:
+        if not isinstance(v, list):
+            raise ValueError("footprint must be a list of [x, z] points")
+        out: list[list[float]] = []
+        for p in v:
+            if not isinstance(p, (list, tuple)) or len(p) != 2:
+                raise ValueError("footprint vertices must be [x, z]")
+            try:
+                x, z = float(p[0]), float(p[1])
+            except (TypeError, ValueError) as exc:
+                raise ValueError("footprint vertices must be numbers") from exc
+            if not (math.isfinite(x) and math.isfinite(z)):
+                raise ValueError("footprint vertices must be finite")
+            out.append([x, z])
+        if len(out) == 1 or len(out) == 2:
+            raise ValueError("footprint needs at least 3 vertices")
+        if len(out) >= 3:
+            # remove a repeated closing vertex, drop consecutive duplicates
+            if out[0] == out[-1]:
+                out = out[:-1]
+            cleaned: list[list[float]] = []
+            for p in out:
+                if not cleaned or cleaned[-1] != p:
+                    cleaned.append(p)
+            if len(cleaned) >= 2 and cleaned[0] == cleaned[-1]:
+                cleaned = cleaned[:-1]
+            if len(cleaned) < 3:
+                raise ValueError("footprint needs at least 3 distinct vertices")
+            # signed area (shoelace) must be non-zero
+            area2 = 0.0
+            for i in range(len(cleaned)):
+                x1, z1 = cleaned[i]
+                x2, z2 = cleaned[(i + 1) % len(cleaned)]
+                area2 += x1 * z2 - x2 * z1
+            if abs(area2) < 1e-9:
+                raise ValueError("footprint polygon has zero area")
+            # reject self-intersecting outlines (non-adjacent edge intersections)
+            def _seg_intersect(a, b, c, d) -> bool:
+                def orient(p, q, r):
+                    val = (q[0] - p[0]) * (r[1] - p[1]) - (q[1] - p[1]) * (r[0] - p[0])
+                    return 1 if val > 1e-12 else (-1 if val < -1e-12 else 0)
+                def on_seg(p, q, r):
+                    return (min(p[0], q[0]) - 1e-12 <= r[0] <= max(p[0], q[0]) + 1e-12
+                            and min(p[1], q[1]) - 1e-12 <= r[1] <= max(p[1], q[1]) + 1e-12)
+                o1, o2, o3, o4 = orient(a, b, c), orient(a, b, d), orient(c, d, a), orient(c, d, b)
+                if o1 != o2 and o3 != o4:
+                    return True
+                if o1 == 0 and on_seg(a, b, c):
+                    return True
+                if o2 == 0 and on_seg(a, b, d):
+                    return True
+                if o3 == 0 and on_seg(c, d, a):
+                    return True
+                if o4 == 0 and on_seg(c, d, b):
+                    return True
+                return False
+            n = len(cleaned)
+            for i in range(n):
+                a, b = cleaned[i], cleaned[(i + 1) % n]
+                for j in range(i + 2, n):
+                    if i == 0 and j == n - 1:
+                        continue
+                    c, d = cleaned[j], cleaned[(j + 1) % n]
+                    if _seg_intersect(a, b, c, d):
+                        raise ValueError("footprint polygon edges must not intersect")
+            out = cleaned
+        return out
+
+    @model_validator(mode="after")
+    def _shape(self) -> Space:
+        if self.shape == "polygon":
+            if len(self.footprint) < 3:
+                raise ValueError("polygon room requires a footprint with at least 3 vertices")
+            for x, z in self.footprint:
+                if x < -1e-9 or z < -1e-9 or x > self.width + 1e-9 or z > self.depth + 1e-9:
+                    raise ValueError(
+                        "footprint vertices must lie within the room width/depth box "
+                        "(0..width, 0..depth)"
+                    )
+        return self
 
 
 class Coverage(StrictModel):
@@ -283,7 +374,7 @@ class GroupMember(StrictModel):
     end: int | None = Field(default=None, ge=0)  # exclusive
 
     @model_validator(mode="after")
-    def _range(self) -> "GroupMember":
+    def _range(self) -> GroupMember:
         if self.start is not None and self.end is not None and self.end <= self.start:
             raise ValueError("group member end must be greater than start")
         return self

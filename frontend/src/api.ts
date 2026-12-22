@@ -8,6 +8,29 @@ export class ApiError extends Error {
   }
 }
 
+const TOKEN_KEY = "chromaflow_api_token";
+
+export function getApiToken(): string {
+  try {
+    return localStorage.getItem(TOKEN_KEY) || "";
+  } catch {
+    return "";
+  }
+}
+
+export function setApiToken(token: string): void {
+  try {
+    if (token) localStorage.setItem(TOKEN_KEY, token);
+    else localStorage.removeItem(TOKEN_KEY);
+  } catch {
+    /* storage unavailable */
+  }
+}
+
+export function clearApiToken(): void {
+  setApiToken("");
+}
+
 function formatDetail(detail: any): string {
   if (typeof detail === "string") return detail;
   if (Array.isArray(detail)) {
@@ -38,6 +61,8 @@ export async function api<T = any>(
   const method = opts.method || (opts.body !== undefined ? "POST" : "GET");
   const headers: Record<string, string> = {};
   if (opts.body !== undefined) headers["Content-Type"] = "application/json";
+  const token = getApiToken();
+  if (token) headers["X-API-Token"] = token;
   let res: Response;
   try {
     res = await fetch(url, {
@@ -59,6 +84,9 @@ export async function api<T = any>(
   }
   if (!res.ok) {
     const detail = data && typeof data === "object" ? (data as any).detail ?? data : data;
+    if (res.status === 401) {
+      window.dispatchEvent(new CustomEvent("chromaflow:unauthorized", { detail: detail || "API token required" }));
+    }
     throw new ApiError(formatDetail(detail) || `HTTP ${res.status}`, res.status, data);
   }
   return data as T;

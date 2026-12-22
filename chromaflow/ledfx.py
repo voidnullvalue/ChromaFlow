@@ -14,7 +14,7 @@ import re
 from pathlib import Path
 from typing import Any
 
-from .models import Device, Fixture, ValidationError
+from .models import Device, ValidationError
 
 SUPPORTED_TYPES = {
     "ddp": "DDP output",
@@ -166,7 +166,6 @@ def build_import_plan(store, raw: Any, *, overwrite: bool = False,
     cfg = _load_json(raw)
     existing = store.view()
     existing_devices = existing["devices"]
-    existing_fixtures = existing["fixtures"]
 
     plan_devices: list[dict[str, Any]] = []
     plan_fixtures: list[dict[str, Any]] = []

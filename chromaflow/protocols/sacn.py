@@ -15,7 +15,6 @@ option bit (0x40) set (E1.31 6.2.6 / 12.2).
 
 from __future__ import annotations
 
-import hashlib
 import uuid
 
 SACN_PORT = 5568

@@ -63,6 +63,14 @@ class TestReq(BaseModel):
     duration_s: float = 2.0
 
 
+class EffectParamReq(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    assignment_index: int = Field(default=0, ge=0, le=999)
+    layer: int = Field(default=0, ge=0, le=999)
+    param: str
+    value: Any
+
+
 class PlaylistReq(BaseModel):
     model_config = ConfigDict(extra="forbid")
     playlist_id: str
@@ -413,7 +421,7 @@ def create_app(*, db_path: str | os.PathLike[str] | None = None,
             "generators": fx.generator_catalog(),
             "geometry_types": geometry_types,
             "coordinate_modes": [
-                {"value": "world", "label": "World / room (room meters normalized per room)"},
+                {"value": "world", "label": "World (shared world coordinates across all rooms)"},
                 {"value": "group", "label": "Group bounds"},
                 {"value": "fixture", "label": "Fixture local"},
             ],
@@ -542,6 +550,14 @@ def create_app(*, db_path: str | os.PathLike[str] | None = None,
     def engine_test_stop(device_id: str | None = None):
         return engine.stop_test(device_id)
 
+    @app.post("/api/engine/effect-param")
+    def engine_effect_param(req: EffectParamReq):
+        return engine.set_effect_param(req.assignment_index, req.layer, req.param, req.value)
+
+    @app.delete("/api/engine/effect-param")
+    def engine_effect_param_clear(assignment_index: int | None = None):
+        return engine.clear_effect_overrides(assignment_index)
+
     @app.get("/api/engine/pixels")
     def engine_pixels(max_per_fixture: int = Query(default=128, ge=1, le=1024),
                       max_total: int = Query(default=4096, ge=1, le=65536)):
@@ -565,7 +581,7 @@ def create_app(*, db_path: str | os.PathLike[str] | None = None,
     # ------------------------------------------------------------------ spatial geometry for the 3D editor
 
     @app.get("/api/spaces/{space_id}/geometry")
-    def space_geometry(space_id: str):
+    def space_geometry(space_id: str, include_world: bool = Query(default=True)):
         snap = store.view()
         space = snap["spaces"].get(space_id)
         if space is None:
@@ -606,10 +622,27 @@ def create_app(*, db_path: str | os.PathLike[str] | None = None,
                 "visible": pl.get("visible", True),
                 "points": np.round(pts, 4).tolist(),
             })
-        corners = np.array([[x, y, z] for x in (0.0, space["width"]) for y in (0.0, space["height"])
-                            for z in (0.0, space["depth"])], dtype=float)
-        world_corners = np.round(geo.room_to_world(corners, space), 4).tolist()
-        return {"space": space, "placements": out, "room_corners": world_corners}
+        corners = geo.space_room_corners(space)
+        world_corners = np.round(corners, 4).tolist()
+        floor_world = np.round(geo.space_outline_world(space), 4).tolist()
+        world_spaces = []
+        if include_world:
+            for sid, sp in snap["spaces"].items():
+                world_spaces.append({
+                    "id": sid,
+                    "name": sp["name"],
+                    "current": sid == space_id,
+                    "space": sp,
+                    "room_corners": np.round(geo.space_room_corners(sp), 4).tolist(),
+                    "floor_polygon": np.round(geo.space_outline_world(sp), 4).tolist(),
+                })
+        return {
+            "space": space,
+            "placements": out,
+            "room_corners": world_corners,
+            "floor_polygon": floor_world,
+            "world_spaces": world_spaces,
+        }
 
     # ------------------------------------------------------------------ preview (never transmits)
 

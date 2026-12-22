@@ -1,4 +1,4 @@
-import { api } from "./api";
+import { api, getApiToken } from "./api";
 
 export const KINDS = [
   "devices",
@@ -150,9 +150,11 @@ class AppStore {
 
   connectWS(): void {
     if (this.ws && (this.ws.readyState === WebSocket.OPEN || this.ws.readyState === WebSocket.CONNECTING)) return;
-    const proto = location.protocol === "https:" ? "wss" : "ws";
+    const wsProto = location.protocol === "https:" ? "wss:" : "ws:";
+    const token = getApiToken();
+    const qs = token ? `?token=${encodeURIComponent(token)}` : "";
     try {
-      this.ws = new WebSocket(`${proto}://${location.host}/ws/state`);
+      this.ws = new WebSocket(`${wsProto}//${location.host}/ws/state${qs}`);
     } catch {
       this.scheduleReconnect();
       return;

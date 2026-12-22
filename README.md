@@ -9,12 +9,12 @@ It complements LedFx: import compatible LedFx device/virtual definitions (dry-ru
 ## Features
 
 - **Outputs** — one owned compositor renders scenes and sends DDP (UDP 4048, 10-byte header, RGB/RGBW, 1440-byte packets) and ANSI E1.31/sACN (UDP 5568, multicast/unicast, priority, stream termination, 3-packet termination) from a single process. No competing streams.
-- **Spatial model** — Spaces (rooms in meters, origin/yaw), placements, and geometry templates: strip, matrix (row/column, wiring order, serpentine, start corner), ring, sphere, polyline, points, plus approximate coverage boxes for single-emitter projections. Three.js editor with perspective/top/front/side views, orbit/pan/zoom, move/rotate/scale gizmo, grid snap, numeric edits, and unplaced-fixture inventory.
+- **Spatial model** — multiple rooms sharing one world coordinate frame (origin, yaw, dimensions, grid/snap), rectangular walls or custom polygon footprints (L-shaped/irregular rooms), placements, and geometry templates: strip, matrix (row/column, wiring order, serpentine, start corner), ring, sphere, polyline, points, plus approximate coverage boxes for single-emitter projections. World-coordinate effects normalize across all rooms combined. Three.js editor with perspective/top/front/side views, all-rooms context view, orbit/pan/zoom, move/rotate/scale gizmo, grid snap, numeric edits, multi-select, duplicate, undo/redo, grid frame-selection, and unplaced-fixture inventory.
 - **Effects** — reusable layered effects with generators (solid, gradient, palette/HSV cycle, breathe, wave, chase, sweep, radial/pulse/ring, beams, lightning/storm, keyframes), palettes, blend modes, opacity, per-layer parameters, seeds, coordinate modes (fixture/group/world), and server-side packet-free previews.
 - **Groups & scenes** — device-independent fixtures grouped by geometry or hand-picked members; scenes assign effects to groups with deterministic priority, brightness, parameter overrides, and transitions (crossfade/fade/dissolve/wipe).
 - **Playback** — playlists with per-item durations and optional looping, time-based schedules (timezone-aware, days, enabled toggle; missed runs are not replayed), optional MQTT control (retained commands ignored on reconnect), engine pause/resume, master brightness, blackout/release with documented fallback behavior, and bounded identify/test playback.
-- **Management UI** — Dashboard, Devices & fixtures (patch maps, output enable/release, identify/test), Spaces 3D editor, Groups, Effects designer, Scenes, Automation (playlists, schedules, MQTT, engine, backup/config), Diagnostics (frame timing, per-device packet counters, transport errors).
-- **Safety** — binds to `127.0.0.1` by default; non-loopback binding refuses to start without an API token. Exports and logs exclude credentials. Previews and discovery send no packets. Blackout/release does not prove hardware response; receivers fall back according to their own timeout behavior.
+- **Management UI** — Dashboard, Devices & fixtures (patch maps, output enable/release, identify/test, guided setup/calibration wizard), Spaces 3D editor, Groups, Effects designer, Scenes, Automation (playlists, schedules, MQTT, engine, backup/config, remote API token), Diagnostics (frame timing, per-device packet counters, transport errors).
+- **Safety** — binds to `127.0.0.1` by default; non-loopback binding refuses to start without an API token. The web UI has a token prompt, stores the token in browser local storage, and sends it on REST and WebSocket requests. Exports and logs exclude credentials. Previews and discovery send no packets. Blackout/release does not prove hardware response; receivers fall back according to their own timeout behavior.
 - **Storage** — SQLite entity store with full-graph validation before commit, referential delete protection, configurable data directory, schema version, export/import/backup/restore.
 
 ## Quick start
@@ -42,8 +42,9 @@ To control real fixtures: open **Devices**, edit each device's host/port/protoco
 ```
 chromaflow serve [--host 127.0.0.1] [--port 8090] [--data-dir DIR] [--api-token TOKEN] [--log-level info]
 chromaflow demo [--data-dir DIR]
-chromaflow import-ledfx PATH [--apply] [--data-dir DIR]
+chromaflow import-ledfx PATH_OR_URL [--apply] [--data-dir DIR]
 chromaflow export PATH [--data-dir DIR]
+chromaflow benchmark [--samples 10000] [--devices 10] [--rooms 4] [--seconds 5] [--target-fps 30]
 chromaflow version
 ```
 
@@ -54,9 +55,20 @@ chromaflow version
 ## Testing
 
 ```bash
-PYTHONPATH= .venv/bin/python -m pytest -q     # backend suite (101 tests)
-(cd frontend && npm run build)                # typecheck + production bundle
+PYTHONPATH= .venv/bin/python -m pytest -q     # backend suite
+.venv/bin/ruff check chromaflow tests          # lint
+(cd frontend && npm run build)                 # typecheck + production bundle
+PYTHONPATH= .venv/bin/python -m chromaflow benchmark  # 10k-sample render benchmark
 ```
+
+CI (`.github/workflows/ci.yml`) runs the backend suite on Python 3.11 and 3.13, Ruff lint, and the frontend typecheck/build.
+
+## Deployment
+
+- **Systemd**: see [deploy/chromaflow.service](deploy/chromaflow.service) (hardened unit, runs as a dedicated user; enable a LAN bind/token only when needed).
+- **Docker / Compose**: `Dockerfile` builds the frontend and runs the package; `docker-compose.yml` uses host networking for mDNS discovery and multicast, with `/data` volume and `CHROMAFLOW_API_TOKEN` required for the `0.0.0.0` bind.
+- **Remote access**: set a strong token (Automation → Backup & config, or `chromaflow serve --host 0.0.0.0 --api-token ...`, or `CHROMAFLOW_API_TOKEN`). The UI prompts for the token on 401 and sends it on REST/WebSocket requests.
+- See [docs/USAGE.md](docs/USAGE.md) for multi-room setup, calibration workflow, MQTT topics and benchmark results in [docs/PERFORMANCE.md](docs/PERFORMANCE.md).
 
 Coverage includes DDP/sACN wire formats and termination, geometry templates, effect determinism and transforms, compositor rules/coordinate modes/device encoding, engine rate limiting/tests/playlists/schedules/transitions/blackout, LedFx import/audit, and the REST API (validation, conflicts, previews, engine control, MQTT settings, export/import/backup).
 
@@ -87,21 +99,23 @@ Rendering is linear-light RGB from effect sampling through compositing and maste
 
 ## LedFx import notes
 
-LedFx config formats evolve and its documentation was unreachable from the build environment; the importer is deliberately conservative and reports unsupported fields instead of guessing. Supported for import: `ddp`, `wled` (treated as DDP, requiring the receiver to be in DDP mode), and `e131`/`e1_31`. Everything else (including virtuals and audio-reactive effects) is reported as unsupported and untouched. Validate against your actual LedFx `config.json` before `--apply`; a dry run prints the audit.
+LedFx config formats evolve. The importer accepts a LedFx config path or a live LedFx 2.x URL, pulls `/api/config` read-only, and reports unsupported fields instead of guessing. Supported for import: `ddp`, `wled` (treated as DDP, requiring the receiver to be in DDP mode), and `e131`/`e1_31`. DDP endpoints dedupe by `destination_id`, sACN endpoints dedupe by `(host, port, multicast, universe)`, and every imported device is created output-disabled. LedFx 2.x dummy/virtual-only layer devices are reported as unsupported and skipped; specialized channels (such as motor/laser virtuals) are reported separately and kept out of ordinary colour effects. Validate the audit before `--apply`; everything is applied locally and nothing is sent to or changed in LedFx.
 
 ## Project status
 
-Core software is implemented and software-verified (tests, frontend build, headless browser passes over the UI including the 3D Spaces editor).
+Core software is implemented and software-verified: backend test suite (106 tests), Ruff lint, frontend typecheck/build, and headless-browser passes over every view including the 3D Spaces editor (multiple rooms, polygon footprint, multi-select, duplicate fixture+placement, undo/redo, and the device setup wizard). The render benchmark meets the 30 FPS budget at 10,000 samples across 10 devices in 4 rooms — see [docs/PERFORMANCE.md](docs/PERFORMANCE.md).
 
 Real hardware data has been pulled read-only from a live LedFx 2.2.1 instance and imported (24 devices, 27 fixtures; all output-disabled) — see [docs/LEDFX_AUDIT.md](docs/LEDFX_AUDIT.md). Imported WLEDs are treated as DDP targets; dummy devices are reported unsupported and Spooboola motor/laser channels are excluded from colour rendering.
 
-**Not yet validated on physical hardware**: generated DDP and E1.31 frames have been checked against codec tests and loopback UDP only — not yet sent to real WLED or sACN receivers. Spooboola firmware channel layout still needs verification, and real LedFx configs (now audited) may expose device types outside the supported set. See [docs/IMPLEMENTATION_PLAN.md](docs/IMPLEMENTATION_PLAN.md) for the roadmap and open validation items.
+**Not yet validated on physical hardware**: generated DDP and E1.31 frames have been checked against codec tests and loopback UDP only — not yet sent to real WLED or sACN receivers. Spooboola firmware channel layout still needs verification, and live LedFx virtuals show specialized channels that need per-device validation before enabling output. See [docs/IMPLEMENTATION_PLAN.md](docs/IMPLEMENTATION_PLAN.md) for the roadmap and open validation items.
 
 ## Documentation
 
 - [Product and technical specification](docs/SPECIFICATION.md)
 - [Implementation roadmap and acceptance criteria](docs/IMPLEMENTATION_PLAN.md)
 - [Usage guide](docs/USAGE.md)
+- [LedFx hardware inventory audit](docs/LEDFX_AUDIT.md)
+- [Benchmark results](docs/PERFORMANCE.md)
 
 ## License
 

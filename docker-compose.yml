@@ -1,0 +1,22 @@
+services:
+  chromaflow:
+    build: .
+    image: chromaflow:local
+    container_name: chromaflow
+    restart: unless-stopped
+    # Host networking is required for mDNS discovery and best-effort sACN
+    # multicast on Linux; DDP/sACN unicast also works on a normal bridge with
+    # host.docker.internal / LAN routing.
+    network_mode: host
+    environment:
+      CHROMAFLOW_DATA_DIR: /data
+      # Host mode binds 0.0.0.0 in the example command, so a token is required.
+      # Set it in your shell or an .env file (never commit it):
+      #   docker compose --env-file .env up -d --build
+      CHROMAFLOW_API_TOKEN: ${CHROMAFLOW_API_TOKEN:-}
+    volumes:
+      - chromaflow-data:/data
+    command: ["chromaflow", "serve", "--host", "0.0.0.0", "--port", "8090", "--data-dir", "/data"]
+
+volumes:
+  chromaflow-data:

@@ -1,0 +1,35 @@
+# Example systemd unit for a dedicated ChromaFlow install.
+# Install:
+#   sudo useradd --system --home /var/lib/chromaflow --shell /usr/sbin/nologin chromaflow
+#   sudo mkdir -p /opt/chromaflow /var/lib/chromaflow
+#   # copy/sync this repository into /opt/chromaflow, build frontend, create .venv
+#   sudo systemctl daemon-reload && sudo systemctl enable --now chromaflow
+[Unit]
+Description=ChromaFlow spatial lighting engine
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=chromaflow
+Group=chromaflow
+WorkingDirectory=/opt/chromaflow
+Environment=CHROMAFLOW_DATA_DIR=/var/lib/chromaflow
+# For remote access, bind an explicit LAN interface and set a strong token
+# (also visible to the service environment):
+# Environment=CHROMAFLOW_API_TOKEN=replace-with-a-long-random-token
+# ExecStart=/opt/chromaflow/.venv/bin/chromaflow serve --host 0.0.0.0 --port 8090 --data-dir /var/lib/chromaflow
+ExecStart=/opt/chromaflow/.venv/bin/chromaflow serve --host 127.0.0.1 --port 8090 --data-dir /var/lib/chromaflow
+Restart=on-failure
+RestartSec=2
+# Hardening that still allows UDP output and the local GUI:
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=full
+ProtectHome=true
+ReadWritePaths=/var/lib/chromaflow
+AmbientCapabilities=
+CapabilityBoundingSet=
+
+[Install]
+WantedBy=multi-user.target

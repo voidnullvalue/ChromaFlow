@@ -10,6 +10,9 @@ Topics (prefix configurable, default ``chromaflow``):
   {prefix}/pause/set             "on"/"off"
   {prefix}/blackout/set          "on"/"off"
   {prefix}/release/set           any payload releases all outputs
+  {prefix}/effect/param/set      JSON {"assignment":0,"layer":0,"param":"speed","value":0.5};
+                                 {"value":null} clears that override; "clear" clears all
+  {prefix}/effect/param/clear    any payload clears all live parameter overrides
 
 The bridge only subscribes to command topics and only publishes on state
 topics, so state is never fed back into commands. Command handlers are
@@ -133,6 +136,8 @@ class MqttBridge:
                 (f"{prefix}/pause/set", 1),
                 (f"{prefix}/blackout/set", 1),
                 (f"{prefix}/release/set", 1),
+                (f"{prefix}/effect/param/set", 1),
+                (f"{prefix}/effect/param/clear", 1),
             ])
             self._last_fingerprint = None
             self.last_publish_at = 0.0
@@ -157,6 +162,8 @@ class MqttBridge:
                 "pause/set": lambda p: self.engine.pause() if p.lower() in ("on", "1", "true") else self.engine.resume(),
                 "blackout/set": lambda p: self.engine.set_blackout(p.lower() in ("on", "1", "true")),
                 "release/set": lambda p: self.engine.release_all(),
+                "effect/param/set": self._cmd_effect_param,
+                "effect/param/clear": lambda p: self.engine.clear_effect_overrides(),
             }.get(suffix)
             if handler is None:
                 return
@@ -206,6 +213,34 @@ class MqttBridge:
         if not 0.0 <= pct <= 100.0:
             raise ValueError("brightness must be 0..100")
         self.store.set_settings({"master_brightness": round(pct / 100.0, 4)})
+
+    def _cmd_effect_param(self, payload: str) -> None:
+        if payload.strip().lower() == "clear":
+            self.engine.clear_effect_overrides()
+            return
+        try:
+            data = json.loads(payload)
+        except Exception as exc:  # noqa: BLE001
+            raise ValueError("effect/param/set expects JSON with assignment, layer, param, value") from exc
+        if not isinstance(data, dict) or "param" not in data:
+            raise ValueError("effect/param/set expects JSON with assignment, layer, param, value")
+        assignment = int(data.get("assignment", data.get("assignment_index", 0)))
+        layer = int(data.get("layer", 0))
+        param = str(data["param"])
+        value = data.get("value")
+        if value is None:
+            with self.engine.lock:
+                bucket = self.engine.live_param_overrides.get(assignment)
+                if bucket:
+                    layer_bucket = bucket.get(str(layer))
+                    if layer_bucket:
+                        layer_bucket.pop(param, None)
+                        if not layer_bucket:
+                            bucket.pop(str(layer), None)
+                    if not bucket:
+                        self.engine.live_param_overrides.pop(assignment, None)
+            return
+        self.engine.set_effect_param(assignment, layer, param, value)
 
     # ------------------------------------------------------------------ publishing
 

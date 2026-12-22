@@ -1,12 +1,10 @@
 from __future__ import annotations
 
 import json
-import socket
 
 import pytest
 from fastapi.testclient import TestClient
 
-from chromaflow import effects as fx
 from chromaflow.api import create_app
 from chromaflow.engine import Engine
 from chromaflow.storage import Store

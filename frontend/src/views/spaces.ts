@@ -40,7 +40,9 @@ function openSpaceModal(existing?: any, onSaved?: (space: any) => void): void {
   const isEdit = !!existing;
   const draft: any = existing
     ? clone(existing)
-    : { name: "", width: 5.0, height: 3.0, depth: 4.0, origin: [0, 0, 0], yaw: 0, grid_size: 0.25, snap: true };
+    : { name: "", width: 5.0, height: 3.0, depth: 4.0, origin: [0, 0, 0], yaw: 0, grid_size: 0.25, snap: true, shape: "box", footprint: [] };
+  draft.shape = draft.shape || "box";
+  draft.footprint = Array.isArray(draft.footprint) ? draft.footprint : [];
   const err = h("div");
   const originInputs = [0, 1, 2].map((i) =>
     numberInput(draft.origin?.[i] ?? 0, { step: 0.1, onInput: (v) => {
@@ -48,6 +50,39 @@ function openSpaceModal(existing?: any, onSaved?: (space: any) => void): void {
       draft.origin[i] = v;
     } }),
   );
+  const fpText = h("textarea", { class: "input textarea mono", rows: 3 });
+  const defaultFootprint = () => [[0, 0], [Number(draft.width) || 5, 0], [Number(draft.width) || 5, Number(draft.depth) || 4], [0, Number(draft.depth) || 4]];
+  fpText.value = JSON.stringify(draft.footprint.length ? draft.footprint : []);
+  fpText.placeholder = JSON.stringify(defaultFootprint());
+  fpText.addEventListener("input", () => {
+    try {
+      const val = JSON.parse(fpText.value || "[]");
+      if (!Array.isArray(val)) throw new Error("footprint must be a list");
+      draft.footprint = val;
+      fpText.classList.remove("invalid");
+    } catch {
+      fpText.classList.add("invalid");
+    }
+  });
+  const fpWrap = h(
+    "div",
+    { class: "field span-2" },
+    h("span", { class: "field-label", text: "Room footprint polygon — local [x, z] vertices (m)" }),
+    fpText,
+    h("span", { class: "field-hint", text: "Custom room shape: at least 3 vertices inside the width/depth bounding box, ordered around the perimeter. Leave empty for the full rectangle; the height extrudes this footprint into a room volume." }),
+  );
+  const shapeSel = selectEl([
+    { value: "box", label: "Rectangular box" },
+    { value: "polygon", label: "Custom polygon footprint" },
+  ], draft.shape, (v) => {
+    draft.shape = v;
+    if (v === "polygon" && draft.footprint.length === 0) {
+      draft.footprint = defaultFootprint();
+      fpText.value = JSON.stringify(draft.footprint);
+    }
+    fpWrap.style.display = draft.shape === "polygon" ? "" : "none";
+  });
+  fpWrap.style.display = draft.shape === "polygon" ? "" : "none";
   const body = h(
     "div",
     { class: "stack" },
@@ -57,20 +92,26 @@ function openSpaceModal(existing?: any, onSaved?: (space: any) => void): void {
       labeled("Height Y (m)", numberInput(draft.height, { min: 0.1, max: 500, step: 0.1, onInput: (v) => (draft.height = v) })),
       labeled("Depth Z (m)", numberInput(draft.depth, { min: 0.1, max: 500, step: 0.1, onInput: (v) => (draft.depth = v) })),
       labeled("Yaw (deg, around +Y)", numberInput(draft.yaw, { step: 5, onInput: (v) => (draft.yaw = v) })),
-      labeled("World origin X / Y / Z (m)", h("div", { class: "vec3-row" }, originInputs), "Room origin in the installation’s world frame.", "span-2"),
+      labeled("World origin X / Y / Z (m)", h("div", { class: "vec3-row" }, originInputs), "Room origin in the installation’s world frame. Multiple rooms share this world coordinate system.", "span-2"),
+      labeled("Room geometry", shapeSel, "Rectangular rooms use width × depth. Polygon footprints allow L-shaped/irregular rooms within the bounding box.", "span-2"),
+      fpWrap,
       labeled("Grid size (m)", numberInput(draft.grid_size, { min: 0.01, max: 10, step: 0.05, onInput: (v) => (draft.grid_size = v) })),
       labeled("Snap to grid", checkbox(!!draft.snap, (v) => (draft.snap = v), "Gizmo and drag snapping")),
     ),
-    h("p", { class: "muted small", text: "Approximate dimensions are sufficient. Coordinates are right-handed meters: +X right, +Y up, +Z front to back." }),
+    h("p", { class: "muted small", text: "Approximate dimensions are sufficient. Coordinates are right-handed meters: +X right, +Y up, +Z front to back. Each room has its own origin and yaw in the shared world frame; create multiple rooms for multi-room installations." }),
     err,
   );
   const submit = async () => {
     try {
       mount(err);
       if (!draft.name.trim()) throw new Error("Space name is required");
+      if (draft.shape === "polygon" && (!Array.isArray(draft.footprint) || draft.footprint.length < 3)) {
+        throw new Error("A polygon room needs at least 3 footprint vertices [x, z]");
+      }
+      const outDraft = { ...draft, footprint: draft.shape === "polygon" ? draft.footprint : [] };
       let saved: any;
-      if (isEdit) saved = await api(`/spaces/${draft.id}`, { method: "PUT", body: { ...draft, id: draft.id } });
-      else saved = await api("/spaces", { body: { ...draft } });
+      if (isEdit) saved = await api(`/spaces/${draft.id}`, { method: "PUT", body: { ...outDraft, id: draft.id } });
+      else saved = await api("/spaces", { body: { ...outDraft } });
       await store.refreshKind("spaces");
       toast(isEdit ? "Space updated" : "Space created", "success");
       m.close();
@@ -144,6 +185,11 @@ export function renderSpaces(root: HTMLElement): () => void {
   let disposed = false;
   let currentSpaceId: string | null = null;
   let selectedPlacementId: string | null = null;
+  let selectedIds: string[] = [];
+  let undoStack: any[] = [];
+  let redoStack: any[] = [];
+  let historyBusy = false;
+  let showAllRooms = true;
   let previewEffectId: string = "";
   let previewGroupId = "__all__";
   let previewMode: "effect" | "active" = "effect";
@@ -167,6 +213,326 @@ export function renderSpaces(root: HTMLElement): () => void {
   const hint = h("div", { class: "space-hint muted small" });
   const previewStatus = h("div", { class: "space-preview-status muted small mono" });
   const propsTitle = h("div", { class: "panel-title", text: "Placement properties" });
+  const historyInfo = { canUndo: false, canRedo: false };
+  void historyInfo;
+
+  function snapshotPlacements(): { placements: any[]; fixtures: any[] } {
+    return {
+      placements: clone(store.entities.placements || []),
+      fixtures: clone(store.entities.fixtures || []),
+    };
+  }
+
+  function recordHistory(): void {
+    undoStack.push(snapshotPlacements());
+    if (undoStack.length > 60) undoStack.shift();
+    redoStack = [];
+    renderToolbar();
+  }
+
+  async function applyPlacementSnapshot(snap: { placements?: any[]; fixtures?: any[] } | any[]): Promise<void> {
+    // Backward-compatible with array snapshots (placements only).
+    const snapPlacements: any[] = Array.isArray(snap) ? snap : (snap.placements || []);
+    const snapFixtures: any[] | null = Array.isArray(snap) ? null : (snap.fixtures ?? null);
+    // Restore fixtures first (new fixtures must exist before placements reference them).
+    if (snapFixtures) {
+      const savedFixtureIds = new Set(snapFixtures.map((f) => f.id));
+      const curFixtures = new Map((store.entities.fixtures || []).map((f: any) => [f.id, f]));
+      for (const f of snapFixtures) {
+        const cur = curFixtures.get(f.id);
+        if (!cur || JSON.stringify(cur) !== JSON.stringify(f)) {
+          await api(`/fixtures/${f.id}`, { method: "PUT", body: { ...f, id: f.id } });
+        }
+      }
+      // Placements saved/updated next, then remove now-unreferenced fixtures.
+      const curPlacements = new Map((store.entities.placements || []).map((p: any) => [p.id, p]));
+      for (const p of snapPlacements) {
+        const cur = curPlacements.get(p.id);
+        if (!cur || JSON.stringify(cur) !== JSON.stringify(p)) {
+          await api(`/placements/${p.id}`, { method: "PUT", body: { ...p, id: p.id } });
+        }
+      }
+      const savedPlacementIds = new Set(snapPlacements.map((p) => p.id));
+      for (const cur of store.entities.placements || []) {
+        if (!savedPlacementIds.has(cur.id)) await api(`/placements/${cur.id}`, { method: "DELETE" });
+      }
+      for (const cur of store.entities.fixtures || []) {
+        if (!savedFixtureIds.has(cur.id)) await api(`/fixtures/${cur.id}`, { method: "DELETE" });
+      }
+      await store.refreshKind("fixtures");
+      await store.refreshKind("placements");
+    } else {
+      const savedIds = new Set(snapPlacements.map((p) => p.id));
+      const curPlacements = new Map((store.entities.placements || []).map((p: any) => [p.id, p]));
+      for (const p of snapPlacements) {
+        const cur = curPlacements.get(p.id);
+        if (!cur || JSON.stringify(cur) !== JSON.stringify(p)) {
+          await api(`/placements/${p.id}`, { method: "PUT", body: { ...p, id: p.id } });
+        }
+      }
+      for (const cur of store.entities.placements || []) {
+        if (!savedIds.has(cur.id)) {
+          await api(`/placements/${cur.id}`, { method: "DELETE" });
+        }
+      }
+      await store.refreshKind("placements");
+    }
+    selectedIds = selectedIds.filter((id) => snapPlacements.some((p) => p.id === id));
+    selectedPlacementId = selectedIds.length ? selectedIds[selectedIds.length - 1] : null;
+    await loadGeometry(true);
+    renderSide();
+    renderProps();
+    renderToolbar();
+  }
+
+  async function undo(): Promise<void> {
+    if (historyBusy || undoStack.length === 0) return;
+    historyBusy = true;
+    try {
+      const target = undoStack.pop()!;
+      redoStack.push(snapshotPlacements());
+      await applyPlacementSnapshot(target);
+      toast("Undone", "info", 1100);
+    } catch (e) {
+      toast(errorMessage(e), "error");
+    } finally {
+      historyBusy = false;
+    }
+  }
+
+  async function redo(): Promise<void> {
+    if (historyBusy || redoStack.length === 0) return;
+    historyBusy = true;
+    try {
+      const target = redoStack.pop()!;
+      undoStack.push(snapshotPlacements());
+      await applyPlacementSnapshot(target);
+      toast("Redone", "info", 1100);
+    } catch (e) {
+      toast(errorMessage(e), "error");
+    } finally {
+      historyBusy = false;
+    }
+  }
+
+  function selectPlacement(pid: string | null, additive = false): void {
+    if (!pid) {
+      if (!additive) {
+        selectedIds = [];
+        selectedPlacementId = null;
+      }
+    } else if (additive) {
+      if (selectedIds.includes(pid)) {
+        selectedIds = selectedIds.filter((id) => id !== pid);
+        selectedPlacementId = selectedIds.length ? selectedIds[selectedIds.length - 1] : null;
+      } else {
+        selectedIds = [...selectedIds, pid];
+        selectedPlacementId = pid;
+      }
+    } else {
+      if (selectedIds.length === 1 && selectedIds[0] === pid) {
+        renderProps();
+        return;
+      }
+      selectedIds = [pid];
+      selectedPlacementId = pid;
+    }
+    view?.setSelection(selectedIds);
+    renderSide();
+    renderProps();
+  }
+
+  function selectMany(ids: string[]): void {
+    selectedIds = [...new Set(ids)];
+    selectedPlacementId = selectedIds.length ? selectedIds[selectedIds.length - 1] : null;
+    view?.setSelection(selectedIds);
+    renderSide();
+    renderProps();
+    renderToolbar();
+  }
+
+  function scaleGeometry(g: any, scale: number[]): boolean {
+    const [sx, sy, sz] = scale;
+    const clampMin = (v: number) => Math.max(0.01, v);
+    if (!g) return false;
+    if (g.type === "strip") { g.length = Math.max(0.01, Number(g.length || 1) * sx); return true; }
+    if (g.type === "matrix") {
+      g.width = clampMin(Number(g.width || 1) * sx);
+      g.height = clampMin(Number(g.height || 1) * sy);
+      return true;
+    }
+    if (g.type === "ring" || g.type === "sphere") {
+      g.radius = clampMin(Number(g.radius || 0.5) * ((sx + sy + sz) / 3));
+      return true;
+    }
+    if (g.type === "polyline" && Array.isArray(g.points)) {
+      g.points = g.points.map((p: number[]) => [p[0] * sx, p[1] * sy, p[2] * sz]);
+      return true;
+    }
+    if (g.type === "points" && Array.isArray(g.points)) {
+      g.points = g.points.map((p: number[]) => [p[0] * sx, p[1] * sy, p[2] * sz]);
+      return true;
+    }
+    return false;
+  }
+
+  async function applyTransformUpdates(updates: Array<{ placementId: string; kind: TransformKind; data: any }>): Promise<void> {
+    if (!updates.length) return;
+    const before = snapshotPlacements();
+    const attempted: any[] = [];
+    try {
+      let scaledAny = false;
+      for (const u of updates) {
+        const placement = store.byId("placements", u.placementId);
+        if (!placement) continue;
+        const payload = clone(placement);
+        if (u.kind === "translate" && u.data.position) {
+          payload.position = u.data.position;
+        } else if (u.kind === "rotate") {
+          if (u.data.rotation) payload.rotation = u.data.rotation;
+          if (u.data.position) payload.position = u.data.position;
+        } else if (u.kind === "scale" && u.data.scale) {
+          if (!scaleGeometry(payload.geometry, u.data.scale)) continue;
+          scaledAny = true;
+        } else {
+          continue;
+        }
+        attempted.push({ id: u.placementId, payload });
+      }
+      if (!attempted.length) {
+        if (updates.some((u) => u.kind === "scale")) {
+          toast("This geometry type has no scale parameters", "info", 1800);
+          await loadGeometry(true);
+        }
+        return;
+      }
+      for (const item of attempted) {
+        await api(`/placements/${item.id}`, { method: "PUT", body: { ...item.payload, id: item.id } });
+      }
+      undoStack.push(before);
+      if (undoStack.length > 60) undoStack.shift();
+      redoStack = [];
+      await store.refreshKind("placements");
+      await loadGeometry(true);
+      renderProps();
+      renderToolbar();
+      const kind = updates[0].kind;
+      const verb = kind === "translate" ? "Moved" : kind === "rotate" ? "Rotated" : "Scaled";
+      toast(attempted.length > 1 ? `${verb} ${attempted.length} fixtures` : `${verb} ${store.byId("fixtures", attempted[0].payload.fixture_id)?.name || ""}`, "success", 1300);
+      void scaledAny;
+    } catch (e) {
+      toast(errorMessage(e), "error");
+      await loadGeometry(true);
+    }
+  }
+
+  function findFreePatch(device: any, need: number): number | null {
+    if (!device) return null;
+    const total = Number(device.pixel_count) || 0;
+    const used: Array<[number, number]> = [];
+    for (const f of store.entities.fixtures.filter((x: any) => x.device_id === device.id)) {
+      used.push([Number(f.start_pixel) || 0, (Number(f.start_pixel) || 0) + (Number(f.pixel_count) || 0)]);
+    }
+    used.sort((a, b) => a[0] - b[0]);
+    let cursor = 0;
+    for (const [s, e] of used) {
+      if (s - cursor >= need) return cursor;
+      cursor = Math.max(cursor, e);
+    }
+    if (total - cursor >= need) return cursor;
+    return null;
+  }
+
+  async function duplicateSelected(): Promise<void> {
+    if (!selectedIds.length) return;
+    const before = snapshotPlacements();
+    const createdPlacements: any[] = [];
+    const createdFixtureIds: string[] = [];
+    try {
+      let skippedNoSpace = 0;
+      for (const id of selectedIds) {
+        const pl = store.byId("placements", id);
+        if (!pl) continue;
+        const fix = store.byId("fixtures", pl.fixture_id);
+        if (!fix) continue;
+        const dev = store.byId("devices", fix.device_id);
+        const need = Number(fix.pixel_count) || 1;
+        // A placement is tied to one fixture; duplicate the logical fixture too,
+        // patching it into the first free pixel range on the same device.
+        const freeStart = findFreePatch(dev, need);
+        if (freeStart === null) {
+          skippedNoSpace++;
+          continue;
+        }
+        const newFixBody = clone(fix);
+        delete newFixBody.id;
+        newFixBody.name = `${fix.name} copy`;
+        newFixBody.start_pixel = freeStart;
+        const newFix = await api("/fixtures", { body: newFixBody });
+        createdFixtureIds.push(newFix.id);
+        const newPlBody = clone(pl);
+        delete newPlBody.id;
+        newPlBody.fixture_id = newFix.id;
+        newPlBody.position = [Number(pl.position?.[0] || 0) + 0.25, Number(pl.position?.[1] || 0), Number(pl.position?.[2] || 0)];
+        const saved = await api("/placements", { body: newPlBody });
+        createdPlacements.push(saved);
+      }
+      if (!createdPlacements.length) {
+        if (skippedNoSpace) toast("No free patch space on the device(s) to duplicate these fixtures", "info", 2800);
+        return;
+      }
+      undoStack.push(before);
+      if (undoStack.length > 60) undoStack.shift();
+      redoStack = [];
+      await store.refreshKind("fixtures");
+      await store.refreshKind("placements");
+      await loadGeometry(true);
+      selectMany(createdPlacements.map((p) => p.id));
+      const extra = skippedNoSpace ? ` (${skippedNoSpace} skipped: no free patch space)` : "";
+      toast(createdPlacements.length > 1 ? `Duplicated ${createdPlacements.length} fixtures + placements${extra}` : `Placement and fixture duplicated${extra}`, "success", 1800);
+    } catch (e) {
+      // Best-effort rollback of partially created fixtures/placements.
+      for (const p of createdPlacements) {
+        try { await api(`/placements/${p.id}`, { method: "DELETE" }); } catch { /* ignore */ }
+      }
+      for (const fid of createdFixtureIds) {
+        try { await api(`/fixtures/${fid}`, { method: "DELETE" }); } catch { /* ignore */ }
+      }
+      toast(errorMessage(e), "error");
+    }
+  }
+
+  async function deleteSelected(): Promise<void> {
+    if (!selectedIds.length) return;
+    const names = selectedIds.map((id) => store.byId("fixtures", store.byId("placements", id)?.fixture_id)?.name || "fixture");
+    if (!(await confirmDialog("Remove placements?", `Remove ${names.length > 1 ? `${names.length} placements` : names[0]} from this space? Fixtures stay configured but unplaced.`, "Remove", true))) return;
+    const before = snapshotPlacements();
+    try {
+      for (const id of selectedIds) {
+        await api(`/placements/${id}`, { method: "DELETE" });
+      }
+      undoStack.push(before);
+      if (undoStack.length > 60) undoStack.shift();
+      redoStack = [];
+      await store.refreshKind("placements");
+      selectedIds = [];
+      selectedPlacementId = null;
+      await loadGeometry(true);
+      view?.setSelection([]);
+      renderSide();
+      renderProps();
+      renderToolbar();
+      toast("Placement(s) removed", "success", 1400);
+    } catch (e) {
+      toast(errorMessage(e), "error");
+    }
+  }
+
+  function activeDeviceForPlacement(pid: string): any {
+    const pl = store.byId("placements", pid);
+    const fix = pl ? store.byId("fixtures", pl.fixture_id) : null;
+    return fix ? store.byId("devices", fix.device_id) : null;
+  }
 
   const layout = h(
     "div",
@@ -174,65 +540,42 @@ export function renderSpaces(root: HTMLElement): () => void {
     sectionHead(
       "Spaces & spatial mapping",
       "Approximate rooms in meters. Effects sample real world coordinates, so waves roll ceiling → floor or across rooms regardless of wiring.",
-      h("div", { class: "row gap wrap" }, btn("New space", { icon: "plus", variant: "primary", onClick: () => openSpaceModal(undefined, (s) => { currentSpaceId = s.id; selectedPlacementId = null; reloadAll(); }) })),
+      h("div",      { class: "row gap wrap" }, btn("New space", { icon: "plus", variant: "primary", onClick: () => openSpaceModal(undefined, (s) => { currentSpaceId = s.id; selectedIds = []; selectedPlacementId = null; reloadAll(); }) })),
     ),
     h(
       "div",
       { class: "spaces-layout" },
       h("aside", { class: "space-side card" }, sideBox),
-      h("section", { class: "space-center-card card" }, viewport, toolbar, previewBar, hint, previewStatus),
+      h("section", { class: "space-center-card card" }, viewport, h("div", { class: "space-top-stack" }, toolbar, previewBar), hint, previewStatus),
       h("aside", { class: "space-props card" }, propsTitle, propsBox),
     ),
   );
   mount(root, layout);
 
+  function switchSpace(sid: string): void {
+    if (!sid || sid === currentSpaceId) return;
+    currentSpaceId = sid;
+    selectedIds = [];
+    selectedPlacementId = null;
+    propDraft = null;
+    previewT = 0;
+    view?.setSelection([]);
+    renderSide();
+    renderProps();
+    renderToolbar();
+    loadGeometry();
+  }
+
   const viewCallbacks = {
-    onSelect: (pid: string | null) => {
-      if (pid === selectedPlacementId) return;
-      selectedPlacementId = pid;
-      view?.setSelected(pid);
-      renderProps();
-      renderSide();
+    onSelect: (pid: string | null, additive?: boolean) => {
+      selectPlacement(pid, !!additive);
     },
+    onSelectSpace: (sid: string) => switchSpace(sid),
     onTransform: async (pid: string, kind: TransformKind, data: any) => {
-      const placement = store.byId("placements", pid);
-      if (!placement) return;
-      const payload = clone(placement);
-      let note = "";
-      if (kind === "translate" && data.position) {
-        payload.position = data.position;
-        note = "Moved";
-      } else if (kind === "rotate" && data.rotation) {
-        payload.rotation = data.rotation;
-        note = "Rotated";
-      } else if (kind === "scale" && data.scale) {
-        const [sx, sy, sz] = data.scale;
-        const g = payload.geometry || (payload.geometry = { type: "strip", length: 1 });
-        const clampMin = (v: number) => Math.max(0.01, v);
-        if (g.type === "strip") g.length = Math.max(0.01, Number(g.length || 1) * sx);
-        else if (g.type === "matrix") {
-          g.width = clampMin(Number(g.width || 1) * sx);
-          g.height = clampMin(Number(g.height || 1) * sy);
-        } else if (g.type === "ring" || g.type === "sphere") g.radius = clampMin(Number(g.radius || 0.5) * ((sx + sy + sz) / 3));
-        else if (g.type === "polyline" && Array.isArray(g.points)) g.points = g.points.map((p: number[]) => [p[0] * sx, p[1] * sy, p[2] * sz]);
-        else if (g.type === "points" && Array.isArray(g.points)) g.points = g.points.map((p: number[]) => [p[0] * sx, p[1] * sy, p[2] * sz]);
-        else {
-          toast("This geometry type has no scale parameters", "info", 1800);
-          await loadGeometry(true);
-          return;
-        }
-        note = "Scaled";
-      }
-      try {
-        await api(`/placements/${pid}`, { method: "PUT", body: { ...payload, id: pid } });
-        await store.refreshKind("placements");
-        await loadGeometry(true);
-        renderProps(); // refresh draft from saved
-        toast(`${note} ${store.byId("fixtures", payload.fixture_id)?.name || ""}`, "success", 1300);
-      } catch (e) {
-        toast(errorMessage(e), "error");
-        await loadGeometry(true);
-      }
+      await applyTransformUpdates([{ placementId: pid, kind, data }]);
+    },
+    onTransformMany: async (updates: Array<{ placementId: string; kind: TransformKind; data: any }>) => {
+      await applyTransformUpdates(updates);
     },
   };
 
@@ -266,6 +609,7 @@ export function renderSpaces(root: HTMLElement): () => void {
     }
     if (!currentSpaceId || !spaces.some((s: any) => s.id === currentSpaceId)) {
       currentSpaceId = spaces[0].id;
+      selectedIds = [];
       selectedPlacementId = null;
     }
     return true;
@@ -285,17 +629,10 @@ export function renderSpaces(root: HTMLElement): () => void {
             h(
               "button",
               { class: "space-pick", onClick: () => {
-                currentSpaceId = s.id;
-                selectedPlacementId = null;
-                propDraft = null;
-                previewT = 0;
-                view?.setSelected(null);
-                renderSide();
-                renderProps();
-                loadGeometry();
+                switchSpace(s.id);
               } },
               icon("spaces", 16),
-              h("span", { class: "space-pick-main" }, h("span", { class: "chip-primary", text: s.name }), h("span", { class: "muted small mono", text: `${s.width} × ${s.height} × ${s.depth} m` })),
+              h("span", { class: "space-pick-main" },              h("span", { class: "chip-primary", text: s.name }), h("span", { class: "muted small mono", text: `${s.width} × ${s.height} × ${s.depth} m${s.shape === "polygon" ? " · polygon" : ""}` })),
             ),
             h("div", { class: "row gap-sm" },
               iconBtn("edit", "Edit space", () => openSpaceModal(s, () => { reloadAll(); })),
@@ -304,6 +641,7 @@ export function renderSpaces(root: HTMLElement): () => void {
                 try {
                   await api(`/spaces/${s.id}`, { method: "DELETE" });
                   await store.refreshKind("spaces");
+                  selectedIds = [];
                   selectedPlacementId = null;
                   toast("Space deleted", "success");
                 } catch (e) {
@@ -335,8 +673,8 @@ export function renderSpaces(root: HTMLElement): () => void {
       sideBox.appendChild(
         h(
           "div",
-          { class: `placed-row ${pl.id === selectedPlacementId ? "active" : ""}` },
-          h("button", { class: "placed-pick", onClick: () => { selectedPlacementId = pl.id; view?.setSelected(pl.id); renderSide(); renderProps(); } },
+          { class: `placed-row ${selectedIds.includes(pl.id) ? "active" : ""}` },
+          h("button", { class: "placed-pick", onClick: (ev: MouseEvent) => { selectPlacement(pl.id, !!(ev.ctrlKey || ev.metaKey || ev.shiftKey)); } },
             h("span", { class: "fixture-dot", style: { background: color } }),
             h("span", { class: "placed-main" },
               h("span", { class: "chip-primary", text: fix?.name || pl.fixture_id }),
@@ -348,7 +686,10 @@ export function renderSpaces(root: HTMLElement): () => void {
             try {
               await api(`/placements/${pl.id}`, { method: "DELETE" });
               await store.refreshKind("placements");
-              if (selectedPlacementId === pl.id) { selectedPlacementId = null; view?.setSelected(null); }
+              selectedIds = selectedIds.filter((id) => id !== pl.id);
+              if (selectedPlacementId === pl.id) selectedPlacementId = selectedIds.length ? selectedIds[selectedIds.length - 1] : null;
+              view?.setSelection(selectedIds);
+              renderSide(); renderProps();
               toast("Placement removed", "success");
             } catch (e) {
               toast(errorMessage(e), "error");
@@ -399,13 +740,19 @@ export function renderSpaces(root: HTMLElement): () => void {
       };
     }
     try {
+      const before = snapshotPlacements();
       const saved = await api("/placements", { body: payload });
+      undoStack.push(before);
+      if (undoStack.length > 60) undoStack.shift();
+      redoStack = [];
       await store.refreshKind("placements");
+      selectedIds = [saved.id];
       selectedPlacementId = saved.id;
       await loadGeometry();
-      view?.setSelected(saved.id);
+      view?.setSelection(selectedIds);
       renderSide();
       renderProps();
+      renderToolbar();
       toast(`Placed ${fix.name}`, "success", 1800);
     } catch (e) {
       toast(errorMessage(e), "error");
@@ -416,7 +763,7 @@ export function renderSpaces(root: HTMLElement): () => void {
 
   async function loadGeometry(keepView = false): Promise<void> {
     if (!currentSpaceId) {
-      view?.setSelected(null);
+      view?.setSelection([]);
       return;
     }
     const seq = ++loadSeq;
@@ -428,11 +775,16 @@ export function renderSpaces(root: HTMLElement): () => void {
         const idx = fixtures.findIndex((f: any) => f.id === p.fixture_id);
         p.accent = FIXTURE_COLORS[Math.max(0, idx) % FIXTURE_COLORS.length];
       }
+      data.world_spaces = (data.world_spaces || []).map((ws: any) => {
+        if (ws.id === currentSpaceId) return { ...ws, current: true };
+        return ws;
+      });
       view?.setData(data);
-      if (selectedPlacementId && !data.placements.some((p: any) => p.placement_id === selectedPlacementId)) {
-        selectedPlacementId = null;
-      }
-      view?.setSelected(selectedPlacementId);
+      if (view && view.getShowAllRooms() !== showAllRooms) view.setShowAllRooms(showAllRooms);
+      const present = new Set((data.placements || []).map((p: any) => p.placement_id));
+      selectedIds = selectedIds.filter((id) => present.has(id));
+      selectedPlacementId = selectedIds.length ? selectedIds[selectedIds.length - 1] : null;
+      view?.setSelection(selectedIds);
       view?.setColors(lastPixels);
       if (!keepView) view?.setViewMode(view.getViewMode());
     } catch (e) {
@@ -444,7 +796,7 @@ export function renderSpaces(root: HTMLElement): () => void {
     if (!ensureSpace()) {
       renderSide();
       renderProps();
-      view?.setSelected(null);
+      view?.setSelection([]);
       return;
     }
     renderSide();
@@ -504,7 +856,23 @@ export function renderSpaces(root: HTMLElement): () => void {
         api(`/spaces/${sp.id}`, { method: "PUT", body: { ...sp, snap: v } }).then(() => store.refreshKind("spaces")).catch(() => {});
       }
     }, "Snap");
-    toolbar.appendChild(h("div", { class: "toolbar-row" }, viewGroup, gizmoGroup, snapCheck));
+    const roomsCheck = checkbox(showAllRooms, (v) => {
+      showAllRooms = v;
+      view?.setShowAllRooms(v);
+      renderToolbar();
+    }, "All rooms");
+    const historyBtns = h("div", { class: "segmented" },
+      h("button", { class: "seg-btn", title: "Undo (Ctrl+Z)", disabled: undoStack.length === 0 || historyBusy, onClick: () => undo() }, icon("rotate", 14), h("span", { text: "Undo" })),
+      h("button", { class: "seg-btn", title: "Redo (Ctrl+Shift+Z)", disabled: redoStack.length === 0 || historyBusy, onClick: () => redo() }, icon("refresh", 14), h("span", { text: "Redo" })),
+    );
+    const actions = h("div", { class: "row gap-sm wrap" },
+      btn("Frame", { icon: "maximize", small: true, variant: "ghost", title: "Frame selection or room (F)", onClick: () => view?.frameSelection() }),
+      btn("Duplicate", { icon: "copy", small: true, variant: "ghost", title: "Duplicate selected placement(s) (Ctrl+D)", disabled: selectedIds.length === 0, onClick: () => duplicateSelected() }),
+      btn("Delete", { icon: "trash", small: true, variant: "ghost", title: "Delete selected placement(s)", disabled: selectedIds.length === 0, onClick: () => deleteSelected() }),
+    );
+    toolbar.appendChild(h("div", { class: "toolbar-row wrap" }, viewGroup, gizmoGroup, snapCheck, roomsCheck));
+    toolbar.appendChild(h("div", { class: "toolbar-row wrap" }, historyBtns, actions));
+    void historyInfo;
   }
   let gizmoMode: "translate" | "rotate" | "scale" = "translate";
 
@@ -548,6 +916,38 @@ export function renderSpaces(root: HTMLElement): () => void {
 
   function renderProps() {
     mount(propsBox);
+    if (selectedIds.length > 1) {
+      const sel = selectedIds.map((id) => store.byId("placements", id)).filter(Boolean);
+      propsBox.appendChild(
+        h(
+          "div",
+          { class: "stack" },
+          h("div", { class: "prop-head" },
+            h("div", null,
+              h("div", { class: "chip-primary big", text: `${sel.length} placements selected` }),
+              h("div", { class: "muted small", text: "Ctrl/Cmd/Shift-click to add or remove; the last selected placement carries the gizmo. Drag to move all selected together." }),
+            ),
+          ),
+          h("div", { class: "member-editor" },
+            sel.map((pl) => {
+              const fix = store.byId("fixtures", pl.fixture_id);
+              return h("div", { class: "placed-row" },
+                h("span", { class: "placed-main" }, h("span", { class: "chip-primary", text: fix?.name || pl.fixture_id }), h("span", { class: "muted small", text: `(${Number(pl.position?.[0] || 0).toFixed(2)}, ${Number(pl.position?.[1] || 0).toFixed(2)}, ${Number(pl.position?.[2] || 0).toFixed(2)})` })),
+                iconBtn("target", "Focus this placement", () => { selectMany([pl.id]); view?.frameSelection(); }),
+              );
+            }),
+          ),
+          h("div", { class: "prop-actions" },
+            btn("Duplicate selected", { icon: "copy", variant: "soft", onClick: () => duplicateSelected() }),
+            btn("Frame selection", { icon: "maximize", variant: "ghost", onClick: () => view?.frameSelection() }),
+            h("span", { class: "grow" }),
+            btn("Remove selected", { icon: "trash", variant: "danger", small: true, onClick: () => deleteSelected() }),
+          ),
+          h("p", { class: "muted small", text: "Select a single placement to edit numeric position, rotation, geometry and coverage. Ctrl+Z / Ctrl+Shift+Z undo and redo placement edits." }),
+        ),
+      );
+      return;
+    }
     const pl = store.byId("placements", selectedPlacementId);
     if (!pl) {
       propDraft = null;
@@ -656,8 +1056,7 @@ export function renderSpaces(root: HTMLElement): () => void {
         mount(propErr);
         if (!propDraft.position.every((v: number) => Number.isFinite(v))) throw new Error("Position must be finite numbers");
         if (!propDraft.rotation.every((v: number) => Number.isFinite(v))) throw new Error("Rotation must be finite numbers");
-        const payload = { ...clone(pl), ...clone(propDraft), id: pl.id, fixture_id: pl.fixture_id, space_id: pl.space_id };
-        // re-clone cleanly from propDraft (keeps geometry edits and coverage)
+        const before = snapshotPlacements();
         const body = {
           id: pl.id,
           fixture_id: pl.fixture_id,
@@ -668,11 +1067,14 @@ export function renderSpaces(root: HTMLElement): () => void {
           coverage: propDraft.coverage || null,
           visible: propDraft.visible !== false,
         };
-        void payload;
         await api(`/placements/${pl.id}`, { method: "PUT", body });
+        undoStack.push(before);
+        if (undoStack.length > 60) undoStack.shift();
+        redoStack = [];
         await store.refreshKind("placements");
         await loadGeometry(true);
         renderProps();
+        renderToolbar();
         toast("Placement saved", "success", 1500);
       } catch (e) {
         mount(propErr, errorBox(e));
@@ -684,15 +1086,33 @@ export function renderSpaces(root: HTMLElement): () => void {
       btn("Apply changes", { icon: "check", variant: "primary", onClick: apply }),
       btn("Revert", { icon: "refresh", variant: "ghost", onClick: () => renderProps() }),
       h("span", { class: "grow" }),
+      btn("Identify", { icon: "target", variant: "soft", small: true, title: "Bounded white fill test on this fixture's device", onClick: async () => {
+        const devObj = dev || (fix ? store.byId("devices", fix.device_id) : null);
+        if (!devObj) { toast("Device not found", "error"); return; }
+        try {
+          store.engine = await api("/engine/test", { body: { device_id: devObj.id, mode: "pixel", pixel_index: fix?.start_pixel ?? 0, color: "#ffffff", duration_s: 2.0 } });
+          store.notifyEngine();
+          toast(`Identify sent to ${devObj.name} (2 s, pixel ${fix?.start_pixel ?? 0})`, "success");
+        } catch (e) {
+          toast(errorMessage(e), "error", 3200);
+        }
+      } }),
       btn("Remove", { icon: "trash", variant: "danger", small: true, onClick: async () => {
         if (!(await confirmDialog("Remove placement?", `Remove ${fix?.name || "fixture"} from the space?`, "Remove", true))) return;
+        const before = snapshotPlacements();
         try {
           await api(`/placements/${pl.id}`, { method: "DELETE" });
+          undoStack.push(before);
+          if (undoStack.length > 60) undoStack.shift();
+          redoStack = [];
           await store.refreshKind("placements");
+          selectedIds = [];
           selectedPlacementId = null;
-          view?.setSelected(null);
+          view?.setSelection([]);
+          await loadGeometry(true);
           renderSide();
           renderProps();
+          renderToolbar();
           toast("Placement removed", "success");
         } catch (e) {
           toast(errorMessage(e), "error");
@@ -783,10 +1203,37 @@ export function renderSpaces(root: HTMLElement): () => void {
   renderProps();
   loadGeometry();
   previewTick();
-  hint.textContent = "Drag gizmo to edit · click a fixture to select · enter in numeric fields then Apply · scroll to zoom · right-drag to pan";
+  hint.textContent = "Click to select · Ctrl/Cmd/Shift-click multi-select · drag gizmo · F frame · Ctrl+D duplicate · Ctrl+Z undo · Ctrl+Shift+Z redo · scroll zoom · right-drag pan";
+
+  const onKeyDown = (ev: KeyboardEvent) => {
+    if (disposed) return;
+    const t = ev.target as HTMLElement | null;
+    if (t && (t.tagName === "INPUT" || t.tagName === "TEXTAREA" || t.tagName === "SELECT" || t.isContentEditable)) return;
+    if (document.querySelector(".modal-backdrop, .modal-overlay, .modal")) return;
+    const mod = ev.ctrlKey || ev.metaKey;
+    const key = ev.key.toLowerCase();
+    if (mod && key === "z") {
+      ev.preventDefault();
+      if (ev.shiftKey) redo(); else undo();
+    } else if (mod && key === "y") {
+      ev.preventDefault();
+      redo();
+    } else if (mod && key === "d") {
+      if (selectedIds.length) { ev.preventDefault(); duplicateSelected(); }
+    } else if (key === "f" && !mod && !ev.altKey) {
+      if (selectedIds.length) { ev.preventDefault(); view?.frameSelection(); }
+    } else if ((key === "delete" || key === "backspace") && selectedIds.length) {
+      ev.preventDefault();
+      deleteSelected();
+    } else if (key === "escape") {
+      if (selectedIds.length) { ev.preventDefault(); selectPlacement(null); }
+    }
+  };
+  window.addEventListener("keydown", onKeyDown);
 
   return () => {
     disposed = true;
+    window.removeEventListener("keydown", onKeyDown);
     if (timer) window.clearTimeout(timer);
     unsub();
     unsubEngine();

@@ -13,14 +13,68 @@ import urllib.request
 from typing import Any
 
 
+def _wled_get_json(host: str, path: str, timeout: float) -> dict[str, Any] | None:
+    url = f"http://{host}{path}"
+    try:
+        with urllib.request.urlopen(url, timeout=timeout) as resp:  # noqa: S310 - local LAN host
+            data = json.loads(resp.read(131072).decode("utf-8", errors="replace"))
+        return data if isinstance(data, dict) else None
+    except Exception:  # noqa: BLE001
+        return None
+
+
 def probe_wled_http(host: str, timeout: float = 1.5) -> dict[str, Any]:
-    """Read WLED's /json/info (HTTP management API, not the render path)."""
+    """Read WLED's HTTP management API (/json/info, /json/state, /json/cfg).
+
+    Strictly read-only management-plane inspection; never sends DDP/sACN frames.
+    """
     url = f"http://{host}/json/info"
     try:
         with urllib.request.urlopen(url, timeout=timeout) as resp:  # noqa: S310 - local LAN host
             data = json.loads(resp.read(65536).decode("utf-8", errors="replace"))
         if not isinstance(data, dict):
             return {"reachable": False, "error": "unexpected /json/info response"}
+        state_raw = _wled_get_json(host, "/json/state", timeout)
+        segs = None
+        state_summary: dict[str, Any] | None = None
+        if isinstance(state_raw, dict):
+            seg_list = state_raw.get("seg")
+            if isinstance(seg_list, list):
+                segs = []
+                for i, seg in enumerate(seg_list):
+                    if not isinstance(seg, dict):
+                        continue
+                    segs.append({
+                        "id": seg.get("id", i),
+                        "name": seg.get("n"),
+                        "start": seg.get("start"),
+                        "stop": seg.get("stop"),
+                        "reverse": bool(seg.get("rev", False)),
+                        "grouping": seg.get("grp", 1),
+                        "brightness": seg.get("bri"),
+                        "color": seg.get("col"),
+                        "on": seg.get("on"),
+                    })
+            state_summary = {
+                "on": state_raw.get("on"),
+                "brightness": state_raw.get("bri"),
+                "transition": state_raw.get("transition"),
+                "segment_count": len(segs) if segs is not None else None,
+                "live": bool(state_raw.get("live", False)),
+            }
+        cfg_raw = _wled_get_json(host, "/json/cfg", timeout)
+        hardware = None
+        if isinstance(cfg_raw, dict):
+            hw = cfg_raw.get("hw") if isinstance(cfg_raw.get("hw"), dict) else {}
+            live_cfg = (cfg_raw.get("if") or {}).get("live") if isinstance(cfg_raw.get("if"), dict) else {}
+            hardware = {
+                "leds": hw.get("leds"),
+                "matrix": hw.get("matrix"),
+                "type": hw.get("type"),
+                "live_enabled": live_cfg.get("en") if isinstance(live_cfg, dict) else None,
+                "live_port": live_cfg.get("port") if isinstance(live_cfg, dict) else None,
+                "live_timeout": live_cfg.get("timeout") if isinstance(live_cfg, dict) else None,
+            }
         return {
             "reachable": True,
             "name": data.get("name"),
@@ -29,7 +83,9 @@ def probe_wled_http(host: str, timeout: float = 1.5) -> dict[str, Any]:
             "mac": data.get("mac"),
             "arch": data.get("arch"),
             "leds": data.get("leds"),
-            "segments": data.get("segments"),
+            "segments": segs,
+            "state": state_summary,
+            "hardware": hardware,
         }
     except Exception as exc:  # noqa: BLE001
         return {"reachable": False, "error": str(exc)}
@@ -99,6 +155,8 @@ def discover_wled(timeout: float = 2.5) -> dict[str, Any]:
                     leds = entry["info"].get("leds")
                     if isinstance(leds, dict) and isinstance(leds.get("count"), int):
                         entry["suggested_pixel_count"] = leds["count"]
+                    if entry["info"].get("segments"):
+                        entry["suggested_segments"] = entry["info"]["segments"]
             devices.append(entry)
     except Exception as exc:  # noqa: BLE001
         errors.append(str(exc))

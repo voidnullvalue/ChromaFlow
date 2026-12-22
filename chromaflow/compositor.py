@@ -13,7 +13,6 @@ Deterministic rules:
 
 from __future__ import annotations
 
-import math
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -106,13 +105,26 @@ class Compositor:
     def space_bounds(self, space: dict[str, Any]) -> tuple[np.ndarray, np.ndarray]:
         self._sync_cache()
         key = ("sbounds", space["id"], space["width"], space["height"], space["depth"],
-               tuple(space.get("origin", [0, 0, 0])), space.get("yaw", 0.0))
+               tuple(space.get("origin", [0, 0, 0])), space.get("yaw", 0.0),
+               space.get("shape", "box"), tuple(tuple(p) for p in (space.get("footprint") or [])))
         cached = self._cache.get(key)
         if cached is None:
             lo, hi = geo.space_world_bounds(space)
             cached = (lo, hi)
             self._cache[key] = cached
         return cached
+
+    def world_bounds(self, spaces: dict[str, dict[str, Any]]) -> tuple[np.ndarray, np.ndarray] | None:
+        """Union world bounds across all rooms for world-coordinate effects."""
+        if not spaces:
+            return None
+        lows: list[np.ndarray] = []
+        highs: list[np.ndarray] = []
+        for sp in spaces.values():
+            lo, hi = self.space_bounds(sp)
+            lows.append(lo)
+            highs.append(hi)
+        return np.min(np.vstack(lows), axis=0), np.max(np.vstack(highs), axis=0)
 
     # ------------------------------------------------------------------ target building
 
@@ -197,10 +209,15 @@ class Compositor:
                     bounds = geo.points_bounds([full])
                 t.coords, _ = geo.normalize_coords(t.eval_world, bounds)
         elif mode == "world":
+            # World mode normalizes across the installation's world range: all
+            # rooms combined, so effects flow continuously from room to room.
+            world = self.world_bounds(spaces)
             for t in result.targets:
                 placement = placements.get(t.fixture_id)
                 space = spaces.get(placement["space_id"]) if placement else None
-                if space is not None:
+                if world is not None and space is not None:
+                    bounds = world
+                elif space is not None:
                     bounds = self.space_bounds(space)
                 else:
                     if t.mode == "aggregate":

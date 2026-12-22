@@ -314,6 +314,195 @@ function openTestModal(dev: any): void {
   });
 }
 
+function openSetupWizard(dev: any): void {
+  const draft: any = clone(dev);
+  const state = {
+    pixel_index: 0,
+    color: "#ffffff",
+    duration_s: 4.0,
+    walkTimer: null as number | null,
+    walkIndex: 0,
+    startedTest: false,
+  };
+  const errHost = h("div");
+  const statusHost = h("div", { style: { display: "none" } });
+  const orderHost = h("div", { class: "span-2" });
+  const updateStatus = (msg: string, kind: "info" | "warn" | "error" | "success" = "info") => {
+    statusHost.style.display = "";
+    statusHost.className = "";
+    mount(statusHost, h("div", { class: `notice ${kind === "info" ? "" : kind}` }, msg));
+  };
+  const stopWalk = () => {
+    if (state.walkTimer !== null) {
+      window.clearInterval(state.walkTimer);
+      state.walkTimer = null;
+    }
+  };
+  const stopTest = async (silent = false) => {
+    stopWalk();
+    try {
+      store.engine = await api(`/engine/test?device_id=${encodeURIComponent(dev.id)}`, { method: "DELETE" });
+      store.notifyEngine();
+      if (!silent) updateStatus("Test stopped.", "info");
+    } catch (e) {
+      if (!silent) mount(errHost, errorBox(e));
+    }
+  };
+  const saveDevice = async (patch: Partial<any>, successMsg?: string) => {
+    try {
+      mount(errHost);
+      const saved = await api(`/devices/${dev.id}`, { method: "PUT", body: { ...draft, ...patch } });
+      Object.assign(draft, saved);
+      await store.refreshKind("devices");
+      if (successMsg) toast(successMsg, "success", 1800);
+      return saved;
+    } catch (e) {
+      mount(errHost, errorBox(e));
+      return null;
+    }
+  };
+  const sendTest = async (mode: "fill" | "pixel", color = state.color, index = state.pixel_index, duration = state.duration_s) => {
+    try {
+      mount(errHost);
+      if (!draft.output_enabled) throw new Error("Device output is disabled — enable it above before testing.");
+      store.engine = await api("/engine/test", { body: { device_id: dev.id, mode, color, pixel_index: index, duration_s: duration } });
+      store.notifyEngine();
+      state.startedTest = true;
+      updateStatus(`${mode === "fill" ? "Fill" : `Pixel ${index}`} ${color} sent for ${duration}s — bounded test playback.`, "info");
+    } catch (e) {
+      mount(errHost, errorBox(e));
+    }
+  };
+  const colorBtns = h("div", { class: "row gap-sm wrap" },
+    [["#ff0000", "Red"], ["#00ff00", "Green"], ["#0000ff", "Blue"], ["#ffffff", "White"]].map(([hex, label]) =>
+      h("button", {
+        class: "btn ghost sm",
+        onClick: () => { state.color = hex; colorInput.value = hex; sendTest("pixel", hex, state.pixel_index, state.duration_s); },
+        title: `Light pixel ${state.pixel_index} ${label.toLowerCase()}`,
+      }, h("span", { class: "swatch", style: { background: hex } }), h("span", { text: label })),
+    ),
+  );
+  const colorInput = h("input", { type: "color", class: "color-picker", value: state.color });
+  colorInput.addEventListener("input", () => (state.color = colorInput.value));
+  const pixelInput = numberInput(0, { min: 0, max: Math.max(0, (dev.pixel_count || 1) - 1), step: 1, onInput: (v) => (state.pixel_index = Math.max(0, Math.min((dev.pixel_count || 1) - 1, Math.round(v)))) });
+  const durationInput = numberInput(state.duration_s, { min: 0.1, max: 10, step: 0.1, onInput: (v) => (state.duration_s = Math.max(0.1, Math.min(10, v))) });
+  const walkStatus = h("span", { class: "muted small mono" });
+
+  const outputToggle = btn(draft.output_enabled ? "Release output (disable)" : "Enable output for testing", {
+    icon: draft.output_enabled ? "stop" : "play",
+    variant: draft.output_enabled ? "danger" : "soft",
+    onClick: async () => {
+      const en = !draft.output_enabled;
+      stopWalk();
+      if (!en) await stopTest(true);
+      const saved = await saveDevice({ output_enabled: en });
+      if (saved) {
+        draft.output_enabled = en;
+        toast(en ? `${dev.name} output enabled — testing is now explicit only` : `${dev.name} released (output disabled)`, en ? "info" : "success", 2600);
+        rebuild();
+      }
+    },
+  });
+
+  const orderSel = selectEl(["RGB", "GRB", "BRG", "RBG", "GBR", "BGR"].map((v) => ({ value: v, label: v })), draft.channel_order || "RGB", async (v) => {
+    const saved = await saveDevice({ channel_order: v });
+    if (saved) {
+      draft.channel_order = v;
+      toast(`Channel order set to ${v}`, "success", 1600);
+      rebuildOrder();
+    }
+  });
+
+  const rebuildOrder = () => {
+    mount(orderHost,
+      labeled("Channel order calibration", orderSel, "Use the Red/Green/Blue buttons below: whichever single-color test looks wrong identifies the swap. Changing order is saved immediately and respects the receiver's wire mapping.", "span-2"),
+    );
+  };
+
+  const body = h("div", { class: "stack" });
+  const rebuild = () => {
+    mount(body);
+    mount(errHost);
+    rebuildOrder();
+    body.appendChild(
+      h("div", { class: "stack" },
+        h("p", { class: "muted small", text: `Guided setup for ${dev.name} (${dev.protocol.toUpperCase()} ${dev.host}:${dev.port}, ${dev.pixel_count} px, ${dev.channels}). Every test is bounded (max 10 s) and explicit; nothing is sent until you click a test button. Release the same endpoint in LedFx before enabling output here.` }),
+        statusHost,
+        h("div", { class: "row gap wrap" }, outputToggle,
+          badge(draft.output_enabled ? "output enabled" : "output disabled", draft.output_enabled ? "warn" : "muted"),
+          draft.rgbw_mode ? badge(`${draft.channels}·${draft.channel_order}`, "cyan") : null,
+        ),
+        h("div", { class: "form-grid" },
+          labeled("1 · Output & channel order", h("div", { class: "row gap wrap" }, h("span", { class: "muted small", text: `Current order: ${draft.channel_order}` })), "Calibrate wiring before running colour effects.", "span-2"),
+          orderHost,
+          h("div", { class: "field span-2" }, h("span", { class: "field-label", text: "Signal check — press a color to light the selected pixel" }), colorBtns,
+            h("span", { class: "field-hint", text: "Red should look red, Green green, Blue blue. If colors swap, adjust channel order above; if the whole strip lights unintended colors, stop and verify RGBW/pixel count." })),
+          labeled("2 · Test pixel index", pixelInput, `0..${Math.max(0, (dev.pixel_count || 1) - 1)}`),
+          labeled("Test color", colorInput),
+          labeled("Bounded duration (s)", durationInput, "Maximum 10 seconds per command."),
+        ),
+        h("div", { class: "row gap wrap" },
+          btn("Light pixel", { icon: "target", variant: "primary", onClick: () => sendTest("pixel", state.color, state.pixel_index, state.duration_s) }),
+          btn("Fill device", { icon: "zap", variant: "soft", onClick: () => sendTest("fill", state.color, state.pixel_index, state.duration_s) }),
+          btn("Stop test", { icon: "stop", variant: "ghost", onClick: () => stopTest() }),
+        ),
+        h("div", { class: "divider" }),
+        h("div", { class: "stack" },
+          h("h4", { class: "card-title", text: "3 · Start → end direction check" }),
+          h("p", { class: "muted small", text: "Walks a white pixel from pixel 0 to the last pixel in steps (about 24 steps), so you can confirm wiring direction. Stops automatically; use Stop to end early." }),
+          h("div", { class: "row gap wrap" },
+            btn("Walk start → end", { icon: "play", variant: "soft", onClick: async () => {
+              if (!draft.output_enabled) { updateStatus("Enable output first before running the direction check.", "warn"); return; }
+              stopWalk();
+              const n = Math.max(1, Number(draft.pixel_count) || 1);
+              const step = Math.max(1, Math.ceil(n / 24));
+              state.walkIndex = 0;
+              const tick = async () => {
+                if (state.walkIndex >= n) {
+                  stopWalk();
+                  walkStatus.textContent = "walk complete";
+                  return;
+                }
+                walkStatus.textContent = `pixel ${state.walkIndex}/${n - 1}`;
+                await sendTest("pixel", "#ffffff", state.walkIndex, 1.25);
+                state.walkIndex += step;
+              };
+              await tick();
+              if (state.walkIndex < n) state.walkTimer = window.setInterval(tick, 1400);
+            } }),
+            btn("Stop walk & test", { icon: "stop", variant: "ghost", onClick: () => { stopWalk(); walkStatus.textContent = "stopped"; void stopTest(); } }),
+            walkStatus,
+          ),
+        ),
+        h("div", { class: "divider" }),
+        h("div", { class: "row gap wrap" },
+          btn("Release device", { icon: "lock", variant: "danger", onClick: async () => {
+            stopWalk();
+            await stopTest(true);
+            const saved = await saveDevice({ output_enabled: false }, `${dev.name} released (output disabled)`);
+            if (saved) {
+              draft.output_enabled = false;
+              rebuild();
+            }
+          } }),
+          h("span", { class: "muted small", text: "Release sends the configured stop/release policy and disables output; receiver timeout behavior varies." }),
+        ),
+        errHost,
+      ),
+    );
+  };
+  rebuild();
+  const m = modal({
+    title: `Setup wizard — ${dev.name}`,
+    body,
+    wide: true,
+    footer: h("div", { class: "modal-actions" },
+      btn("Close", { variant: "ghost", onClick: () => { stopWalk(); if (state.startedTest) void stopTest(true); m.close(); } }),
+      btn("Done", { variant: "primary", icon: "check", onClick: () => { stopWalk(); if (state.startedTest) void stopTest(true); m.close(); } }),
+    ),
+  });
+}
+
 export async function openLedfxImport(): Promise<void> {
   const textarea = h("textarea", { class: "input textarea mono", rows: 8, placeholder: "Paste LedFx config.json here, or choose a file…" });
   const fileInput = h("input", { type: "file", accept: ".json,application/json", class: "file-input" });
@@ -715,6 +904,7 @@ export function renderDevices(root: HTMLElement): () => void {
               } else openTestModal(dev);
             },
           }),
+          iconBtn("sliders", "Device setup wizard", () => openSetupWizard(dev)),
           iconBtn("edit", "Edit device", () => openDeviceModal(dev)),
           iconBtn("trash", "Delete device", async () => {
             if (!(await confirmDialog("Delete device?", `Delete ${dev.name}? Its fixtures must be deleted first.`, "Delete", true))) return;
