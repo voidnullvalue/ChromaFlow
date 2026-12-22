@@ -129,7 +129,10 @@ def validate_geometry(geometry: dict[str, Any] | None, pixel_count: int) -> dict
         if order not in ("row", "column"):
             raise GeometryError("matrix order must be 'row' or 'column'")
         serpentine = bool(geometry.get("serpentine", False))
-        return {
+        shape = geometry.get("shape", "plane")
+        if shape not in ("plane", "cylinder"):
+            raise GeometryError("matrix shape must be 'plane' or 'cylinder'")
+        out = {
             "type": "matrix",
             "rows": rows,
             "cols": cols,
@@ -138,7 +141,15 @@ def validate_geometry(geometry: dict[str, Any] | None, pixel_count: int) -> dict
             "start_corner": corner,
             "order": order,
             "serpentine": serpentine,
+            "shape": shape,
         }
+        if shape == "cylinder":
+            out["radius"] = _num(geometry, "radius", 0.5, positive=True)
+            arc = _num(geometry, "arc", 360.0)
+            if arc <= 0 or arc > 360:
+                raise GeometryError("matrix cylinder arc must be > 0 and <= 360 degrees")
+            out["arc"] = arc
+        return out
 
     if gtype == "ring":
         radius = _num(geometry, "radius", 0.5, positive=True)
@@ -200,6 +211,7 @@ def generate_geometry(geometry: dict[str, Any] | None, pixel_count: int) -> np.n
         corner = geom["start_corner"]
         order = geom["order"]
         serpentine = geom["serpentine"]
+        shape = geom.get("shape", "plane")
         x_left = corner.endswith("left")
         y_top = corner.startswith("top")
         xs = np.linspace(-width / 2.0, width / 2.0, cols)
@@ -208,7 +220,26 @@ def generate_geometry(geometry: dict[str, Any] | None, pixel_count: int) -> np.n
             xs = xs[::-1]
         if y_top:
             ys = ys[::-1]  # top row first (highest y)
-        # xs[0] is the start-corner column, ys[0] the start-corner row.
+        radius = geom.get("radius", 0.5)
+        arc_rad = math.radians(geom.get("arc", 360.0))
+        full_turn = abs(math.degrees(arc_rad) - 360.0) < 1e-9
+
+        def pixel_xyz(r: int, c: int) -> list[float]:
+            if shape != "cylinder":
+                return [float(xs[c]), float(ys[r]), 0.0]
+            if cols == 1:
+                theta = 0.0
+            elif full_turn:
+                # Evenly spaced around a full circle; seam sits at the back (-Z).
+                u = (c + 0.5) / cols if x_left else 1.0 - (c + 0.5) / cols
+                theta = -math.pi + u * 2.0 * math.pi
+            else:
+                # Partial wrap is centered on the front (+Z); columns span the arc.
+                u = c / (cols - 1) if x_left else 1.0 - c / (cols - 1)
+                theta = (u - 0.5) * arc_rad
+            return [float(radius * math.sin(theta)), float(ys[r]), float(radius * math.cos(theta))]
+
+        # xs[0] is the start-corner column (plane), ys[0] the start-corner row.
         pts: list[list[float]] = []
         if order == "row":
             for r in range(rows):
@@ -216,14 +247,14 @@ def generate_geometry(geometry: dict[str, Any] | None, pixel_count: int) -> np.n
                 if serpentine and r % 2 == 1:
                     col_order = reversed(col_order)
                 for c in col_order:
-                    pts.append([float(xs[c]), float(ys[r]), 0.0])
+                    pts.append(pixel_xyz(r, c))
         else:
             for c in range(cols):
                 row_order = range(rows)
                 if serpentine and c % 2 == 1:
                     row_order = reversed(row_order)
                 for r in row_order:
-                    pts.append([float(xs[c]), float(ys[r]), 0.0])
+                    pts.append(pixel_xyz(r, c))
         return np.array(pts, dtype=float)
 
     if gtype == "ring":

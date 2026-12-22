@@ -57,6 +57,49 @@ def test_matrix_start_corner_and_column_order():
     assert np.allclose(pts[3], [-1.0, 0.5, 0])
 
 
+def test_matrix_cylinder_full_and_partial_wrap():
+    # Full cylinder: columns evenly wrap 360° around Y, rows stay at their heights.
+    geom = {"type": "matrix", "rows": 2, "cols": 6, "width": 1.0, "height": 2.0,
+            "start_corner": "top-left", "order": "row", "serpentine": False,
+            "shape": "cylinder", "radius": 3.0, "arc": 360.0}
+    pts = geo.generate_geometry(geom, 12)
+    radial = np.hypot(pts[:, 0], pts[:, 2])
+    assert np.allclose(radial, 3.0)
+    assert np.allclose(pts[:6, 1], 1.0)
+    assert np.allclose(pts[6:, 1], -1.0)
+    # 6 columns at -150..150 degrees; center front columns straddle +Z, seams at back.
+    assert np.allclose(pts[0], [-1.5, 1.0, -3.0 * np.sqrt(3) / 2])
+    assert np.allclose(pts[2], [-1.5, 1.0, 3.0 * np.sqrt(3) / 2])
+    assert np.allclose(pts[3], [1.5, 1.0, 3.0 * np.sqrt(3) / 2])
+    assert np.allclose(pts[5], [1.5, 1.0, -3.0 * np.sqrt(3) / 2])
+    assert np.allclose(pts[0, [0, 2]] * [-1.0, 1.0], pts[5, [0, 2]])
+
+    # Partial wrap: arc centered on front (+Z), endpoints at ±arc/2.
+    partial = {"type": "matrix", "rows": 2, "cols": 3, "width": 1.0, "height": 1.0,
+               "start_corner": "top-left", "order": "row", "serpentine": False,
+               "shape": "cylinder", "radius": 2.0, "arc": 90.0}
+    p = geo.generate_geometry(partial, 6)
+    s = np.sqrt(2.0)
+    assert np.allclose(p[0], [-s, 0.5, s])
+    assert np.allclose(p[1], [0.0, 0.5, 2.0])
+    assert np.allclose(p[2], [s, 0.5, s])
+    assert np.allclose(p[3], [-s, -0.5, s])
+    # top-right start flips column direction; serpentine does not alter wrap positions.
+    flipped = dict(partial, start_corner="top-right")
+    fp = geo.generate_geometry(flipped, 6)
+    assert np.allclose(fp[0], [s, 0.5, s])
+    assert np.allclose(fp[2], [-s, 0.5, s])
+
+    with pytest.raises(geo.GeometryError):
+        geo.validate_geometry(dict(geom, shape="tube"), 12)
+    with pytest.raises(geo.GeometryError):
+        geo.validate_geometry(dict(geom, arc=0), 12)
+    with pytest.raises(geo.GeometryError):
+        geo.validate_geometry(dict(geom, arc=361), 12)
+    with pytest.raises(geo.GeometryError):
+        geo.validate_geometry(dict(geom, radius=0), 12)
+
+
 def test_matrix_dimension_mismatch_rejected():
     with pytest.raises(geo.GeometryError):
         geo.validate_geometry({"type": "matrix", "rows": 3, "cols": 3, "width": 1, "height": 1}, 8)

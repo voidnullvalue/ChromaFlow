@@ -139,7 +139,25 @@ function geometryParamFields(g: any, pixelCount: number): HTMLElement {
       if (pixelCount % g.rows === 0) g.cols = pixelCount / g.rows;
     } })));
     box.appendChild(labeled("Columns", numberInput(g.cols ?? 4, { min: 1, max: 200, step: 1, onInput: (v) => (g.cols = Math.round(v)) }), `rows × cols must equal ${pixelCount}`));
-    box.appendChild(labeled("Width (m)", numberInput(g.width ?? 1, { min: 0.01, max: 200, step: 0.05, onInput: (v) => (g.width = v) })));
+    const planeField = labeled("Width (m)", numberInput(g.width ?? 1, { min: 0.01, max: 200, step: 0.05, onInput: (v) => (g.width = v) }));
+    const cylFields = h(
+      "div",
+      { class: "span-2 form-grid tight", style: { display: (g.shape ?? "plane") === "cylinder" ? "" : "none" } },
+      labeled("Radius (m)", numberInput(g.radius ?? 0.5, { min: 0.01, max: 200, step: 0.05, onInput: (v) => (g.radius = v) })),
+      labeled("Wrap angle (deg)", numberInput(g.arc ?? 360, { min: 1, max: 360, step: 5, onInput: (v) => (g.arc = v) }), "360 = full cylinder; smaller values wrap a partial arc centered on the front."),
+    );
+    if ((g.shape ?? "plane") === "cylinder") planeField.style.display = "none";
+    box.appendChild(labeled("Matrix shape", selectEl([{ value: "plane", label: "Flat plane" }, { value: "cylinder", label: "Cylinder" }], g.shape ?? "plane", (v) => {
+      g.shape = v;
+      if (v === "cylinder") {
+        if (g.radius === undefined) g.radius = 0.5;
+        if (g.arc === undefined) g.arc = 360;
+      }
+      planeField.style.display = v === "plane" ? "" : "none";
+      cylFields.style.display = v === "cylinder" ? "" : "none";
+    }), "Cylinder wraps columns around the Y axis; rows run vertically."));
+    box.appendChild(planeField);
+    box.appendChild(cylFields);
     box.appendChild(labeled("Height (m)", numberInput(g.height ?? 1, { min: 0.01, max: 200, step: 0.05, onInput: (v) => (g.height = v) })));
     box.appendChild(labeled("Start corner", selectEl(["top-left", "top-right", "bottom-left", "bottom-right"].map((v) => ({ value: v, label: v })), g.start_corner ?? "top-left", (v) => (g.start_corner = v))));
     box.appendChild(labeled("Scan order", selectEl([{ value: "row", label: "Row major" }, { value: "column", label: "Column major" }], g.order ?? "row", (v) => (g.order = v))));
@@ -1000,7 +1018,7 @@ export function renderSpaces(root: HTMLElement): () => void {
         "Geometry template",
         selectEl(typeOptions, geom.type || "strip", (v) => {
           propDraft.geometry = v === "point" ? { type: "point" } : v === "matrix"
-            ? { type: "matrix", rows: Math.round(Math.sqrt(fix?.pixel_count || 4)), cols: Math.round(Math.sqrt(fix?.pixel_count || 4)), width: 1, height: 1, start_corner: "top-left", order: "row", serpentine: false }
+            ? { type: "matrix", rows: Math.round(Math.sqrt(fix?.pixel_count || 4)), cols: Math.round(Math.sqrt(fix?.pixel_count || 4)), width: 1, height: 1, start_corner: "top-left", order: "row", serpentine: false, shape: "plane", radius: 0.5, arc: 360 }
             : v === "strip" ? { type: "strip", length: 1 }
             : v === "ring" ? { type: "ring", radius: 0.5, axis: "y", start_angle: 0, clockwise: false }
             : v === "sphere" ? { type: "sphere", radius: 0.5 }
