@@ -336,17 +336,41 @@ class Store:
         playlists = d["playlists"]
         schedules = d["schedules"]
 
-        # Devices uniqueness of endpoint is not enforced: multiple logical devices
-        # on one endpoint would conflict, so warn via validation.
-        endpoints: dict[tuple[str, str, int], str] = {}
+        # Endpoint ownership: one ChromaFlow device owns a DDP host:port, or for
+        # sACN each (host or multicast group, port, universe) pair. Receivers like
+        # WLED expose several universes on one host:port, so disjoint universe
+        # ranges are allowed; overlapping ranges would be competing streams.
+        endpoints: dict[tuple[Any, ...], str] = {}
         for dev in devices.values():
-            key = (dev["protocol"], dev["host"].strip().lower(), int(dev["port"]))
-            if key in endpoints:
-                raise ValidationError(
-                    f"devices {endpoints[key]!r} and {dev['id']!r} share the same endpoint "
-                    f"{dev['protocol']} {dev['host']}:{dev['port']}"
-                )
-            endpoints[key] = dev["id"]
+            proto = dev["protocol"]
+            host = dev["host"].strip().lower()
+            port = int(dev["port"])
+            if proto == "sacn":
+                size = int(dev["universe_size"])
+                offset = int(dev["channel_offset"])
+                start = int(dev["universe"])
+                total = int(dev["pixel_count"]) * len(dev["channels"])
+                first = size - offset
+                if first <= 0:
+                    raise ValidationError(
+                        f"device {dev['id']} has no DMX slots in its first universe "
+                        f"(universe_size={size}, channel_offset={offset})"
+                    )
+                count = 1 if total <= first else 1 + (total - first + size - 1) // size
+                dest = "*" if dev.get("multicast", True) else host
+                keys = [("sacn", dest, port, u) for u in range(start, start + count)]
+            else:
+                keys = [("ddp", host, port)]
+            for key in keys:
+                if key in endpoints:
+                    if proto == "sacn":
+                        detail = f"sACN {host}:{port} universe {key[-1]}"
+                    else:
+                        detail = f"DDP {host}:{port}"
+                    raise ValidationError(
+                        f"devices {endpoints[key]!r} and {dev['id']!r} share the same endpoint {detail}"
+                    )
+                endpoints[key] = dev["id"]
 
         # Fixtures
         used: dict[str, list[tuple[int, int, str]]] = {}

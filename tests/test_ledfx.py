@@ -72,7 +72,8 @@ def test_dry_run_reports_without_touching_store_or_transmitting(store):
     assert plan["dry_run"] is True and plan["applied"] is False
     assert plan["transmits_output"] is False
     assert store.snapshot() == before
-    assert plan["ledfx_version"] == "2.3.6"
+    assert plan["configuration_version"] == "2.3.6"
+    assert plan["ledfx_version"] is None
     names = {d["name"] for d in plan["devices"]}
     assert names == {"Living Room WLED", "Wall Washer", "DDP Strip", "Multicast Wall"}
     ids = {d["id"] for d in plan["devices"]}
@@ -191,6 +192,122 @@ def test_audit_host_missing_and_found(store, tmp_path, monkeypatch):
     assert inv["device_types"]["dummy"] == 1
     dump = json.dumps(report)
     assert "top-secret-key" not in dump and "super-secret-password" not in dump
+
+
+def real_ledfx_221_config():
+    """Shape captured from a real LedFx 2.2.1 /api/config (sanitized addresses)."""
+    return {
+        "configuration_version": "2.3.6",
+        "virtuals": [
+            {"id": "panel", "segments": [["panel", 0, 255, False]], "config": {"name": "panel"}},
+            {"id": "mask", "segments": [["dummyv", 0, 238, False]], "config": {"name": "mask"}},
+            {"id": "projector-h801", "segments": [["projector", 0, 0, False]],
+             "config": {"name": "projector-h801"}},
+            {"id": "spooboola", "segments": [["spooboola", 0, 0, False]],
+             "config": {"name": "spooboola"}},
+            {"id": "spooboola-derby", "segments": [["spooboola", 1, 1, False]],
+             "config": {"name": "spooboola-derby"}},
+            {"id": "spooboola-wash", "segments": [["spooboola", 2, 2, False]],
+             "config": {"name": "spooboola-wash"}},
+            {"id": "spooboola-rgbw", "segments": [["spooboola", 3, 3, False]],
+             "config": {"name": "spooboola-rgbw"}},
+            {"id": "spooboola-water-motor", "segments": [["spooboola", 6, 6, False]],
+             "config": {"name": "spooboola-water-motor"}},
+            {"id": "spooboola-laser-motors", "segments": [["spooboola", 8, 8, False]],
+             "config": {"name": "spooboola-laser-motors"}},
+        ],
+        "devices": [
+            {"id": "panel", "type": "wled",
+             "config": {"name": "Panel", "ip_address": "wled.local", "pixel_count": 256,
+                        "rgbw_led": False, "sync_mode": "DDP"}},
+            {"id": "elbano", "type": "wled",
+             "config": {"name": "El Bano", "ip_address": "10.0.0.2", "pixel_count": 7,
+                        "rgbw_led": True, "sync_mode": "DDP"}},
+            {"id": "projector", "type": "e131",
+             "config": {"name": "Projector RGB", "ip_address": "10.0.0.3", "pixel_count": 1,
+                        "channel_count": 3, "universe": 1, "universe_end": 2,
+                        "universe_size": 3, "channel_offset": 0, "packet_priority": 100}},
+            {"id": "projector-white", "type": "e131",
+             "config": {"name": "Projector White", "ip_address": "10.0.0.3", "pixel_count": 1,
+                        "channel_count": 3, "universe": 2, "universe_end": 2,
+                        "universe_size": 3, "channel_offset": 0, "packet_priority": 100}},
+            {"id": "motor", "type": "e131",
+             "config": {"name": "Projector Motor", "icon_name": "mdi:fan",
+                        "ip_address": "10.0.0.3", "pixel_count": 1, "channel_count": 3,
+                        "universe": 3, "universe_end": 3, "universe_size": 3}},
+            {"id": "spooboola", "type": "ddp",
+             "config": {"name": "SPOOBOOLA", "ip_address": "10.0.0.4", "pixel_count": 11,
+                        "port": 4048, "destination_id": 1}},
+            {"id": "dummyv", "type": "dummy",
+             "config": {"name": "mask", "pixel_count": 239}},
+        ],
+    }
+
+
+def test_real_ledfx_list_virtuals_inclusive_segments_specialized_rgbw(store):
+    cfg = real_ledfx_221_config()
+    plan = ledfx.import_ledfx(store, cfg, dry_run=True, meta={"version": "2.2.1"})
+    assert plan["ledfx_version"] == "2.2.1"
+    assert plan["configuration_version"] == "2.3.6"
+    by_id = {d["id"]: d for d in plan["devices"]}
+    # dummy + motor not imported; two sACN universes on one receiver host are both allowed
+    assert set(by_id) == {"ledfx-panel", "ledfx-elbano", "ledfx-projector",
+                          "ledfx-projector-white", "ledfx-spooboola"}
+    assert by_id["ledfx-elbano"]["channels"] == "RGBW"
+    assert all(d["output_enabled"] is False for d in plan["devices"])
+    # both projector universes survive; apply must pass storage graph validation
+    proj_ids = {d["id"] for d in plan["devices"] if d["protocol"] == "sacn"}
+    assert proj_ids == {"ledfx-projector", "ledfx-projector-white"}
+    assert not plan["skipped"]
+    # motor excluded as specialized; dummy reported unsupported
+    assert any(s["id"] == "motor" for s in plan["specialized"])
+    assert any(u["id"] == "dummyv" for u in plan["unsupported"])
+    # array segment end is inclusive: 0..255 => 256 px
+    fix = {f["id"]: f for f in plan["fixtures"]}
+    panel_fix = [f for f in plan["fixtures"] if f["device_id"] == "ledfx-panel"]
+    assert len(panel_fix) == 1 and panel_fix[0]["pixel_count"] == 256
+    assert panel_fix[0]["start_pixel"] == 0 and panel_fix[0]["name"] == "Panel"
+    assert panel_fix[0]["profile"] == "pixel-rgb"
+    elbano_fix = [f for f in plan["fixtures"] if f["device_id"] == "ledfx-elbano"]
+    assert elbano_fix[0]["profile"] == "pixel-rgbw"
+    proj_fix = [f for f in plan["fixtures"] if f["device_id"] == "ledfx-projector"]
+    assert proj_fix[0]["profile"] == "point-rgb" and proj_fix[0]["pixel_count"] == 1
+    assert any("universes 1–2" in w for w in plan["warnings"])
+    # spooboola: color virtuals imported as one-pixel fixtures; motors excluded
+    spooboola_fix = sorted([f for f in plan["fixtures"] if f["device_id"] == "ledfx-spooboola"],
+                           key=lambda f: f["start_pixel"])
+    assert [(f["start_pixel"], f["pixel_count"], f["profile"]) for f in spooboola_fix] == [
+        (0, 1, "point-rgb"), (1, 1, "point-rgb"), (2, 1, "point-rgb"), (3, 1, "point-rgb"),
+    ]
+    spec_names = {s["name"] for s in plan["specialized"]}
+    assert {"spooboola-water-motor", "spooboola-laser-motors"} <= spec_names
+    assert not any("motor" in f["name"] for f in spooboola_fix)
+    assert any("Spooboola colour outputs imported at" in w for w in plan["warnings"])
+    assert any("output-disabled" in w for w in plan["warnings"])
+    # apply transactional import
+    applied = ledfx.import_ledfx(store, cfg, dry_run=False, confirm=True, meta={"version": "2.2.1"})
+    assert applied["applied_counts"]["devices"] == 5
+    assert len(store.list_entities("fixtures")) == len(plan["fixtures"])
+
+
+def test_endpoint_ownership_rules_for_sacn_and_ddp(store):
+    store.put("devices", {"id": "s1", "name": "Proj RGB", "protocol": "sacn",
+                          "host": "10.0.0.3", "port": 5568, "pixel_count": 1,
+                          "universe": 1, "universe_size": 3, "multicast": False})
+    # disjoint universe on same host:port is allowed
+    store.put("devices", {"id": "s2", "name": "Proj White", "protocol": "sacn",
+                          "host": "10.0.0.3", "port": 5568, "pixel_count": 1,
+                          "universe": 2, "universe_size": 3, "multicast": False})
+    with pytest.raises(ValidationError, match="share the same endpoint"):
+        store.put("devices", {"id": "s3", "name": "Proj Dup", "protocol": "sacn",
+                              "host": "10.0.0.3", "port": 5568, "pixel_count": 1,
+                              "universe": 1, "universe_size": 3, "multicast": False})
+    store.put("devices", {"id": "d1", "name": "DDP A", "protocol": "ddp",
+                          "host": "10.0.0.4", "port": 4048, "pixel_count": 10})
+    with pytest.raises(ValidationError, match="share the same endpoint"):
+        store.put("devices", {"id": "d2", "name": "DDP B", "protocol": "ddp",
+                              "host": "10.0.0.4", "port": 4048, "pixel_count": 10,
+                              "destination_id": 2})
 
 
 def test_discovery_returns_structure_without_raising():

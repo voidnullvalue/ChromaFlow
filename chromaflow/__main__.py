@@ -79,15 +79,36 @@ def cmd_demo(args: argparse.Namespace) -> int:
     return 0
 
 
+def _load_ledfx_source(path: str) -> tuple[str, dict]:
+    """Read a local config.json path or fetch a read-only LedFx HTTP API export."""
+    if path.startswith(("http://", "https://")):
+        import urllib.request
+
+        base = path.split("#", 1)[0].rstrip("/")
+        meta: dict = {"source": base}
+        try:
+            with urllib.request.urlopen(f"{base}/api/info", timeout=10) as resp:  # noqa: S310
+                info = json.loads(resp.read().decode("utf-8"))
+            if isinstance(info, dict):
+                meta["version"] = info.get("version")
+                meta["name"] = info.get("name")
+        except Exception:  # noqa: BLE001 - info endpoint is optional
+            pass
+        with urllib.request.urlopen(f"{base}/api/config", timeout=20) as resp:  # noqa: S310
+            raw = resp.read().decode("utf-8")
+        return raw, meta
+    return Path(path).read_text(encoding="utf-8"), {"source": str(path)}
+
+
 def cmd_import_ledfx(args: argparse.Namespace) -> int:
     from .ledfx import import_ledfx
     from .models import ValidationError
 
     store = _store(args.data_dir)
     try:
-        raw = Path(args.path).read_text(encoding="utf-8")
+        raw, meta = _load_ledfx_source(args.path)
         report = import_ledfx(store, raw, dry_run=not args.apply, confirm=args.apply,
-                              overwrite=args.overwrite)
+                              overwrite=args.overwrite, meta=meta)
         print(json.dumps(report, indent=2))
         return 0
     except (OSError, ValidationError) as exc:
@@ -126,8 +147,8 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--data-dir", default=None)
     p.set_defaults(func=cmd_demo)
 
-    p = sub.add_parser("import-ledfx", help="Dry-run or apply a LedFx config.json export")
-    p.add_argument("path")
+    p = sub.add_parser("import-ledfx", help="Dry-run or apply a LedFx config.json export or LedFx URL")
+    p.add_argument("path", help="path to config.json or LedFx base URL (read-only GET /api/config)")
     p.add_argument("--apply", action="store_true")
     p.add_argument("--overwrite", action="store_true")
     p.add_argument("--data-dir", default=None)

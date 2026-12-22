@@ -35,10 +35,11 @@ Data lives in `~/.local/share/chromaflow/chromaflow.db` unless `--data-dir` or `
 
 ```bash
 chromaflow import-ledfx /path/to/ledfx/config.json          # dry run + audit
-chromaflow import-ledfx /path/to/ledfx/config.json --apply  # write devices/fixtures into ChromaFlow
+chromaflow import-ledfx http://192.168.88.26:8888           # or pull read-only from LedFx's API
+chromaflow import-ledfx http://192.168.88.26:8888 --apply   # write devices/fixtures into ChromaFlow
 ```
 
-Supported entries: `ddp`, `wled` (must be in DDP realtime mode), `e131`/`e1_31`. Everything else (virtuals, audio-reactive effects, unknown types/fields) is reported and skipped. The importer never transmits, never writes to the LedFx install, and never copies credentials. Review the dry-run output before `--apply`.
+Supported entries: `ddp`, `wled` (must have `sync_mode: DDP`; imported as DDP realtime), `e131`/`e1_31`. LedFx 2.x list-style virtuals with `[device, start, inclusive_end, reverse]` segments are expanded into fixtures; RGBW is detected from `rgbw_led`; multiple sACN universes on one receiver host are allowed. Dummy virtual-only devices are reported unsupported; motor/laser/specialized virtuals (e.g. Spooboola motors and lasers, Projector Motor) are excluded and listed under `specialized` rather than imported as RGB. All imported devices are created **output-disabled**. The importer never transmits, never writes to the LedFx install, and never copies credentials. Review the dry-run output before `--apply`; stop/release the same endpoints in LedFx before enabling ChromaFlow output. See [docs/LEDFX_AUDIT.md](LEDFX_AUDIT.md) for the real inventory audit.
 
 ## API
 

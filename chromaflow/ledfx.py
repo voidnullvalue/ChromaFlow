@@ -23,6 +23,20 @@ SUPPORTED_TYPES = {
     "e1_31": "E1.31 / sACN",
 }
 
+# Names that indicate non-colour / hazardous outputs in LedFx inventories.
+# These must never become ordinary RGB pixels driven by colour effects.
+SPECIALIZED_RE = re.compile(
+    r"(?:^|[^a-z])(motor|motors|laser|lasers|stepper|steppers|servo|servos|fan|fans|motion)(?:[^a-z]|$)",
+    re.IGNORECASE,
+)
+
+
+def _is_specialized(*values: Any) -> bool:
+    for v in values:
+        if v and SPECIALIZED_RE.search(str(v)):
+            return True
+    return False
+
 
 def _slug(value: str) -> str:
     s = re.sub(r"[^a-zA-Z0-9_-]+", "-", str(value)).strip("-").lower()
@@ -64,41 +78,90 @@ def _devices_list(cfg: dict[str, Any]) -> list[dict[str, Any]]:
     raise ValidationError("LedFx config 'devices' must be a list or object")
 
 
-def _extract_segments(device_id: str, obj: dict[str, Any]) -> list[dict[str, Any]]:
-    """Find segment definitions in a device or virtual config, flexibly."""
-    found: list[dict[str, Any]] = []
-    sources = [obj]
-    cfg = obj.get("config")
-    if isinstance(cfg, dict):
-        sources.append(cfg)
-        if isinstance(cfg.get("virtuals"), dict):
-            sources.extend(v for v in cfg["virtuals"].values() if isinstance(v, dict))
-    if isinstance(obj.get("virtuals"), dict):
-        sources.extend(v for v in obj["virtuals"].values() if isinstance(v, dict))
-    for src in sources:
-        segs = src.get("segments")
-        if isinstance(segs, list):
-            for seg in segs:
-                if isinstance(seg, dict):
-                    found.append(seg)
-    return found
+def _virtual_items(cfg: dict[str, Any]) -> list[tuple[str, dict[str, Any]]]:
+    raw = cfg.get("virtuals")
+    items: list[tuple[str, dict[str, Any]]] = []
+    if isinstance(raw, dict):
+        for vid, vobj in raw.items():
+            if isinstance(vobj, dict):
+                items.append((str(vid), vobj))
+    elif isinstance(raw, list):
+        # LedFx 2.x /api/config returns virtuals as a list; config.json uses a dict.
+        for i, vobj in enumerate(raw):
+            if not isinstance(vobj, dict):
+                continue
+            vcfg = vobj.get("config") if isinstance(vobj.get("config"), dict) else {}
+            vid = str(vobj.get("id") or vcfg.get("name") or f"virtual-{i}")
+            items.append((vid, vobj))
+    return items
 
 
-def _segment_range(seg: dict[str, Any], pixel_count: int) -> tuple[int, int, bool] | None:
-    start = seg.get("start", seg.get("start_pixel"))
-    end = seg.get("end", seg.get("stop", seg.get("end_pixel")))
-    if start is None and end is None:
-        return None
-    try:
-        start_i = int(start) if start is not None else 0
-        end_i = int(end) if end is not None else pixel_count
-    except (TypeError, ValueError):
-        return None
-    reverse = bool(seg.get("reverse", seg.get("reversed", False)))
-    return start_i, end_i, reverse
+def _virtual_segments(cfg: dict[str, Any]) -> list[dict[str, Any]]:
+    """Flatten virtual segment definitions into device-targeted ranges.
+
+    Supports LedFx 2.x array segments ``[device_id, start, end, reverse]`` where
+    ``end`` is inclusive (e.g. a 256-pixel device is ``0..255``), plus older
+    object-style segments ``{"start": .., "end": ..}`` where ``end`` is exclusive.
+    """
+    out: list[dict[str, Any]] = []
+    for vid, vobj in _virtual_items(cfg):
+        raw_cfg = vobj.get("config")
+        vcfg: dict[str, Any] = raw_cfg if isinstance(raw_cfg, dict) else {}
+        vname = str(vcfg.get("name") or vid)
+        raw_segs = vobj.get("segments")
+        segs: list[Any]
+        if isinstance(raw_segs, list):
+            segs = raw_segs
+        else:
+            cfg_segs = vcfg.get("segments")
+            segs = cfg_segs if isinstance(cfg_segs, list) else []
+        base_target = vcfg.get("device_id") or vcfg.get("device") or vobj.get("device_id")
+        for i, seg in enumerate(segs):
+            if isinstance(seg, (list, tuple)) and len(seg) >= 3:
+                try:
+                    start = int(seg[1])
+                    end_incl = int(seg[2])
+                except (TypeError, ValueError):
+                    continue
+                target = str(seg[0]) if seg[0] is not None else (str(base_target) if base_target is not None else None)
+                out.append({
+                    "virtual_id": vid,
+                    "virtual_name": vname,
+                    "target": target,
+                    "name": vname,
+                    "start": start,
+                    "end": end_incl + 1,
+                    "reverse": bool(seg[3]) if len(seg) > 3 else False,
+                    "index": i,
+                })
+            elif isinstance(seg, dict):
+                target = seg.get("device_id") or seg.get("device")
+                if target is None:
+                    target = base_target
+                start = seg.get("start", seg.get("start_pixel"))
+                end = seg.get("end", seg.get("stop", seg.get("end_pixel")))
+                if start is None and end is None:
+                    continue
+                try:
+                    start_i = int(start) if start is not None else 0
+                    end_i = int(end) if end is not None else None
+                except (TypeError, ValueError):
+                    continue
+                out.append({
+                    "virtual_id": vid,
+                    "virtual_name": vname,
+                    "target": str(target) if target is not None else None,
+                    "name": str(seg.get("name") or vname),
+                    "start": start_i,
+                    "end": end_i,  # object style: exclusive; resolved later
+                    "reverse": bool(seg.get("reverse", seg.get("reversed", False))),
+                    "index": i,
+                })
+    return out
 
 
-def build_import_plan(store, raw: Any, *, overwrite: bool = False) -> dict[str, Any]:
+def build_import_plan(store, raw: Any, *, overwrite: bool = False,
+                      meta: dict[str, Any] | None = None) -> dict[str, Any]:
     """Build a reviewable import plan. Reads only; never writes or transmits."""
     cfg = _load_json(raw)
     existing = store.view()
@@ -108,13 +171,36 @@ def build_import_plan(store, raw: Any, *, overwrite: bool = False) -> dict[str, 
     plan_devices: list[dict[str, Any]] = []
     plan_fixtures: list[dict[str, Any]] = []
     unsupported: list[dict[str, Any]] = []
+    specialized: list[dict[str, Any]] = []
     warnings: list[str] = []
     skipped: list[dict[str, Any]] = []
 
-    endpoints = {
-        (d["protocol"], d["host"].strip().lower(), int(d["port"])): d["id"]
-        for d in existing_devices.values()
-    }
+    def _endpoint_keys(proto: str, host: str, port: int, multicast: bool = False,
+                       universe: int = 1, universe_size: int = 510, channel_offset: int = 0,
+                       pixel_count: int = 1, channels: int = 3) -> list[tuple[Any, ...]]:
+        if proto == "sacn":
+            size = int(universe_size)
+            first = size - int(channel_offset)
+            total = int(pixel_count) * int(channels)
+            count = 1 if first <= 0 or total <= first else 1 + (total - first + size - 1) // size
+            dest = "*" if multicast else host.lower()
+            return [("sacn", dest, int(port), u) for u in range(int(universe), int(universe) + count)]
+        return [("ddp", host.lower(), int(port))]
+
+    def _device_endpoint_keys(d: dict[str, Any]) -> list[tuple[Any, ...]]:
+        proto = str(d.get("protocol", "ddp"))
+        port = int(d.get("port") or (5568 if proto == "sacn" else 4048))
+        return _endpoint_keys(
+            proto, str(d.get("host", "")), port,
+            bool(d.get("multicast", True)), int(d.get("universe", 1) or 1),
+            int(d.get("universe_size", 510) or 510), int(d.get("channel_offset", 0) or 0),
+            int(d.get("pixel_count", 1) or 1), len(str(d.get("channels", "RGB"))),
+        )
+
+    endpoints: dict[tuple[Any, ...], str] = {}
+    for d in existing_devices.values():
+        for key in _device_endpoint_keys(d):
+            endpoints[key] = d["id"]
     used_ids: set[str] = set(existing_devices.keys())
 
     def unique_id(base: str, taken: set[str]) -> str:
@@ -128,10 +214,31 @@ def build_import_plan(store, raw: Any, *, overwrite: bool = False) -> dict[str, 
         taken.add(out)
         return out
 
+    all_vsegs = _virtual_segments(cfg)
+    device_ids = {str(d.get("id") or d.get("name") or "") for d in _devices_list(cfg)}
+    seen_vwarn: set[str] = set()
+    for vs in all_vsegs:
+        vid = str(vs.get("virtual_id"))
+        if vs.get("target") is None:
+            if vid not in seen_vwarn:
+                seen_vwarn.add(vid)
+                warnings.append(
+                    f"virtual {vid!r}: segment range(s) have no explicit device_id field; "
+                    "LedFx virtuals without a device target were not imported automatically"
+                )
+        elif str(vs["target"]) not in device_ids:
+            if vid not in seen_vwarn:
+                seen_vwarn.add(vid)
+                warnings.append(
+                    f"virtual {vid!r}: references device {vs['target']!r} not present in this export; skipped"
+                )
+
     for raw_dev in _devices_list(cfg):
-        dev_id = str(raw_dev.get("id") or raw_dev.get("name") or "")
+        raw_id = str(raw_dev.get("id") or raw_dev.get("name") or "")
+        dev_id = raw_id
         dtype = str(raw_dev.get("type", "")).lower()
-        dcfg = raw_dev.get("config") if isinstance(raw_dev.get("config"), dict) else {}
+        raw_dev_cfg = raw_dev.get("config")
+        dcfg: dict[str, Any] = raw_dev_cfg if isinstance(raw_dev_cfg, dict) else {}
         name = str(dcfg.get("name") or raw_dev.get("name") or dev_id or dtype)
         if dtype not in SUPPORTED_TYPES:
             unsupported.append({
@@ -139,9 +246,28 @@ def build_import_plan(store, raw: Any, *, overwrite: bool = False) -> dict[str, 
                 "name": name,
                 "type": dtype or "(missing)",
                 "reason": "unsupported LedFx device type for ChromaFlow output import "
-                          "(audio/virtual/dummy devices have no direct protocol mapping)",
+                          "(audio/virtual-only/dummy devices have no direct protocol mapping)",
             })
             continue
+        if _is_specialized(name, dcfg.get("icon_name")):
+            specialized.append({
+                "id": dev_id,
+                "name": name,
+                "type": dtype,
+                "reason": "device name/icon indicates a non-colour or specialized output "
+                          "(motor/laser/motion); excluded from generic colour import pending a verified profile",
+            })
+            continue
+        if dtype == "wled":
+            sync_mode = dcfg.get("sync_mode")
+            if sync_mode is not None and str(sync_mode).strip().upper() != "DDP":
+                unsupported.append({
+                    "id": dev_id,
+                    "name": name,
+                    "type": dtype,
+                    "reason": f"WLED sync_mode is {sync_mode!r}; ChromaFlow imports WLED as DDP realtime only",
+                })
+                continue
         try:
             pixel_count = int(dcfg.get("pixel_count", 0))
         except (TypeError, ValueError):
@@ -180,7 +306,7 @@ def build_import_plan(store, raw: Any, *, overwrite: bool = False) -> dict[str, 
             "host": host,
             "pixel_count": pixel_count,
             "channels": "RGB",
-            "output_enabled": True,
+            "output_enabled": False,
             "release_mode": "release",
         }
         try:
@@ -190,21 +316,38 @@ def build_import_plan(store, raw: Any, *, overwrite: bool = False) -> dict[str, 
                     "port": int(dcfg.get("port", 4048)),
                     "destination_id": int(dcfg.get("destination_id", 1)),
                     "offset_pixels": 0,
-                    "payload_pixels": 480,
+                    "payload_pixels": 0,
                     "push": True,
                 })
             elif dtype == "wled":
                 dev_payload.update({"protocol": "ddp", "port": 4048, "destination_id": 1,
-                                    "offset_pixels": 0, "payload_pixels": 480, "push": True})
+                                    "offset_pixels": 0, "payload_pixels": 0, "push": True})
                 warnings.append(
                     f"device {dev_id!r}: WLED imported as DDP on port 4048. Enable WLED's "
                     "DDP realtime mode (Sync settings) and verify before activating; WLED's "
                     "HTTP API is not used for rendering."
                 )
-                if dcfg.get("rgbw") or dcfg.get("color_mode") == "RGBW":
+                if dcfg.get("rgbw_led") or dcfg.get("rgbw") or dcfg.get("color_mode") == "RGBW":
                     dev_payload["channels"] = "RGBW"
-                    warnings.append(f"device {dev_id!r}: RGBW indicated in config; verify receiver white handling")
+                    warnings.append(
+                        f"device {dev_id!r}: RGBW indicated in config (rgbw_led); verify receiver white handling"
+                    )
             else:  # e131
+                channel_count = dcfg.get("channel_count")
+                if channel_count is not None:
+                    try:
+                        cc = int(channel_count)
+                    except (TypeError, ValueError):
+                        cc = -1
+                    if cc == pixel_count * 4:
+                        dev_payload["channels"] = "RGBW"
+                        warnings.append(
+                            f"device {dev_id!r}: channel_count {cc} implies 4 channels/pixel (RGBW); verify white handling"
+                        )
+                    elif cc != pixel_count * 3:
+                        raise ValueError(
+                            f"channel_count {channel_count!r} does not match {pixel_count} RGB/RGBW pixels"
+                        )
                 transmission = str(dcfg.get("transmission", "unicast")).lower()
                 if transmission not in ("unicast", "multicast"):
                     warnings.append(
@@ -221,7 +364,7 @@ def build_import_plan(store, raw: Any, *, overwrite: bool = False) -> dict[str, 
                     "priority": int(dcfg.get("packet_priority", 100)),
                     "multicast": multicast,
                     "source_name": "ChromaFlow",
-                    "release_mode": "terminate" if False else "release",
+                    "release_mode": "release",
                 })
             Device.model_validate(dev_payload)
         except Exception as exc:  # noqa: BLE001
@@ -229,23 +372,45 @@ def build_import_plan(store, raw: Any, *, overwrite: bool = False) -> dict[str, 
                                 "reason": f"incompatible configuration: {exc}"})
             continue
 
-        ep = (dev_payload["protocol"], host.lower(), int(dev_payload["port"]))
-        if ep in endpoints:
+        ep_keys = _endpoint_keys(
+            dev_payload["protocol"], host, int(dev_payload["port"]),
+            bool(dev_payload.get("multicast", False)), int(dev_payload.get("universe", 1) or 1),
+            int(dev_payload.get("universe_size", 510) or 510),
+            int(dev_payload.get("channel_offset", 0) or 0),
+            int(dev_payload.get("pixel_count", 1) or 1), len(str(dev_payload.get("channels", "RGB"))),
+        )
+        conflict = next((k for k in ep_keys if k in endpoints), None)
+        if conflict is not None:
+            detail = (f"sACN {host}:{dev_payload['port']} universe {conflict[3]}"
+                      if conflict[0] == "sacn" else f"DDP {host}:{dev_payload['port']}")
             warnings.append(
-                f"device {dev_id!r}: endpoint {dev_payload['protocol']} {host}:{dev_payload['port']} "
-                f"already used by device {endpoints[ep]!r}; skipped to avoid competing streams"
+                f"device {dev_id!r}: endpoint {detail} already used by device "
+                f"{endpoints[conflict]!r}; skipped to avoid competing streams"
             )
             skipped.append({"id": dev_id, "reason": "endpoint already configured"})
             continue
-        endpoints[ep] = final_id
+        for k in ep_keys:
+            endpoints[k] = final_id
         if dev_payload["protocol"] == "sacn" and dev_payload["multicast"]:
             warnings.append(
                 f"device {dev_id!r}: sACN multicast enabled; receivers must join universe "
-                f"multicast group(s); multicast on Wi-Fi is lossy"
+                "multicast group(s); multicast on Wi-Fi is lossy"
             )
+        if dev_payload["protocol"] == "sacn":
+            universe_start = int(dcfg.get("universe", 1))
+            universe_end = dcfg.get("universe_end")
+            try:
+                ue = int(universe_end) if universe_end is not None else universe_start
+            except (TypeError, ValueError):
+                ue = universe_start
+            if ue != universe_start:
+                warnings.append(
+                    f"device {dev_id!r}: LedFx spans universes {universe_start}–{ue}; ChromaFlow "
+                    "starts at the configured universe and allocates additional universes from pixel_count "
+                    "and universe_size; verify the slot range"
+                )
 
         fixtures_here: list[dict[str, Any]] = []
-        profile = "pixel-rgbw" if dev_payload["channels"] == "RGBW" else "pixel-rgb"
 
         def add_segment(seg_name: str, s: int, e: int, rev: bool, note: str) -> None:
             if s < 0 or e > pixel_count or s >= e:
@@ -261,67 +426,87 @@ def build_import_plan(store, raw: Any, *, overwrite: bool = False) -> dict[str, 
                         f"{k['name']!r}; skipped (overlapping patches are rejected)"
                     )
                     return
+            one = (e - s) == 1
+            if dev_payload["channels"] == "RGBW":
+                prof = "point-rgbw" if one else "pixel-rgbw"
+            else:
+                prof = "point-rgb" if one else "pixel-rgb"
+            fixture_name = name if seg_name.strip().lower() == name.strip().lower() else f"{name}: {seg_name}"
             fixtures_here.append({
                 "id": unique_id(_slug(f"ledfx-{final_id}-{seg_name}"), used_ids),
-                "name": f"{name}: {seg_name}",
+                "name": fixture_name,
                 "device_id": final_id,
-                "profile": profile,
+                "profile": prof,
                 "pixel_count": e - s,
                 "start_pixel": s,
                 "reverse": rev,
                 "notes": note,
             })
 
-        # Segments from device config / nested virtuals
-        for i, seg in enumerate(_extract_segments(str(raw_dev.get("id") or final_id), raw_dev)):
-            rng = _segment_range(seg, pixel_count)
-            if rng is None:
+        # Virtuals targeting this device. LedFx 2.x /api/config stores segments as
+        # [device_id, start, inclusive_end, reverse]; older configs use object segments.
+        my_vsegs = [vs for vs in all_vsegs if str(vs.get("target")) == raw_id]
+        excluded_here: list[str] = []
+        for vs in my_vsegs:
+            vlabel = str(vs.get("virtual_name") or vs.get("name") or "")
+            if _is_specialized(vlabel, vs.get("name")):
+                s_i = int(vs.get("start") or 0)
+                e_raw = vs.get("end")
+                e_i = pixel_count if e_raw is None else int(e_raw)
+                specialized.append({
+                    "id": f"{dev_id}:{vs.get('virtual_id')}",
+                    "device_id": dev_id,
+                    "name": vlabel,
+                    "type": dtype,
+                    "channel_range": [s_i, max(s_i, e_i - 1)],
+                    "reason": "LedFx virtual name indicates a motor/laser/motion output; excluded "
+                              "from generic colour import (non-colour/specialized channel)",
+                })
+                excluded_here.append(vlabel)
                 continue
-            s, e, rev = rng
-            seg_name = str(seg.get("name") or f"segment-{s}-{e}-{i}")
-            add_segment(seg_name, s, e, rev, "Imported LedFx segment (unplaced until mapped in a space)")
+            s_i = int(vs.get("start") or 0)
+            e_raw = vs.get("end")
+            e_i = pixel_count if e_raw is None else int(e_raw)
+            display_vname = str(vs.get("name") or vlabel)
+            if display_vname.lower().startswith(name.lower() + " "):
+                display_vname = display_vname[len(name) + 1:].strip() or display_vname
+            add_segment(display_vname, s_i, e_i, bool(vs.get("reverse")),
+                        f"Imported from LedFx virtual {vs.get('virtual_id')}")
 
-        # Top-level virtuals: only import segments that name a concrete device in this export.
-        virtuals = cfg.get("virtuals")
-        if isinstance(virtuals, dict):
-            for vid, vobj in virtuals.items():
-                if not isinstance(vobj, dict):
-                    continue
-                vcfg = vobj.get("config") if isinstance(vobj.get("config"), dict) else {}
-                target_device = vcfg.get("device_id") or vcfg.get("device") or vobj.get("device_id")
-                vsegs = vcfg.get("segments") if isinstance(vcfg.get("segments"), list) else []
-                if not vsegs:
-                    continue
-                if target_device is None:
-                    warnings.append(
-                        f"virtual {vid!r}: {len(vsegs)} segment range(s), but no explicit device_id field; "
-                        "LedFx virtuals are audio-reactive mappings and were not imported automatically"
-                    )
-                    continue
-                if str(target_device) not in {str(d.get("id")) for d in _devices_list(cfg)}:
-                    warnings.append(
-                        f"virtual {vid!r}: references device {target_device!r} not present in this export; skipped"
-                    )
-                    continue
-                if str(target_device) != str(raw_dev.get("id")):
-                    continue
-                for i, seg in enumerate(vsegs):
-                    if not isinstance(seg, dict):
-                        continue
-                    rng = _segment_range(seg, pixel_count)
-                    if rng is None:
-                        continue
-                    s, e, rev = rng
-                    add_segment(str(seg.get("name") or f"{vid}-{i}"), s, e, rev,
-                                f"Imported from virtual {vid}")
+        if excluded_here:
+            warnings.append(
+                f"device {dev_id!r}: excluded {len(excluded_here)} specialized virtual(s) from generic "
+                f"colour import: {', '.join(sorted(set(excluded_here)))}"
+            )
+        if "spooboola" in name.lower() or "spooboola" in dev_id.lower():
+            color_map = ", ".join(
+                f"{f['name'].split(': ')[-1]}@{f['start_pixel']}" for f in sorted(
+                    fixtures_here, key=lambda f: f["start_pixel"])
+            )
+            warnings.append(
+                f"device {dev_id!r}: Spooboola colour outputs imported at {color_map} from LedFx "
+                "virtual names (one DDP pixel per logical output); motor/laser virtuals excluded. "
+                "Verify firmware/DDP layout and the RGBW-ball stream format before enabling."
+            )
 
-        if not fixtures_here:
-            # Default full-device fixture when no explicit segments were defined.
+        if my_vsegs and not fixtures_here:
+            warnings.append(
+                f"device {dev_id!r}: no colour fixtures remain after segment filtering; device skipped"
+            )
+            skipped.append({"id": dev_id, "reason": "no colour fixtures after specialized/segment filtering"})
+            continue
+        if not my_vsegs and not fixtures_here:
+            # Default full-device fixture when no virtuals/segments were defined.
+            one = pixel_count == 1
+            if dev_payload["channels"] == "RGBW":
+                prof = "point-rgbw" if one else "pixel-rgbw"
+            else:
+                prof = "point-rgb" if one else "pixel-rgb"
             fixtures_here.append({
                 "id": unique_id(_slug(f"ledfx-{final_id}-all"), used_ids),
                 "name": f"{name} (full output)",
                 "device_id": final_id,
-                "profile": profile,
+                "profile": prof,
                 "pixel_count": pixel_count,
                 "start_pixel": 0,
                 "reverse": False,
@@ -331,25 +516,35 @@ def build_import_plan(store, raw: Any, *, overwrite: bool = False) -> dict[str, 
         plan_devices.append(dev_payload)
         plan_fixtures.extend(fixtures_here)
 
+    if plan_devices:
+        warnings.append(
+            "Imported devices are created output-disabled. Stop/release the same endpoints in LedFx "
+            "before enabling ChromaFlow output to avoid competing streams."
+        )
     # auto_activate stays false: importing never starts output.
+    meta = meta or {}
     return {
         "dry_run": True,
         "applied": False,
-        "ledfx_version": cfg.get("configuration_version"),
+        "ledfx_version": meta.get("version"),
+        "configuration_version": cfg.get("configuration_version"),
+        "source": meta.get("source"),
         "devices": plan_devices,
         "fixtures": plan_fixtures,
         "unsupported": unsupported,
+        "specialized": specialized,
         "skipped": skipped,
         "warnings": warnings,
         "counts": {"devices": len(plan_devices), "fixtures": len(plan_fixtures),
-                   "unsupported": len(unsupported), "skipped": len(skipped)},
+                   "unsupported": len(unsupported), "specialized": len(specialized),
+                   "skipped": len(skipped)},
         "transmits_output": False,
     }
 
 
 def import_ledfx(store, raw: Any, *, dry_run: bool = True, confirm: bool = False,
-                 overwrite: bool = False) -> dict[str, Any]:
-    plan = build_import_plan(store, raw, overwrite=overwrite)
+                 overwrite: bool = False, meta: dict[str, Any] | None = None) -> dict[str, Any]:
+    plan = build_import_plan(store, raw, overwrite=overwrite, meta=meta)
     plan["dry_run"] = bool(dry_run)
     if dry_run:
         return plan
@@ -423,7 +618,7 @@ def audit_host() -> dict[str, Any]:
             "configuration_version": cfg.get("configuration_version"),
             "devices": devs,
             "device_types": types,
-            "virtual_count": len(cfg.get("virtuals") or {}) if isinstance(cfg.get("virtuals"), dict) else 0,
+            "virtual_count": len(cfg.get("virtuals")) if isinstance(cfg.get("virtuals"), (dict, list)) else 0,
         }
     except Exception as exc:  # noqa: BLE001
         report["note"] = f"Found config but could not parse it: {exc}"

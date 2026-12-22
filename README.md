@@ -47,7 +47,7 @@ chromaflow export PATH [--data-dir DIR]
 chromaflow version
 ```
 
-- `import-ledfx` is a metadata-only import. It reads DDP/WLED(source-as-DDP)/E1.31 entries, reports every unsupported device type and unknown field, and never transmits or modifies the LedFx install. `--apply` writes to the local ChromaFlow DB only.
+- `import-ledfx` accepts a local `config.json` or a read-only LedFx URL (`http://host:8888`, which fetches `/api/info` and `/api/config` without transmitting). It handles LedFx 2.x list-style virtuals with inclusive segment ends, `rgbw_led`, per-universe sACN endpoints on a shared host, dummy/virtual-only devices, and excludes motor/laser/specialized virtuals from generic colour import. Imported devices are always created **output-disabled**; reports list every unsupported device, skipped item, specialized channel and warning. Never transmits or modifies the LedFx install. `--apply` writes to the local ChromaFlow DB only.
 - For remote (non-loopback) access, provide `--api-token` or `CHROMAFLOW_API_TOKEN`, or configure a token from localhost first. Do not expose unauthenticated control to the public internet.
 - `demo` loads a preview-only dataset: all demo devices stay output-disabled and released.
 
@@ -91,7 +91,11 @@ LedFx config formats evolve and its documentation was unreachable from the build
 
 ## Project status
 
-Implemented and software-verified (backend tests, frontend build, and headless browser passes over the UI including the 3D Spaces editor). **Not yet validated on physical hardware**: generated DDP and E1.31 frames have been checked against codec tests and loopback UDP only — not against a real WLED or sACN receiver. LedFx import schema is unverified against a real LedFx export, and Spooboola firmware/channel profiles have not been audited. See [docs/IMPLEMENTATION_PLAN.md](docs/IMPLEMENTATION_PLAN.md) for the roadmap and open hardware validation items.
+Core software is implemented and software-verified (tests, frontend build, headless browser passes over the UI including the 3D Spaces editor).
+
+Real hardware data has been pulled read-only from a live LedFx 2.2.1 instance and imported (24 devices, 27 fixtures; all output-disabled) — see [docs/LEDFX_AUDIT.md](docs/LEDFX_AUDIT.md). Imported WLEDs are treated as DDP targets; dummy devices are reported unsupported and Spooboola motor/laser channels are excluded from colour rendering.
+
+**Not yet validated on physical hardware**: generated DDP and E1.31 frames have been checked against codec tests and loopback UDP only — not yet sent to real WLED or sACN receivers. Spooboola firmware channel layout still needs verification, and real LedFx configs (now audited) may expose device types outside the supported set. See [docs/IMPLEMENTATION_PLAN.md](docs/IMPLEMENTATION_PLAN.md) for the roadmap and open validation items.
 
 ## Documentation
 
