@@ -2,6 +2,7 @@ import { api } from "../api";
 import { clone, h, mount } from "../dom";
 import { FAMILIES, effectFamily, effectGradient, gradientCss, generatorFamily, isAudioEffect, isAudioLayer, liveTargetLabel, onIntent } from "../fxmeta";
 import { icon } from "../icons";
+import { media, previewUrl, refreshMedia, subscribeMedia } from "../media";
 import { MOD_KEY } from "../palette";
 import { errorMessage, store } from "../store";
 import { openPaletteManager } from "./palettes";
@@ -64,13 +65,27 @@ function layerPaletteStops(layer: any, gen: any): any[] | null {
     const stops = paletteStops(layer.palette_ref);
     if (stops.length) return stops;
   }
+  const pn = paletteParamName(gen);
+  const named = pn ? layer.params?.[pn] : null;
+  if (typeof named === "string" && paletteStops(named).length) return paletteStops(named);
   return gen?.palette_default ? paletteStops(gen.palette_default) : null;
+}
+
+/** Name of a generator's palette-type parameter (e.g. image / game_of_life `palette`), if it has one. */
+function paletteParamName(gen: any): string | null {
+  return (gen?.params || []).find((s: any) => s.type === "palette")?.name ?? null;
 }
 
 function inferPaletteName(layer: any, gen: any): string {
   const def = gen?.palette_default || "white";
   if (layer.palette_ref) return layer.palette_ref;
-  if (!layer.palette) return def;
+  if (!layer.palette) {
+    // a layer saved through the API may select its palette only through the generator's palette parameter
+    const pn = paletteParamName(gen);
+    const named = pn ? layer.params?.[pn] : null;
+    if (typeof named === "string" && store.catalog?.palettes?.some((p: any) => p.id === named)) return named;
+    return def;
+  }
   for (const p of store.catalog?.palettes || []) {
     if (JSON.stringify(p.stops) === JSON.stringify(layer.palette)) return p.id;
   }
@@ -560,6 +575,40 @@ export function renderEffects(root: HTMLElement): () => void {
     );
   }
 
+  /** Asset picker for `image` layers: a select of the media library (uploads + built-ins), or text when it is unavailable. */
+  function assetControl(spec: any, layer: any, set: (v: any) => void): HTMLElement {
+    const val = String(layer.params[spec.name] ?? spec.default ?? "");
+    const hint = h(
+      "span",
+      { class: "muted small" },
+      media.status && !media.status.pillow ? "Pillow is missing, so only built-in pictures are available. " : "",
+      "Upload files in ",
+      h("a", { href: "#/media", target: "_blank", rel: "noopener", text: "Media" }),
+      ".",
+    );
+    if (!media.loaded || media.error || media.assets.length === 0) {
+      const input = textInput(val, { onInput: (v) => set(v.trim()) });
+      return labeled(spec.label, h("div", { class: "stack-tight" }, input, h("span", { class: "muted small", text: media.loaded ? (media.error ? `Media list unavailable (${media.error}); type an asset name.` : "No assets yet; type an asset name.") : "Loading assets…" }), hint));
+    }
+    const opts: Array<{ value: string; label: string }> = [{ value: "", label: "— none (idle shimmer) —" }];
+    for (const a of media.assets) {
+      if (a.kind === "invalid") continue;
+      opts.push({ value: a.name, label: a.builtin ? `Built-in · ${a.label || a.name}` : a.name });
+    }
+    if (val && !opts.some((o) => o.value === val)) opts.push({ value: val, label: `${val} (missing)` });
+    const thumb = h("img", { class: "media-param-thumb", alt: "", draggable: false }) as HTMLImageElement;
+    const showThumb = (name: string) => {
+      const a = media.assets.find((x) => x.name === name);
+      thumb.style.display = "none";
+      if (!a || a.kind === "invalid") return;
+      previewUrl(a).then((url) => { thumb.src = url; thumb.style.display = ""; }).catch(() => undefined);
+    };
+    const sel = selectEl(opts, val, (v) => { set(v); showThumb(v); });
+    const refresh = iconBtn("refresh", "Refresh media list", () => { void refreshMedia(); });
+    showThumb(val);
+    return labeled(spec.label, h("div", { class: "stack-tight" }, h("div", { class: "row gap-sm align-center" }, thumb, sel, refresh), val && !media.assets.some((a) => a.name === val) ? h("span", { class: "media-error small", text: "This asset does not exist; the layer shows an idle shimmer." }) : null, hint));
+  }
+
   function renderParamControl(spec: any, layer: any): HTMLElement {
     const name = spec.name;
     const val = layer.params[name] ?? spec.default;
@@ -567,6 +616,7 @@ export function renderEffects(root: HTMLElement): () => void {
       layer.params[name] = v;
       markDirty();
     };
+    if (layer.type === "image" && name === "asset") return assetControl(spec, layer, set);
     if (spec.type === "number") {
       const s = slider(Number(val), spec.min, spec.max, spec.step ?? 0.01, (v) => set(v), { unit: spec.unit ? ` ${spec.unit}` : "" });
       return labeled(spec.label, s);
@@ -621,6 +671,8 @@ export function renderEffects(root: HTMLElement): () => void {
         layer.palette = paletteStops(v);
         delete layer.palette_ref;
       }
+      const pn = paletteParamName(gen);
+      if (pn && v !== "__custom") layer.params[pn] = v; // keep the generator's palette parameter in step
       markDirty();
       buildEditor();
     });
@@ -874,6 +926,7 @@ export function renderEffects(root: HTMLElement): () => void {
       ),
     );
     for (const spec of gen?.params || []) {
+      if (spec.type === "palette") continue; // chosen with the layer palette selector below (built-in and custom palettes)
       paramsGrid.appendChild(renderParamControl(spec, layer));
     }
     bodyEl.appendChild(paramsGrid);
@@ -1222,6 +1275,16 @@ export function renderEffects(root: HTMLElement): () => void {
     if (!disposed) renderLiveControls();
   });
 
+  // Image layers pick their asset from the media library: load it, and refresh the editor once it arrives.
+  let mediaSig = "";
+  const unsubMedia = subscribeMedia(() => {
+    const sig = media.assets.map((a) => `${a.name}:${a.mtime}`).join("|") + (media.error || "") + String(media.loaded);
+    if (disposed || sig === mediaSig) return;
+    mediaSig = sig;
+    if (draft?.layers?.some((l: any) => l.type === "image")) buildEditor();
+  });
+  void refreshMedia();
+
   buildChips();
   buildList();
   if (store.entities.effects.length > 0) selectEffect(store.entities.effects[0].id);
@@ -1232,6 +1295,7 @@ export function renderEffects(root: HTMLElement): () => void {
     disposed = true;
     unsub();
     unsubEngine();
+    unsubMedia();
     offNew();
     offSelect();
     window.removeEventListener("keydown", onKeyDown);

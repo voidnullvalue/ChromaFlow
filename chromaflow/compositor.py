@@ -15,6 +15,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
 
 import numpy as np
@@ -22,6 +23,7 @@ import numpy as np
 from . import effects as fx
 from . import geometry as geo
 from .audio import SILENT, AudioSnapshot
+from .media import MediaLibrary
 from .models import PROFILES
 
 BPP = {"RGB": 3, "RGBW": 4}
@@ -49,8 +51,13 @@ class AssignmentTargets:
 
 
 class Compositor:
-    def __init__(self, store, audio_provider: Callable[[], AudioSnapshot] | None = None):
+    def __init__(self, store, audio_provider: Callable[[], AudioSnapshot] | None = None,
+                 media: MediaLibrary | None = None):
         self.store = store
+        # Uploaded images / GIFs for ``image`` layers: ``<data-dir>/media`` next to the database.
+        db_path = getattr(store, "db_path", None)
+        self.media = media if media is not None else (
+            MediaLibrary(Path(db_path).parent / "media") if db_path is not None else None)
         # Supplies the current audio snapshot when a caller does not pass one explicitly
         # (previews, ad-hoc renders). ``None`` means "no audio": effects see deterministic silence.
         self.audio_provider = audio_provider
@@ -265,7 +272,7 @@ class Compositor:
         if not target.targets or target.coords is None:
             return out
         colors = fx.render_effect(target.effect, target.coords, t, overrides, audio=self.current_audio(audio),
-                                  palettes=self.custom_palettes())
+                                  palettes=self.custom_palettes(), media=self.media)
         offset = 0
         for tgt in target.targets:
             k = len(tgt.coords)

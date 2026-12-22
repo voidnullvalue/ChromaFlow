@@ -13,6 +13,7 @@ import { renderSpaces } from "./views/spaces";
 import { renderGroups } from "./views/groups";
 import { renderAudio } from "./views/audio";
 import { renderEffects } from "./views/effects";
+import { renderMedia } from "./views/media";
 import { renderScenes } from "./views/scenes";
 import { renderAutomation } from "./views/automation";
 import { renderDiagnostics } from "./views/diagnostics";
@@ -34,6 +35,7 @@ const ROUTES: Route[] = [
   { id: "groups", section: "Control", label: "Groups", icon: "groups", desc: "Reusable fixture and pixel selections", render: renderGroups },
   { id: "audio", section: "Control", label: "Audio", icon: "audio", desc: "Audio input, analysis settings and live meters for audio-reactive effects", render: renderAudio },
   { id: "effects", section: "Create", label: "Effects", icon: "effects", desc: "Layered spatial effect designer", render: renderEffects },
+  { id: "media", section: "Create", label: "Media", icon: "image", desc: "Images and GIFs for spatial Image / GIF effect layers", render: renderMedia },
   { id: "scenes", section: "Create", label: "Scenes", icon: "scenes", desc: "Group assignments, priorities and transitions", render: renderScenes },
   { id: "automation", section: "System", label: "Automation", icon: "automation", desc: "Playlists, schedules, MQTT, engine settings, backup", render: renderAutomation },
   { id: "diagnostics", section: "System", label: "Diagnostics", icon: "diagnostics", desc: "Frame timing, packet counters and device state", render: renderDiagnostics },

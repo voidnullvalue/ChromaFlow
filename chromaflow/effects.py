@@ -375,13 +375,16 @@ class Ctx:
     # Instantaneous values of keyframed rate parameters (``p`` holds their running average, see
     # Generator.rates). Only event generators that convert phase back to seconds need these.
     now: dict[str, float] = field(default_factory=dict)
+    # The media library (uploaded images / GIFs) for generators that read assets; ``None`` when the
+    # caller has none, in which case only built-in assets resolve. See chromaflow.media.
+    media: Any = None
 
 
 # Parameters that multiply time (rates) or divide it (periods). Animating one of these must advance
 # the motion by its integral: evaluating speed(t) * t directly makes the pattern lurch by speed'(t) * t,
 # i.e. ever more violently the longer the engine has been running.
 _RATE_NAMES = frozenset({"speed", "hue_speed", "rotation", "rate", "drift", "fall", "base_speed"})
-_PERIOD_NAMES = frozenset({"period", "cycle_seconds", "palette_cycle_seconds", "fade_seconds"})
+_PERIOD_NAMES = frozenset({"period", "cycle_seconds", "palette_cycle_seconds", "fade_seconds", "step_seconds"})
 
 
 @dataclass
@@ -396,6 +399,8 @@ class Generator:
     audio: bool = False  # reacts to the audio snapshot (shown with an AUDIO badge in the GUI)
     # Parameters integrated over time when keyframed; None = every parameter in _RATE_NAMES.
     rates: tuple[str, ...] | None = None
+    # Optional cross-parameter validation of the coerced parameters; raises ValidationError.
+    check: Callable[[dict[str, Any]], None] | None = None
 
     def __post_init__(self) -> None:
         if self.rates is None:
@@ -1746,7 +1751,7 @@ _register(Generator(
 
 # Audio-reactive, kinetic and further spatial generator families register themselves into GENERATORS. They are
 # imported here (after the shared helpers and the registry exist) to avoid a circular import.
-from . import effects_audio, effects_kinetic, effects_ledfx, effects_spatial  # noqa: E402,F401
+from . import effects_audio, effects_kinetic, effects_ledfx, effects_media, effects_spatial  # noqa: E402,F401
 
 BLEND_MODES = [
     {"value": "normal", "label": "Normal (replace)"},
@@ -1849,6 +1854,8 @@ def validate_params(gen_type: str, params: dict[str, Any] | None) -> dict[str, A
             raise ValidationError("custom_dir must be a non-zero vector when direction is custom")
     if "axis" in specs and "up" in specs and out["axis"] == out["up"]:
         raise ValidationError(f"{gen_type}: axis and up must be different axes")
+    if gen.check is not None:
+        gen.check(out)
     return out
 
 
@@ -2085,14 +2092,17 @@ def transform_coords(coords: np.ndarray, tf: dict[str, Any] | None, t: float) ->
 def render_effect(effect: dict[str, Any], coords: np.ndarray, t: float,
                   overrides: dict[str, dict[str, float]] | None = None,
                   audio: AudioSnapshot | None = None,
-                  palettes: dict[str, list[dict[str, Any]]] | None = None) -> np.ndarray:
+                  palettes: dict[str, list[dict[str, Any]]] | None = None,
+                  media: Any = None) -> np.ndarray:
     """Render an effect to linear RGB (N,3) at time t for normalized coords (N,3).
 
     ``audio`` is the frame's shared analysis snapshot; ``None`` means silence, so audio-reactive
     generators render their deterministic idle state. ``overrides`` (layer index -> {param: value})
     replace stored values *and* keyframes, so an explicit override is never silently ignored.
     ``palettes`` maps custom palette ids to stops (see :func:`custom_palette_map`) for layers that
-    reference one; an unknown name falls back to the generator's default palette.
+    reference one; an unknown name falls back to the generator's default palette. ``media`` is the
+    :class:`chromaflow.media.MediaLibrary` that ``image`` layers read assets from (``None``: only built-in
+    assets resolve and anything else renders the idle pattern).
     """
     audio = audio if audio is not None else SILENT
     coords = np.asarray(coords, dtype=float)
@@ -2138,7 +2148,7 @@ def render_effect(effect: dict[str, Any], coords: np.ndarray, t: float,
         if not palette:
             raise ValidationError("palette must contain at least one color stop")
         layer_coords = transform_coords(coords, layer.get("transform"), float(t))
-        ctx = Ctx(coords=layer_coords, t=float(t), p=params, palette=palette, audio=audio, now=now)
+        ctx = Ctx(coords=layer_coords, t=float(t), p=params, palette=palette, audio=audio, now=now, media=media)
         layer_rgb = gen.fn(ctx)
         if not np.isfinite(layer_rgb).all():  # NaN survives clipping and would poison later layers
             layer_rgb = np.nan_to_num(layer_rgb, nan=0.0, posinf=1.0, neginf=0.0)
@@ -2596,9 +2606,98 @@ def preset_effects() -> list[dict[str, Any]]:
     presets.extend(new_presets)
     presets.extend(_audio_kinetic_presets())
     presets.extend(_ledfx_gap_presets())
+    presets.extend(_media_presets())
     for e in presets:
         validate_effect(e)
     return presets
+
+
+def _media_presets() -> list[dict[str, Any]]:
+    """Spatial picture / GIF and cellular-automaton showcases. They use built-in assets, so they render
+    on a fresh install without Pillow or any uploaded file."""
+    return [
+        {
+            "id": "preset-neon-sign", "name": "Neon Sign",
+            "description": "A glowing neon sign picture (built-in image) letterboxed on the front wall, with "
+                           "a slowly breathing second copy recoloured by the palette as its halo and a gentle "
+                           "tube flicker. Swap the asset for your own logo in the Media library. 20 s loop.",
+            "coordinate_mode": "group", "loop_duration": 20.0,
+            "layers": [
+                _layer("solid", color="#030208"),
+                _layer("image", asset="builtin:neon-sign", plane="auto", fit="fit", aspect=2.0,
+                       sampling="bilinear",
+                       keyframes={"brightness": _kf((0, 1.0), (6, 0.88), (6.4, 1.1), (7, 0.9), (12, 1.05),
+                                                    (20, 1.0), easing="linear")}),
+                _layer("image", "neon", blend="screen", opacity=0.22, asset="builtin:neon-sign", plane="auto",
+                       fit="fit", aspect=2.0, palette_mode="palette", brightness=1.2,
+                       keyframes={"zoom": _kf((0, 1.0), (10, 1.18), (20, 1.0))}),
+            ],
+        },
+        {
+            "id": "preset-gif-wall", "name": "GIF Wall",
+            "description": "An animated GIF-style loop (built-in plasma) plays across the plane like a video "
+                           "wall, with a hue-remapped, flipped and rotated copy scrolling over it. Upload your "
+                           "own GIF and set the asset to play it. 24 s loop.",
+            "coordinate_mode": "group", "loop_duration": 24.0,
+            "layers": [
+                _layer("image", asset="builtin:plasma-loop", plane="auto", fit="fill", aspect=1.0,
+                       keyframes={"speed": _kf((0, 0.8), (12, 1.6), (24, 0.8))}),
+                _layer("image", "aurora", blend="overlay", opacity=0.55, asset="builtin:plasma-loop",
+                       plane="auto", fit="fill", palette_mode="hue", flip_h=True, rotation="90", wrap=True,
+                       scroll_x=0.06, speed=0.5, saturation=1.2, sampling="nearest",
+                       keyframes={"scroll_y": _kf((0, -0.04), (12, 0.06), (24, -0.04))}),
+            ],
+        },
+        {
+            "id": "preset-pixel-marquee", "name": "Pixel Marquee",
+            "description": "Crisp pixel-art sprites (built-in strip) scroll endlessly across the plane with a "
+                           "speed that ebbs and flows, over a dark backdrop and sparse sparkles. Strips and "
+                           "single lights read a row of the picture. 30 s loop.",
+            "coordinate_mode": "group", "loop_duration": 30.0,
+            "layers": [
+                _layer("solid", color="#04030c"),
+                _layer("image", asset="builtin:pixel-sprites", plane="auto", fit="fill", aspect=2.0,
+                       sampling="nearest", wrap=True, scroll_x=0.12, brightness=1.1, saturation=1.1,
+                       keyframes={"scroll_x": _kf((0, 0.08), (15, 0.2), (30, 0.08))}),
+                _layer("sparkle", "white", blend="add", opacity=0.25, density=40.0, density_ratio=0.1,
+                       rate=0.5, sharpness=3.0, base=0.0, amplitude=0.8, palette_span=0.0,
+                       palette_offset=0.0, seed=11),
+            ],
+        },
+        {
+            "id": "preset-retro-life", "name": "Retro Life",
+            "description": "Conway's Game of Life in green phosphor on a dark board with fading trails and "
+                           "pixel gaps, restarting from a fresh seeded board every 240 generations, under a "
+                           "faint CRT hum. Seeded and deterministic. 30 s loop.",
+            "coordinate_mode": "group", "loop_duration": 30.0,
+            "layers": [
+                _layer("game_of_life", grid_w=40, grid_h=24, seed=7, rule="conway", step_seconds=0.25,
+                       density=0.32, restart_after=240, wrap=True, plane="auto", color_mode="colors",
+                       alive_color="#62ff7c", dead_color="#020a05", background="#000000", trail=0.72,
+                       gap=0.5,
+                       keyframes={"trail": _kf((0, 0.6), (15, 0.82), (30, 0.6))}),
+                _layer("breathe", "white", blend="multiply", period=5.0, min_brightness=0.82,
+                       max_brightness=1.0, phase=0.0, axis="none", palette_span=0.0, palette_offset=0.0,
+                       palette_cycle_seconds=0.0),
+            ],
+        },
+        {
+            "id": "preset-life-bloom", "name": "Life Bloom",
+            "description": "HighLife blooms coloured by cell age (newborn to veteran through the palette) "
+                           "with long glowing trails, plus a slower Seeds layer in warm embers added on "
+                           "top. Wraps around the edges; restarts regularly. 40 s loop.",
+            "coordinate_mode": "group", "loop_duration": 40.0,
+            "layers": [
+                _layer("game_of_life", "aurora", grid_w=36, grid_h=24, seed=21, rule="highlife",
+                       step_seconds=0.4, density=0.27, restart_after=200, wrap=True, plane="auto",
+                       color_mode="age", dead_color="#010208", trail=0.86, gap=0.0,
+                       keyframes={"brightness": _kf((0, 0.75), (20, 1.0), (40, 0.75))}),
+                _layer("game_of_life", "ember", blend="add", opacity=0.45, grid_w=24, grid_h=16, seed=5,
+                       rule="seeds", step_seconds=0.6, density=0.08, restart_after=60, wrap=True,
+                       plane="auto", color_mode="position", dead_color="#000000", trail=0.5, gap=0.0),
+            ],
+        },
+    ]
 
 
 def _ledfx_gap_presets() -> list[dict[str, Any]]:

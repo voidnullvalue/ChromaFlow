@@ -199,6 +199,24 @@ at once, each with its own noise field. Its defaults are among the tables above.
 | `preset-breathing-warm` | 0.1 | 0.6 | 1.3 |
 | `preset-solid-warm` | 0.1 | 0.1 | 0.5 |
 
+### Media and simulation generators
+
+CPU ms per frame (best of 3, same host as above). `image` cost is dominated by the four-corner bilinear
+gather plus, when enabled, the sRGB round trip of brightness/saturation/contrast or palette recolouring;
+decoding happens once per asset revision and is cached (bounded LRU). `game_of_life` costs one grid
+lookup per pixel plus at most one generation step per rendered frame (evolved grids come from a bounded
+replay cache).
+
+| Generator / preset | 1k px | 5k px | 20k px |
+| --- | ---: | ---: | ---: |
+| `image` (defaults) | 1.3 | 4.6 | 17.6 |
+| `game_of_life` (defaults) | 0.7 | 1.7 | 8.0 |
+| `preset-neon-sign` (2 image layers, one palette-recoloured) | 3.1 | 13.6 | 51.8 |
+| `preset-gif-wall` (2 image layers, hue recolour) | 3.2 | 12.5 | 44.7 |
+| `preset-pixel-marquee` | 1.5 | 4.9 | 24.9 |
+| `preset-retro-life` | 1.0 | 2.3 | 12.1 |
+| `preset-life-bloom` (2 simulations) | 1.4 | 4.2 | 17.0 |
+
 ## Notes
 
 - Render and encode only: network, receivers and browser previews are excluded.

@@ -624,9 +624,9 @@ _TABLE: dict[str, tuple[str, Any, bool]] = {
 
 _UNSUPPORTED_RE = [
     (re.compile(r"gif|image|video|webcam|camera|imageplayer|screen"),
-     "image/GIF/video/webcam effects need asset storage and a 2-D mapping model; not implemented"),
+     "image/GIF effects need asset storage the importer cannot fill from LedFx (upload the picture in Media and add an image layer by hand); video/webcam effects are not implemented"),
     (re.compile(r"gameoflife|life2d|sentry"),
-     "stateful simulation effects are not supported (ChromaFlow effects are stateless functions of time)"),
+     "stateful simulation effects (Game of Life) are not translated by the importer; add a game_of_life layer in the Effects designer instead"),
     (re.compile(r"blender|clone|mask|copy"),
      "composite effects that reference other virtuals have no equivalent; rebuild them with layers and blend modes"),
 ]

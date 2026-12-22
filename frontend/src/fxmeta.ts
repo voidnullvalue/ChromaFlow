@@ -7,7 +7,7 @@ export interface PaletteStop {
   color: string;
 }
 
-export const FAMILIES = ["Classic", "Audio", "Motion", "Atmospheric", "Nature", "Sci-fi", "Party"] as const;
+export const FAMILIES = ["Classic", "Audio", "Motion", "Atmospheric", "Nature", "Sci-fi", "Party", "Media", "Simulation"] as const;
 export type Family = (typeof FAMILIES)[number];
 
 const GENERATOR_FAMILY: Record<string, Family> = {
@@ -27,6 +27,8 @@ const GENERATOR_FAMILY: Record<string, Family> = {
   concentric: "Motion", smoke: "Atmospheric", soap: "Atmospheric", lava_lamp: "Atmospheric", searchlights: "Party",
   // LedFx-gap generators: text/colour grade are classic; the rest react to audio
   number: "Classic", filter: "Classic", magnitude: "Audio", multi_bar: "Audio", bar: "Audio", bleep: "Audio",
+  // pictures / GIFs mapped onto a plane, and cellular-automaton simulations
+  image: "Media", game_of_life: "Simulation",
 };
 
 /** True for a generator that reacts to audio by default (catalog flag, with a fallback while the catalog loads). */

@@ -91,3 +91,49 @@ export async function api<T = any>(
   }
   return data as T;
 }
+
+async function failFrom(res: Response): Promise<never> {
+  const text = await res.text();
+  let data: any = null;
+  if (text) {
+    try {
+      data = JSON.parse(text);
+    } catch {
+      data = text;
+    }
+  }
+  const detail = data && typeof data === "object" ? (data as any).detail ?? data : data;
+  if (res.status === 401 || res.status === 403) {
+    window.dispatchEvent(new CustomEvent("chromaflow:unauthorized", { detail: detail || "API token required" }));
+  }
+  throw new ApiError(formatDetail(detail) || `HTTP ${res.status}`, res.status, data);
+}
+
+function authHeaders(extra: Record<string, string> = {}): Record<string, string> {
+  const token = getApiToken();
+  return token ? { ...extra, "X-API-Token": token } : extra;
+}
+
+/** Send raw bytes (e.g. a media file) with PUT and return the parsed JSON reply. */
+export async function apiUpload<T = any>(path: string, body: Blob, contentType: string): Promise<T> {
+  let res: Response;
+  try {
+    res = await fetch("/api" + path, { method: "PUT", headers: authHeaders({ "Content-Type": contentType }), body });
+  } catch (e: any) {
+    throw new ApiError(`Network error: ${e?.message || "upload failed"}`, 0);
+  }
+  if (!res.ok) return failFrom(res);
+  return (await res.json()) as T;
+}
+
+/** Fetch a binary resource (with the API token) as a Blob, e.g. for an <img> preview behind auth. */
+export async function apiBlob(path: string): Promise<Blob> {
+  let res: Response;
+  try {
+    res = await fetch("/api" + path, { headers: authHeaders() });
+  } catch (e: any) {
+    throw new ApiError(`Network error: ${e?.message || "request failed"}`, 0);
+  }
+  if (!res.ok) return failFrom(res);
+  return await res.blob();
+}

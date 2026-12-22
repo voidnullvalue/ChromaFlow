@@ -16,7 +16,7 @@ from typing import Any, Literal
 import numpy as np
 from fastapi import FastAPI, Query, Request, WebSocket, WebSocketDisconnect
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field
 from starlette.exceptions import HTTPException as StarletteHTTPException
@@ -29,6 +29,16 @@ from .engine import Engine, EngineError
 from .geometry import GeometryError
 from .ledfx import audit_host, import_ledfx
 from .ledfx_effects import parse_css_gradient
+from .media import (
+    EXTENSIONS,
+    FORMAT_MIME,
+    MAX_UPLOAD_BYTES,
+    MediaError,
+    MediaLibrary,
+    builtin_png,
+    check_name,
+    is_builtin,
+)
 from .models import ENTITY_MODELS, PROFILES, ValidationError, validate_model
 from .mqtt import MqttBridge
 from .storage import SCHEMA_VERSION, Conflict, NotFound, Store
@@ -402,6 +412,10 @@ def create_app(*, db_path: str | os.PathLike[str] | None = None,
     @app.exception_handler(ValidationError)
     async def _on_validation(request: Request, exc: ValidationError):
         return JSONResponse(status_code=400, content={"detail": str(exc)})
+
+    @app.exception_handler(MediaError)
+    async def _on_media_error(request: Request, exc: MediaError):
+        return JSONResponse(status_code=exc.status, content={"detail": str(exc)})
 
     @app.exception_handler(NotFound)
     async def _on_notfound(request: Request, exc: NotFound):
@@ -895,6 +909,66 @@ def create_app(*, db_path: str | os.PathLike[str] | None = None,
     @app.get("/api/preview/active")
     def preview_active():
         return {"origin": "preview-only", "transmits": False, **engine.live_pixels()}
+
+    # ------------------------------------------------------------------ media library (images / GIFs)
+
+    media_lib: MediaLibrary = engine.compositor.media or MediaLibrary(Path(store.db_path).parent / "media")
+
+    def _media_users() -> dict[str, list[dict[str, str]]]:
+        """asset name -> effects whose image layers use it."""
+        users: dict[str, list[dict[str, str]]] = {}
+        for eid, eff in store.view()["effects"].items():
+            for layer in eff.get("layers", []):
+                if layer.get("type") == "image":
+                    asset = (layer.get("params") or {}).get("asset")
+                    if isinstance(asset, str) and asset:
+                        entry = {"id": eid, "name": eff.get("name", eid)}
+                        if entry not in users.setdefault(asset, []):
+                            users[asset].append(entry)
+        return users
+
+    @app.get("/api/media/status")
+    def media_status():
+        return media_lib.status()
+
+    @app.get("/api/media")
+    def media_list():
+        users = _media_users()
+        return [{**m, "used_by": users.get(m["name"], [])} for m in media_lib.list_assets()]
+
+    @app.put("/api/media/{name}")
+    async def media_put(name: str, request: Request):
+        check_name(name)
+        declared = request.headers.get("content-length")
+        if declared and declared.isdigit() and int(declared) > MAX_UPLOAD_BYTES:
+            raise MediaError(f"file too large; at most {MAX_UPLOAD_BYTES // (1024 * 1024)} MiB", 413)
+        chunks: list[bytes] = []
+        total = 0
+        async for chunk in request.stream():
+            total += len(chunk)
+            if total > MAX_UPLOAD_BYTES:
+                raise MediaError(f"file too large; at most {MAX_UPLOAD_BYTES // (1024 * 1024)} MiB", 413)
+            chunks.append(chunk)
+        meta = await asyncio.to_thread(media_lib.save, name, b"".join(chunks), request.headers.get("content-type"))
+        return JSONResponse(status_code=200, content={**meta, "used_by": _media_users().get(name, [])})
+
+    @app.get("/api/media/{name}/meta")
+    def media_meta(name: str):
+        return {**media_lib.meta(name), "used_by": _media_users().get(name, [])}
+
+    @app.get("/api/media/{name}/raw")
+    def media_raw(name: str):
+        headers = {"Cache-Control": "no-cache", "X-Content-Type-Options": "nosniff",
+                   "Content-Security-Policy": "default-src 'none'; sandbox"}
+        if is_builtin(name):
+            return Response(builtin_png(name), media_type="image/png", headers=headers)
+        path = media_lib.path_for(name)
+        return FileResponse(path, media_type=FORMAT_MIME[EXTENSIONS[name.rpartition(".")[2].lower()]], headers=headers)
+
+    @app.delete("/api/media/{name}")
+    def media_delete(name: str):
+        media_lib.delete(name)
+        return {"deleted": name}
 
     # ------------------------------------------------------------------ integrations
 
