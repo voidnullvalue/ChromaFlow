@@ -1,6 +1,8 @@
 import { api } from "../api";
 import { clone, h, mount } from "../dom";
+import { FAMILIES, effectFamily, effectGradient, gradientCss, generatorFamily, liveTargetLabel, onIntent } from "../fxmeta";
 import { icon } from "../icons";
+import { MOD_KEY } from "../palette";
 import { errorMessage, store } from "../store";
 import {
   badge,
@@ -10,6 +12,7 @@ import {
   confirmDialog,
   downloadText,
   errorBox,
+  fixtureGridArt,
   iconBtn,
   labeled,
   modal,
@@ -21,6 +24,7 @@ import {
   slider,
   textInput,
   toast,
+  toggleSwitch,
 } from "../ui";
 
 function genCatalog(type: string): any {
@@ -39,13 +43,6 @@ function defaultLayer(type: string): any {
   const layer: any = { type, params, blend_mode: "normal", opacity: 1, enabled: true, keyframes: {} };
   if (gen?.palette_default) layer.palette = paletteStops(gen.palette_default);
   return layer;
-}
-
-function paletteGradient(stops: any[] | null | undefined): string {
-  if (!stops || stops.length === 0) return "linear-gradient(90deg, #1b2338, #2a3555)";
-  const sorted = [...stops].sort((a, b) => a.pos - b.pos);
-  const parts = sorted.map((s) => `${s.color} ${Math.round(s.pos * 100)}%`);
-  return `linear-gradient(90deg, ${parts.join(", ")})`;
 }
 
 function inferPaletteName(layer: any, gen: any): string {
@@ -82,24 +79,38 @@ export function renderEffects(root: HTMLElement): () => void {
   let previewData: any = null;
   let previewError = "";
   let previewBusy = false;
+  let previewFresh = false;
+  let lastPreviewSig = "";
   let lastTick = performance.now();
+  let search = "";
+  let familyFilter = "All";
+  const collapsedLayers = new WeakSet<object>();
 
-  const listBox = h("div", { class: "effect-list" });
+  const listBox = h("div", { class: "effect-list", role: "list" });
+  const libCount = h("span", { class: "lib-count mono small muted" });
+  const chipsBox = h("div", { class: "chip-filter", role: "group", "aria-label": "Filter by family" });
+  const searchInput = h("input", { class: "input search-input", type: "search", placeholder: "Search effects…", "aria-label": "Search effects", autocomplete: "off" });
   const editorBox = h("div", { class: "editor" });
   const previewBox = h("div", { class: "preview-body" });
-  const previewMeta = h("div", { class: "muted small mono" });
-  const saveBtn = btn("Save effect", { icon: "save", variant: "primary", onClick: () => save() });
+  const previewTime = h("span", { class: "mono small" });
+  const previewLoopFill = h("div", { class: "loop-fill" });
+  const previewLoop = h("div", { class: "loop-meter" }, h("div", { class: "loop-track" }, previewLoopFill), previewTime);
+  const saveBtn = btn("Save effect", { icon: "save", variant: "primary", title: `Save the draft (${MOD_KEY}+S)`, onClick: () => save() });
+  const duplicateBtn = btn("Duplicate", { icon: "copy", variant: "soft", title: "Save a copy of the current effect under a new name", disabled: true, onClick: () => void duplicateEffect() });
   const previewErr = h("div");
+  let footSave: HTMLButtonElement | null = null;
+  let footStatus: HTMLElement | null = null;
 
   let liveTarget = "all";
   let lastLiveSig = "";
-  const groupSelect = h("select", { class: "input select" });
-  const liveTargetSelect = h("select", { class: "input select" });
+  const groupSelect = h("select", { class: "input select", "aria-label": "Preview target group" });
+  const liveTargetSelect = h("select", { class: "input select", "aria-label": "Live output target" });
   const liveHost = h("div", { class: "live-box" });
   const previewToggle = iconBtn("pause", "Pause preview", () => {
     previewPlaying = !previewPlaying;
     previewToggle.replaceChildren(icon(previewPlaying ? "pause" : "play", 15));
     previewToggle.title = previewPlaying ? "Pause preview" : "Resume preview";
+    previewToggle.setAttribute("aria-label", previewToggle.title);
   });
 
   const layout = h(
@@ -112,6 +123,7 @@ export function renderEffects(root: HTMLElement): () => void {
         "div",
         { class: "row gap wrap" },
         btn("New effect", { icon: "plus", variant: "soft", onClick: () => newEffect() }),
+        duplicateBtn,
         btn("Import JSON", { icon: "upload", variant: "soft", onClick: () => importEffect() }),
         btn("Export JSON", { icon: "download", variant: "ghost", onClick: () => exportEffect() }),
         saveBtn,
@@ -120,7 +132,14 @@ export function renderEffects(root: HTMLElement): () => void {
     h(
       "div",
       { class: "effects-layout" },
-      h("aside", { class: "effect-side card" }, h("div", { class: "panel-title", text: "Effect library" }), listBox),
+      h(
+        "aside",
+        { class: "effect-side card" },
+        h("div", { class: "side-head" }, h("div", { class: "panel-title", text: "Effect library" }), libCount),
+        h("div", { class: "search-field" }, icon("search", 14), searchInput),
+        chipsBox,
+        listBox,
+      ),
       h("section", { class: "effect-editor card" }, editorBox),
       h(
         "aside",
@@ -134,11 +153,11 @@ export function renderEffects(root: HTMLElement): () => void {
         h(
           "div",
           { class: "row gap-sm align-center" },
-          h("span", { class: "muted small", text: "Target" }),
+          h("span", { class: "muted small", text: "Preview on" }),
           groupSelect,
           previewToggle,
         ),
-        previewMeta,
+        previewLoop,
         previewErr,
         previewBox,
         h("p", { class: "muted small preview-note", text: "Samples this draft effect against the selected group’s real coordinates at the current time. Never activates outputs." }),
@@ -161,34 +180,42 @@ export function renderEffects(root: HTMLElement): () => void {
 
   function fillLiveTargets() {
     mount(liveTargetSelect);
-    const opts: Array<[string, string]> = [["all", "All placed fixtures"]];
-    for (const sp of store.entities.spaces) opts.push([`space:${sp.id}`, `Room — ${sp.name}`]);
-    for (const dev of store.entities.devices) opts.push([`device:${dev.id}`, `Device — ${dev.name}`]);
-    for (const g of store.entities.groups) opts.push([`group:${g.id}`, `Group — ${g.name}`]);
-    for (const [val, label] of opts) liveTargetSelect.appendChild(h("option", { value: val, text: label }));
-    if (!opts.some(([val]) => val === liveTarget)) liveTarget = "all";
+    const section = (label: string, items: Array<[string, string]>) => {
+      if (!items.length) return;
+      const og = h("optgroup", { label });
+      for (const [val, text] of items) og.appendChild(h("option", { value: val, text }));
+      liveTargetSelect.appendChild(og);
+    };
+    liveTargetSelect.appendChild(h("option", { value: "all", text: "All placed fixtures" }));
+    section("Rooms", store.entities.spaces.map((sp: any) => [`space:${sp.id}`, sp.name]));
+    section("Devices", store.entities.devices.map((dev: any) => [`device:${dev.id}`, dev.name]));
+    section("Groups", store.entities.groups.map((g: any) => [`group:${g.id}`, g.name]));
+    if (![...liveTargetSelect.options].some((o) => o.value === liveTarget)) liveTarget = "all";
     liveTargetSelect.value = liveTarget;
     liveTargetSelect.onchange = () => { liveTarget = liveTargetSelect.value; };
   }
 
-  function liveTargetLabel(target: any): string {
-    if (!target || target.kind === "all") return "all placed fixtures";
-    if (target.kind === "space") return `room ${store.byId("spaces", target.space_id)?.name || target.space_id}`;
-    if (target.kind === "device") return `device ${store.byId("devices", target.device_id)?.name || target.device_id}`;
-    if (target.kind === "groups") return `group${(target.group_ids || []).length === 1 ? "" : "s"} ${(target.group_ids || []).map((id: string) => store.byId("groups", id)?.name || id).join(", ")}`;
-    return target.kind;
-  }
-
   function renderLiveControls() {
     const live = store.engine?.live_effect;
-    const sig = `${live ? `${live.name}|${JSON.stringify(live.target || {})}` : "off"}|${draft ? (draft.id || "draft") : "none"}`;
+    const sig = `${live ? `${live.name}|${JSON.stringify(live.target || {})}|${live.fixture_count}` : "off"}|${draft ? (draft.id || "draft") : "none"}`;
     if (sig === lastLiveSig && liveHost.childElementCount) return;
     lastLiveSig = sig;
     const body = h("div", { class: "stack" });
     body.appendChild(
-      h("div", { class: "row gap-sm wrap align-center" },
+      h("div", { class: "row-between" },
         h("span", { class: "panel-title", text: "Live outputs" }),
-        live ? badge("live", "live") : badge("preview only", "violet"),
+        live ? badge("streaming", "live") : badge("preview only", "violet"),
+      ),
+    );
+    const fx = live?.fixture_count;
+    body.appendChild(
+      h("div", { class: `live-status ${live ? "is-live" : ""}` },
+        h("span", { class: live ? "pulse-dot live" : "pulse-dot idle" }),
+        h("div", { class: "live-status-text" },
+          h("strong", { text: live ? live.name : "Not streaming" }),
+          h("span", { class: "muted small", text: live ? `to ${liveTargetLabel(live.target)}${fx ? ` · ${fx} fixture${fx === 1 ? "" : "s"}` : ""}` : "No packets are being sent to any device." }),
+        ),
+        live && draft && live.name === draft.name ? badge("this effect", "cyan") : null,
       ),
     );
     if (live) {
@@ -200,11 +227,10 @@ export function renderEffects(root: HTMLElement): () => void {
         liveTarget = targetKey;
         liveTargetSelect.value = targetKey;
       }
-      body.appendChild(h("p", { class: "muted small", text: `Playing “${live.name}” live on ${liveTargetLabel(live.target)}${live.fixture_count ? ` (${live.fixture_count} fixture${live.fixture_count === 1 ? "" : "s"})` : ""}.` }));
     }
     body.appendChild(
-      h("div", { class: "row gap-sm wrap align-center" },
-        h("span", { class: "muted small", text: "Target" }),
+      h("label", { class: "field" },
+        h("span", { class: "field-label", text: "Output target" }),
         liveTargetSelect,
       ),
     );
@@ -260,38 +286,120 @@ export function renderEffects(root: HTMLElement): () => void {
   fillLiveTargets();
   renderLiveControls();
 
+  function refreshSaveState() {
+    const label = isNew ? "Create effect" : "Save effect";
+    for (const b of [saveBtn, footSave]) {
+      if (!b) continue;
+      b.replaceChildren(icon("save", 16), h("span", { text: label }));
+      b.classList.toggle("has-changes", dirty);
+      b.disabled = !draft;
+    }
+    if (footStatus) {
+      mount(footStatus, dirty ? badge(isNew ? "unsaved new effect" : "unsaved changes", "warn") : badge("saved", "ok"));
+      footStatus.title = dirty ? `Press ${MOD_KEY}+S to save` : "All changes are saved";
+    }
+    duplicateBtn.disabled = !draft || isNew || !draft.id;
+    listBox.querySelector(".effect-item.active")?.classList.toggle("is-dirty", dirty);
+  }
+
   function markDirty() {
+    if (dirty) return;
     dirty = true;
-    saveBtn.replaceChildren(icon("save", 16), h("span", { text: isNew ? "Create effect" : "Save effect" }));
-    saveBtn.classList.add("has-changes");
+    refreshSaveState();
+  }
+
+  // ------------------------------------------------------------------ library
+
+  function visibleEffects(): any[] {
+    const q = search.trim().toLowerCase();
+    return store.entities.effects.filter((e: any) => {
+      if (familyFilter !== "All" && effectFamily(e) !== familyFilter) return false;
+      if (!q) return true;
+      const hay = `${e.name} ${e.description || ""} ${effectFamily(e)} ${(e.layers || []).map((l: any) => l.type).join(" ")}`.toLowerCase();
+      return q.split(/\s+/).every((w) => hay.includes(w));
+    });
+  }
+
+  function buildChips() {
+    mount(chipsBox);
+    const effects = store.entities.effects;
+    const counts = new Map<string, number>();
+    for (const e of effects) counts.set(effectFamily(e), (counts.get(effectFamily(e)) || 0) + 1);
+    if (familyFilter !== "All" && !counts.has(familyFilter)) familyFilter = "All";
+    const mk = (name: string, n: number) =>
+      h(
+        "button",
+        {
+          class: `chip ${familyFilter === name ? "active" : ""}`,
+          type: "button",
+          "aria-pressed": String(familyFilter === name),
+          onClick: () => { familyFilter = name; buildChips(); buildList(); },
+        },
+        name,
+        h("span", { class: "chip-n", text: String(n) }),
+      );
+    chipsBox.appendChild(mk("All", effects.length));
+    for (const f of FAMILIES) if (counts.get(f)) chipsBox.appendChild(mk(f, counts.get(f)!));
   }
 
   function buildList() {
     mount(listBox);
     const effects = store.entities.effects;
+    const shown = visibleEffects();
+    libCount.textContent = shown.length === effects.length ? `${effects.length} effect${effects.length === 1 ? "" : "s"}` : `${shown.length} of ${effects.length}`;
     if (effects.length === 0) {
-      listBox.appendChild(h("p", { class: "muted small pad", text: "No effects yet." }));
+      listBox.appendChild(h("div", { class: "lib-empty" }, fixtureGridArt(8, 4), h("strong", { text: "No effects yet" }), h("span", { class: "muted small", text: "Create your first layered effect." })));
       return;
     }
-    for (const e of effects) {
+    if (shown.length === 0) {
+      listBox.appendChild(
+        h("div", { class: "lib-empty" }, icon("search", 20), h("strong", { text: "No effects match" }), h("span", { class: "muted small", text: "Try another search or clear the family filter." }),
+          btn("Clear filters", { small: true, variant: "ghost", onClick: () => { search = ""; searchInput.value = ""; familyFilter = "All"; buildChips(); buildList(); } })),
+      );
+      return;
+    }
+    for (const e of shown) {
+      const active = selectedId === e.id && !isNew;
+      const nLayers = (e.layers || []).length;
       const row = h(
-        "button",
-        {
-          class: `effect-item ${selectedId === e.id && !isNew ? "active" : ""}`,
-          onClick: () => selectEffect(e.id),
-        },
-        h("span", { class: "effect-item-icon" }, icon("effects", 16)),
+        "div",
+        { class: "effect-row", role: "listitem" },
         h(
-          "span",
-          { class: "effect-item-main" },
-          h("span", { class: "effect-item-name", text: e.name }),
-          h("span", { class: "muted small", text: `${(e.layers || []).length} layer${(e.layers || []).length === 1 ? "" : "s"} · ${e.coordinate_mode} · ${e.loop_duration}s` }),
+          "button",
+          {
+            class: `effect-item ${active ? "active" : ""} ${active && dirty ? "is-dirty" : ""}`,
+            type: "button",
+            "aria-current": active ? "true" : undefined,
+            onClick: () => selectEffect(e.id),
+          },
+          h("span", { class: "effect-item-icon" }, icon("effects", 16)),
+          h(
+            "span",
+            { class: "effect-item-main" },
+            h("span", { class: "effect-item-name", text: e.name }),
+            h("span", { class: "muted small effect-item-meta", text: `${effectFamily(e)} · ${nLayers} layer${nLayers === 1 ? "" : "s"} · ${e.loop_duration}s` }),
+            h("span", { class: "effect-strip", style: { background: effectGradient(e) } }),
+          ),
         ),
-        h("span", { class: "effect-item-swatch", style: { background: `linear-gradient(135deg, hsl(${(e.name.charCodeAt(0) * 37) % 360} 70% 55%), hsl(${(e.name.charCodeAt(0) * 37 + 90) % 360} 70% 45%))` } }),
+        iconBtn("copy", `Duplicate “${e.name}”`, (ev) => { ev.stopPropagation(); void duplicateEffect(e); }, "row-dup", 14),
       );
       listBox.appendChild(row);
     }
   }
+
+  searchInput.addEventListener("input", () => {
+    search = searchInput.value;
+    buildList();
+  });
+  searchInput.addEventListener("keydown", (ev) => {
+    if (ev.key === "Escape" && searchInput.value) {
+      ev.preventDefault();
+      ev.stopPropagation();
+      search = "";
+      searchInput.value = "";
+      buildList();
+    }
+  });
 
   function selectEffect(id: string) {
     const e = store.byId("effects", id);
@@ -338,24 +446,27 @@ export function renderEffects(root: HTMLElement): () => void {
         saved = await api(`/effects/${draft.id}`, { method: "PUT", body: clone(draft) });
         selectedId = saved.id;
       }
+      const collapsedIdx = (draft.layers || []).map((l: any) => collapsedLayers.has(l));
       draft = clone(saved);
+      draft.layers.forEach((l: any, i: number) => { if (collapsedIdx[i]) collapsedLayers.add(l); });
       dirty = false;
-      saveBtn.classList.remove("has-changes");
-      saveBtn.replaceChildren(icon("save", 16), h("span", { text: "Save effect" }));
       await store.refreshKind("effects");
+      buildChips();
       buildList();
+      buildEditor();
+      renderLiveControls();
       toast(`Saved “${saved.name}”`, "success");
     } catch (e) {
       toast(errorMessage(e), "error");
     }
   }
 
-  async function duplicateEffect() {
-    if (!draft) return;
+  async function duplicateEffect(src: any = draft) {
+    if (!src) return;
     try {
-      const payload = clone(draft);
+      const payload = clone(src);
       delete payload.id;
-      payload.name = `${draft.name} copy`;
+      payload.name = `${src.name} copy`;
       const saved = await api("/effects", { body: payload });
       await store.refreshKind("effects");
       selectEffect(saved.id);
@@ -478,7 +589,7 @@ export function renderEffects(root: HTMLElement): () => void {
       markDirty();
       buildEditor();
     });
-    const grad = h("div", { class: "palette-bar", style: { background: paletteGradient(currentStops) } });
+    const grad = h("div", { class: "palette-bar", style: { background: gradientCss(currentStops) } });
     const wrap = h("div", { class: "palette-control" }, labeled("Palette", sel), grad);
     if (name === "__custom" || (!layer.palette && name === "__custom")) {
       const stopsBox = h("div", { class: "stops-editor" });
@@ -491,12 +602,12 @@ export function renderEffects(root: HTMLElement): () => void {
             colorControl(stop.color, (v) => {
               stop.color = v;
               markDirty();
-              grad.style.background = paletteGradient(stops);
+              grad.style.background = gradientCss(stops);
             }, { compact: true }),
             numberInput(stop.pos, { min: 0, max: 1, step: 0.01, onInput: (v) => {
               stop.pos = Math.min(1, Math.max(0, v));
               markDirty();
-              grad.style.background = paletteGradient(stops);
+              grad.style.background = gradientCss(stops);
             } }),
             iconBtn("trash", "Remove stop", () => {
               layer.palette = stops.filter((_: any, j: number) => j !== i);
@@ -624,33 +735,65 @@ export function renderEffects(root: HTMLElement): () => void {
 
   function layerCard(layer: any, idx: number): HTMLElement {
     const gen = genCatalog(layer.type);
+    const total = draft.layers.length;
+    const collapsed = collapsedLayers.has(layer);
+    const family = generatorFamily(layer.type);
+    const palStops = layer.palette || (gen?.palette_default ? paletteStops(gen.palette_default) : null);
+
+    const toggleCollapse = () => {
+      const now = !collapsedLayers.has(layer);
+      if (now) collapsedLayers.add(layer);
+      else collapsedLayers.delete(layer);
+      card.classList.toggle("collapsed", now);
+      collapseBtn.setAttribute("aria-expanded", String(!now));
+      collapseBtn.title = now ? "Expand layer" : "Collapse layer";
+      collapseBtn.replaceChildren(icon(now ? "chevronRight" : "chevronDown", 16));
+    };
+    const collapseBtn = h(
+      "button",
+      { class: "icon-btn layer-collapse", type: "button", title: collapsed ? "Expand layer" : "Collapse layer", "aria-label": "Toggle layer details", "aria-expanded": String(!collapsed), onClick: toggleCollapse },
+      icon(collapsed ? "chevronRight" : "chevronDown", 16),
+    );
+    const upBtn = iconBtn("arrowUp", "Move layer up in the list", () => {
+      if (idx === 0) return;
+      const arr = draft.layers;
+      [arr[idx - 1], arr[idx]] = [arr[idx], arr[idx - 1]];
+      markDirty();
+      buildEditor();
+    });
+    upBtn.disabled = idx === 0;
+    const downBtn = iconBtn("arrowDown", "Move layer down in the list", () => {
+      if (idx >= total - 1) return;
+      const arr = draft.layers;
+      [arr[idx + 1], arr[idx]] = [arr[idx], arr[idx + 1]];
+      markDirty();
+      buildEditor();
+    });
+    downBtn.disabled = idx >= total - 1;
+
     const header = h(
       "div",
       { class: "layer-head" },
-      h("span", { class: "layer-index", text: String(idx + 1) }),
-      h("span", { class: "layer-type", text: gen?.label || layer.type }),
-      h("span", { class: "muted small", text: gen?.description || "" }),
+      collapseBtn,
+      h("span", { class: "layer-index", title: idx === 0 ? "Base layer (composited first)" : idx === total - 1 ? "Top layer (composited last)" : `Layer ${idx + 1}`, text: String(idx + 1) }),
+      h(
+        "span",
+        { class: "layer-titles" },
+        h("span", { class: "layer-type", text: gen?.label || layer.type }),
+        h("span", { class: "layer-sub muted small", text: `${family}${total > 1 ? (idx === 0 ? " · base" : idx === total - 1 ? " · top" : "") : ""}${gen?.description ? ` · ${gen.description}` : ""}` }),
+      ),
+      palStops ? h("span", { class: "layer-palette-mini", style: { background: gradientCss(palStops) }, title: "Palette" }) : null,
+      h("span", { class: "layer-summary mono small muted", text: `${layer.blend_mode || "normal"} · ${Math.round((layer.opacity ?? 1) * 100)}%` }),
       h(
         "div",
         { class: "layer-tools" },
-        checkbox(layer.enabled !== false, (v) => {
+        toggleSwitch(layer.enabled !== false, (v) => {
           layer.enabled = v;
+          card.classList.toggle("disabled", !v);
           markDirty();
-        }),
-        iconBtn("arrowUp", "Move layer up", () => {
-          if (idx === 0) return;
-          const arr = draft.layers;
-          [arr[idx - 1], arr[idx]] = [arr[idx], arr[idx - 1]];
-          markDirty();
-          buildEditor();
-        }),
-        iconBtn("arrowDown", "Move layer down", () => {
-          if (idx === draft.layers.length - 1) return;
-          const arr = draft.layers;
-          [arr[idx + 1], arr[idx]] = [arr[idx], arr[idx + 1]];
-          markDirty();
-          buildEditor();
-        }),
+        }, "On", "Enable or disable this layer"),
+        upBtn,
+        downBtn,
         iconBtn("copy", "Duplicate layer", () => {
           draft.layers.splice(idx + 1, 0, clone(layer));
           markDirty();
@@ -667,7 +810,9 @@ export function renderEffects(root: HTMLElement): () => void {
         }),
       ),
     );
-    const layerCard = h("div", { class: `layer-card ${layer.enabled === false ? "disabled" : ""}` }, header);
+    const card = h("div", { class: `layer-card ${layer.enabled === false ? "disabled" : ""} ${collapsed ? "collapsed" : ""}` }, header);
+    const bodyEl = h("div", { class: "layer-body" });
+    card.appendChild(bodyEl);
 
     const paramsGrid = h("div", { class: "params-grid" });
     paramsGrid.appendChild(
@@ -691,33 +836,51 @@ export function renderEffects(root: HTMLElement): () => void {
     for (const spec of gen?.params || []) {
       paramsGrid.appendChild(renderParamControl(spec, layer));
     }
-    layerCard.appendChild(paramsGrid);
+    bodyEl.appendChild(paramsGrid);
 
     const paletteCtrl = renderPaletteControl(layer, gen);
-    if (paletteCtrl) layerCard.appendChild(paletteCtrl);
+    if (paletteCtrl) bodyEl.appendChild(paletteCtrl);
 
-    const blendRow = h(
+    const summary = header.querySelector(".layer-summary") as HTMLElement;
+    const blendGroup = h(
       "div",
-      { class: "blend-row" },
-      labeled("Blend mode", selectEl(store.catalog?.blend_modes || [], layer.blend_mode || "normal", (v) => {
-        layer.blend_mode = v;
-        markDirty();
-      })),
-      labeled("Opacity", slider(Number(layer.opacity ?? 1), 0, 1, 0.01, (v) => {
-        layer.opacity = v;
-        markDirty();
-      })),
+      { class: "blend-group" },
+      h("div", { class: "blend-group-head" }, icon("layers", 13), h("span", { text: "Compositing" }), h("span", { class: "muted small", text: "how this layer mixes with the ones below" })),
+      h(
+        "div",
+        { class: "blend-row" },
+        labeled("Blend mode", selectEl(store.catalog?.blend_modes || [], layer.blend_mode || "normal", (v) => {
+          layer.blend_mode = v;
+          summary.textContent = `${v} · ${Math.round((layer.opacity ?? 1) * 100)}%`;
+          markDirty();
+        })),
+        labeled("Opacity", slider(Number(layer.opacity ?? 1), 0, 1, 0.01, (v) => {
+          layer.opacity = v;
+          summary.textContent = `${layer.blend_mode || "normal"} · ${Math.round(v * 100)}%`;
+          markDirty();
+        })),
+      ),
     );
-    layerCard.appendChild(blendRow);
+    bodyEl.appendChild(blendGroup);
 
     const kf = renderKeyframes(layer, gen);
-    if (kf) layerCard.appendChild(kf);
-    return layerCard;
+    if (kf) bodyEl.appendChild(kf);
+    return card;
+  }
+
+  function setAllCollapsed(collapse: boolean) {
+    for (const l of draft?.layers || []) {
+      if (collapse) collapsedLayers.add(l);
+      else collapsedLayers.delete(l);
+    }
+    buildEditor();
   }
 
   function buildEditor() {
     mount(editorBox);
     mount(previewErr);
+    footSave = null;
+    footStatus = null;
     if (!draft) {
       editorBox.appendChild(
         h(
@@ -725,12 +888,27 @@ export function renderEffects(root: HTMLElement): () => void {
           { class: "empty" },
           h("div", { class: "empty-orb" }),
           h("h3", { text: "Select or create an effect" }),
-          h("p", { class: "muted", text: "Effects are reusable; the same definition can target different groups, rooms or fixtures." }),
+          h("p", { class: "muted", text: "Effects are reusable; the same definition can target different groups, rooms or fixtures. Pick one from the library, or start a fresh layered look." }),
           btn("New effect", { icon: "plus", variant: "primary", onClick: () => newEffect() }),
         ),
       );
+      refreshSaveState();
       return;
     }
+    const nLayers = draft.layers.length;
+    editorBox.appendChild(
+      h(
+        "div",
+        { class: "editor-banner" },
+        h("div", { class: "editor-banner-strip", style: { background: effectGradient(draft) } }),
+        h("div", { class: "row gap-sm wrap" },
+          badge(effectFamily(draft), "violet"),
+          badge(`${nLayers} layer${nLayers === 1 ? "" : "s"}`, "neutral"),
+          badge(`${draft.loop_duration}s loop`, "neutral"),
+          badge(String(draft.coordinate_mode), "neutral"),
+        ),
+      ),
+    );
     const meta = h("div", { class: "form-grid" });
     meta.appendChild(labeled("Name", textInput(draft.name, { onInput: (v) => {
       draft.name = v;
@@ -766,7 +944,24 @@ export function renderEffects(root: HTMLElement): () => void {
     );
     editorBox.appendChild(meta);
 
+    editorBox.appendChild(
+      h(
+        "div",
+        { class: "layers-head" },
+        h("div", null, h("h3", { class: "layers-title", text: `Layers (${nLayers})` }), h("span", { class: "muted small", text: "Composited in order, in linear light — layer 1 is the base, the last layer is on top." })),
+        nLayers > 1
+          ? h("div", { class: "row gap-sm" },
+              btn("Collapse all", { small: true, variant: "ghost", onClick: () => setAllCollapsed(true) }),
+              btn("Expand all", { small: true, variant: "ghost", onClick: () => setAllCollapsed(false) }))
+          : null,
+      ),
+    );
     const layersWrap = h("div", { class: "layers" });
+    if (nLayers === 0) {
+      layersWrap.appendChild(
+        h("div", { class: "empty compact layers-empty" }, fixtureGridArt(8, 4), h("h3", { text: "No layers yet" }), h("p", { class: "muted", text: "An effect is a stack of generators. Add a generator below to start painting light." })),
+      );
+    }
     draft.layers.forEach((layer: any, idx: number) => layersWrap.appendChild(layerCard(layer, idx)));
     editorBox.appendChild(layersWrap);
 
@@ -788,57 +983,77 @@ export function renderEffects(root: HTMLElement): () => void {
         },
       }),
     );
-    addRow.appendChild(
-      h("span", { class: "muted small", text: "Layers composite bottom-to-top in linear light." }),
-    );
     editorBox.appendChild(addRow);
 
-    const footer = h(
-      "div",
-      { class: "editor-foot" },
-      !isNew && draft.id ? btn("Duplicate", { icon: "copy", variant: "ghost", small: true, onClick: duplicateEffect }) : null,
-      !isNew && draft.id ? btn("Delete", { icon: "trash", variant: "danger", small: true, onClick: deleteEffect }) : null,
-      h("span", { class: "grow" }),
-      dirty ? badge(isNew ? "unsaved new effect" : "unsaved changes", "warn") : badge("saved", "ok"),
-      btn(isNew ? "Create effect" : "Save effect", { icon: "save", variant: "primary", onClick: () => save() }),
+    footSave = btn(isNew ? "Create effect" : "Save effect", { icon: "save", variant: "primary", title: `Save the draft (${MOD_KEY}+S)`, onClick: () => save() });
+    footStatus = h("span", { class: "save-status" });
+    editorBox.appendChild(
+      h(
+        "div",
+        { class: "editor-foot savebar" },
+        !isNew && draft.id ? btn("Duplicate", { icon: "copy", variant: "ghost", small: true, onClick: () => void duplicateEffect() }) : null,
+        !isNew && draft.id ? btn("Delete", { icon: "trash", variant: "danger", small: true, onClick: deleteEffect }) : null,
+        h("span", { class: "grow" }),
+        footStatus,
+        footSave,
+      ),
     );
-    editorBox.appendChild(footer);
-    saveBtn.replaceChildren(icon("save", 16), h("span", { text: isNew ? "Create effect" : "Save effect" }));
-    saveBtn.classList.toggle("has-changes", dirty);
+    refreshSaveState();
   }
 
   // ------------------------------------------------------------------ preview
 
   function updatePreviewDom() {
-    mount(previewBox);
-    previewMeta.textContent = `t = ${previewT.toFixed(2)} s · ${previewPlaying ? "playing" : "paused"}`;
-    if (previewError) {
-      mount(previewErr, errorBox(previewError));
+    const loop = Number(draft?.loop_duration) || 0;
+    if (draft && loop > 0) {
+      const into = previewT % loop;
+      previewLoopFill.style.width = `${((into / loop) * 100).toFixed(1)}%`;
+      previewTime.textContent = `${into.toFixed(1)} / ${loop.toFixed(1)} s · ${previewPlaying ? "playing" : "paused"}`;
     } else {
-      mount(previewErr);
+      previewLoopFill.style.width = "0%";
+      previewTime.textContent = "no effect selected";
     }
+    if (previewError) mount(previewErr, errorBox(previewError));
+    else mount(previewErr);
+    if (!previewFresh) return;
+    previewFresh = false;
+
+    mount(previewBox);
     if (!previewData) {
-      previewBox.appendChild(h("p", { class: "muted small", text: draft ? "Rendering preview…" : "Create or select an effect to preview it." }));
+      previewBox.appendChild(
+        h("div", { class: "preview-empty" }, fixtureGridArt(16, 8), h("span", { class: "muted small", text: draft ? "Rendering preview…" : "Create or select an effect to preview it." })),
+      );
       return;
     }
     const fixtures = previewData.fixtures || {};
     const pixels = previewData.pixels || {};
     const ids = Object.keys(fixtures);
     if (ids.length === 0) {
-      previewBox.appendChild(h("p", { class: "muted small", text: "No fixtures matched the preview target. Add fixtures and placements, or choose another group." }));
+      previewBox.appendChild(
+        h("div", { class: "preview-empty" }, fixtureGridArt(16, 8), h("span", { class: "muted small", text: "No fixtures matched the preview target. Add fixtures and placements, or choose another group." })),
+      );
       return;
     }
     for (const fid of ids) {
       const fix = store.byId("fixtures", fid);
       const rgb = fixtures[fid];
-      previewBox.appendChild(
+      const css = rgbCss(rgb);
+      const dev = fix ? store.byId("devices", fix.device_id) : null;
+      const cardEl = h(
+        "div",
+        { class: "preview-fixture" },
         h(
           "div",
-          { class: "preview-fixture" },
-          h("div", { class: "preview-fixture-head" }, h("span", { class: "swatch", style: { width: "20px", height: "20px", background: rgbCss(rgb) } }), h("span", { class: "preview-fixture-name", text: fix?.name || fid }), h("span", { class: "muted small mono", text: rgb ? `rgb(${rgb.join(" ")})` : "" })),
-          pixelBar(pixels[fid]),
+          { class: "preview-fixture-head" },
+          h("span", { class: "swatch", style: { width: "26px", height: "26px", background: css, color: css } }),
+          h("span", { class: "preview-fixture-name", text: fix?.name || fid }),
+          h("span", { class: "muted small mono", text: rgb ? `rgb(${rgb.join(" ")})` : "" }),
         ),
+        pixelBar(pixels[fid]),
+        dev ? h("div", { class: "preview-fixture-sub muted small", text: dev.name }) : null,
       );
+      cardEl.style.boxShadow = `inset 3px 0 0 ${css}`;
+      previewBox.appendChild(cardEl);
     }
   }
 
@@ -847,19 +1062,27 @@ export function renderEffects(root: HTMLElement): () => void {
     const now = performance.now();
     const dt = Math.min(0.2, (now - lastTick) / 1000);
     lastTick = now;
-    if (previewPlaying && draft) previewT += dt;
-    if (draft && !previewBusy) {
-      previewBusy = true;
-      try {
-        const body: any = { effect: clone(draft), t: previewT };
-        if (previewGroup !== "all") body.group_ids = [previewGroup];
-        previewData = await api("/preview/effect", { body });
-        previewError = "";
-      } catch (e) {
-        previewError = errorMessage(e);
-      } finally {
-        previewBusy = false;
+    if (previewPlaying && draft && !document.hidden) previewT += dt;
+    if (draft && !previewBusy && !document.hidden) {
+      // Only hit the server when something changed (time advancing, draft edited or group switched).
+      const sig = `${previewGroup}|${previewT.toFixed(3)}|${JSON.stringify(draft)}`;
+      if (sig !== lastPreviewSig) {
+        lastPreviewSig = sig;
+        previewBusy = true;
+        try {
+          const body: any = { effect: clone(draft), t: previewT };
+          if (previewGroup !== "all") body.group_ids = [previewGroup];
+          previewData = await api("/preview/effect", { body });
+          previewError = "";
+        } catch (e) {
+          previewError = errorMessage(e);
+        } finally {
+          previewBusy = false;
+          previewFresh = true;
+        }
       }
+    } else if (!draft && !previewFresh && !previewBox.childElementCount) {
+      previewFresh = true;
     }
     if (!disposed) {
       updatePreviewDom();
@@ -867,18 +1090,34 @@ export function renderEffects(root: HTMLElement): () => void {
     }
   }
 
-  function exportCurrent() {
-    exportEffect();
-  }
-  void exportCurrent;
+  const onKeyDown = (ev: KeyboardEvent) => {
+    if (disposed) return;
+    if ((ev.ctrlKey || ev.metaKey) && !ev.shiftKey && !ev.altKey && ev.key.toLowerCase() === "s") {
+      ev.preventDefault();
+      if (document.querySelector(".modal-overlay")) return;
+      if (draft && (dirty || isNew)) void save();
+      else if (draft) toast("No changes to save", "info", 1200);
+    }
+  };
+  window.addEventListener("keydown", onKeyDown);
+
+  const offNew = onIntent("new-effect", () => newEffect());
+  const offSelect = onIntent("select-effect", async (id?: string) => {
+    if (!id || (id === selectedId && !isNew)) return;
+    if (dirty && !(await confirmDialog("Discard unsaved changes?", `“${draft?.name || "This effect"}” has unsaved changes that will be lost.`, "Discard", true))) return;
+    selectEffect(id);
+    window.requestAnimationFrame(() => listBox.querySelector(".effect-item.active")?.scrollIntoView({ block: "nearest" }));
+  });
 
   const unsub = store.subscribe((what) => {
     if (what === "all") {
       fillGroupSelect();
       fillLiveTargets();
+      buildChips();
       buildList();
       renderLiveControls();
     } else if (what === "effects") {
+      buildChips();
       buildList();
       if (!draft && store.entities.effects.length) selectEffect(store.entities.effects[0].id);
       renderLiveControls();
@@ -891,6 +1130,7 @@ export function renderEffects(root: HTMLElement): () => void {
     if (!disposed) renderLiveControls();
   });
 
+  buildChips();
   buildList();
   if (store.entities.effects.length > 0) selectEffect(store.entities.effects[0].id);
   else buildEditor();
@@ -900,5 +1140,8 @@ export function renderEffects(root: HTMLElement): () => void {
     disposed = true;
     unsub();
     unsubEngine();
+    offNew();
+    offSelect();
+    window.removeEventListener("keydown", onKeyDown);
   };
 }

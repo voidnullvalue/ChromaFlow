@@ -267,6 +267,24 @@ export function checkbox(
   return h("label", { class: `check ${cls}` }, input, h("span", { text: label }));
 }
 
+/** Accessible on/off switch (a styled checkbox). */
+export function toggleSwitch(
+  checked: boolean,
+  onChange: (v: boolean) => void,
+  label: string,
+  title?: string,
+): HTMLElement {
+  const input = h("input", { type: "checkbox", class: "switch-input", checked, "aria-label": title || label });
+  input.addEventListener("change", () => onChange(input.checked));
+  return h(
+    "label",
+    { class: "switch", title: title || label },
+    input,
+    h("span", { class: "switch-track" }, h("span", { class: "switch-thumb" })),
+    h("span", { class: "switch-label", text: label }),
+  );
+}
+
 export function slider(
   value: number,
   min: number,
@@ -366,6 +384,15 @@ export function emptyState(title: string, text: string, action?: Child): HTMLEle
     h("p", { class: "muted", text }),
     action ? h("div", { class: "empty-action" }, action) : null,
   );
+}
+
+/** Decorative dim fixture grid with a slow travelling shimmer, used for "nothing to show yet" states. */
+export function fixtureGridArt(cells = 24, cols = 8): HTMLElement {
+  const grid = h("div", { class: "light-empty-grid", "aria-hidden": "true", style: { gridTemplateColumns: `repeat(${cols}, 1fr)` } });
+  for (let i = 0; i < cells; i++) {
+    grid.appendChild(h("span", { class: "light-empty-cell", style: { animationDelay: `${((i % cols) + Math.floor(i / cols)) * 0.18}s` } }));
+  }
+  return grid;
 }
 
 export function card(...children: Child[]): HTMLElement {

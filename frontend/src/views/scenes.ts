@@ -1,5 +1,6 @@
 import { api } from "../api";
 import { clone, h, mount } from "../dom";
+import { sceneGradient } from "../fxmeta";
 import { icon } from "../icons";
 import { errorMessage, store } from "../store";
 import {
@@ -7,6 +8,7 @@ import {
   btn,
   confirmDialog,
   errorBox,
+  fixtureGridArt,
   iconBtn,
   labeled,
   numberInput,
@@ -113,7 +115,7 @@ export function renderScenes(root: HTMLElement): () => void {
   function buildList() {
     mount(listBox);
     if (store.entities.scenes.length === 0) {
-      listBox.appendChild(h("p", { class: "muted small pad", text: "No scenes yet." }));
+      listBox.appendChild(h("div", { class: "lib-empty" }, fixtureGridArt(8, 4), h("strong", { text: "No scenes yet" }), h("span", { class: "muted small", text: "Create a scene to group effects into a look." })));
       return;
     }
     for (const sc of store.entities.scenes) {
@@ -127,7 +129,8 @@ export function renderScenes(root: HTMLElement): () => void {
             "span",
             { class: "effect-item-main" },
             h("span", { class: "effect-item-name", text: sc.name }),
-            h("span", { class: "muted small", text: `${(sc.assignments || []).length} assignment${(sc.assignments || []).length === 1 ? "" : "s"} · ${sc.transition?.type || "none"}` }),
+            h("span", { class: "muted small effect-item-meta", text: `${(sc.assignments || []).length} assignment${(sc.assignments || []).length === 1 ? "" : "s"} · ${sc.transition?.type || "none"}` }),
+            h("span", { class: "effect-strip", style: { background: sceneGradient(sc) } }),
           ),
           active ? h("span", { class: "pulse-dot live" }) : null,
         ),

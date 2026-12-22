@@ -1,8 +1,11 @@
 import "./styles.css";
 
 import { ApiError, api, getApiToken, setApiToken } from "./api";
+import { stopPlayback, toggleBlackout, togglePause } from "./actions";
 import { debounce, h, mount } from "./dom";
+import { averagePreview } from "./fxmeta";
 import { icon } from "./icons";
+import { MOD_KEY, isPaletteOpen, openPalette, openShortcuts } from "./palette";
 import { errorMessage, store } from "./store";
 import { renderDashboard } from "./views/dashboard";
 import { renderDevices } from "./views/devices";
@@ -12,32 +15,56 @@ import { renderEffects } from "./views/effects";
 import { renderScenes } from "./views/scenes";
 import { renderAutomation } from "./views/automation";
 import { renderDiagnostics } from "./views/diagnostics";
-import { badge, btn, modal, textInput, toast } from "./ui";
+import { btn, modal, textInput, toast } from "./ui";
 
 interface Route {
   id: string;
   label: string;
   icon: string;
   desc: string;
+  section: "Control" | "Create" | "System";
   render: (root: HTMLElement) => () => void;
 }
 
 const ROUTES: Route[] = [
-  { id: "dashboard", label: "Dashboard", icon: "dashboard", desc: "Playback, brightness and live commanded output", render: renderDashboard },
-  { id: "devices", label: "Devices", icon: "devices", desc: "Endpoints, fixtures, patching and discovery", render: renderDevices },
-  { id: "spaces", label: "Spaces", icon: "spaces", desc: "3D rooms, fixtures and spatial geometry", render: renderSpaces },
-  { id: "groups", label: "Groups", icon: "groups", desc: "Reusable fixture and pixel selections", render: renderGroups },
-  { id: "effects", label: "Effects", icon: "effects", desc: "Layered spatial effect designer", render: renderEffects },
-  { id: "scenes", label: "Scenes", icon: "scenes", desc: "Group assignments, priorities and transitions", render: renderScenes },
-  { id: "automation", label: "Automation", icon: "automation", desc: "Playlists, schedules, MQTT, engine settings, backup", render: renderAutomation },
-  { id: "diagnostics", label: "Diagnostics", icon: "diagnostics", desc: "Frame timing, packet counters and device state", render: renderDiagnostics },
+  { id: "dashboard", section: "Control", label: "Dashboard", icon: "dashboard", desc: "Playback, brightness and live commanded output", render: renderDashboard },
+  { id: "devices", section: "Control", label: "Devices", icon: "devices", desc: "Endpoints, fixtures, patching and discovery", render: renderDevices },
+  { id: "spaces", section: "Control", label: "Spaces", icon: "spaces", desc: "3D rooms, fixtures and spatial geometry", render: renderSpaces },
+  { id: "groups", section: "Control", label: "Groups", icon: "groups", desc: "Reusable fixture and pixel selections", render: renderGroups },
+  { id: "effects", section: "Create", label: "Effects", icon: "effects", desc: "Layered spatial effect designer", render: renderEffects },
+  { id: "scenes", section: "Create", label: "Scenes", icon: "scenes", desc: "Group assignments, priorities and transitions", render: renderScenes },
+  { id: "automation", section: "System", label: "Automation", icon: "automation", desc: "Playlists, schedules, MQTT, engine settings, backup", render: renderAutomation },
+  { id: "diagnostics", section: "System", label: "Diagnostics", icon: "diagnostics", desc: "Frame timing, packet counters and device state", render: renderDiagnostics },
 ];
 
+const SECTIONS: Array<Route["section"]> = ["Control", "Create", "System"];
+
 let cleanup: (() => void) | null = null;
-let currentRoute = "dashboard";
 let brightnessDragging = false;
-let applyBrightnessTimer: number | undefined;
 let splashEl: HTMLElement | null = null;
+
+interface ShellRefs {
+  nav: HTMLElement;
+  view: HTMLElement;
+  wsDot: HTMLElement;
+  wsLabel: HTMLElement;
+  loopLabel: HTMLElement;
+  clock: HTMLElement;
+  pageTitle: HTMLElement;
+  pageDesc: HTMLElement;
+  statusDot: HTMLElement;
+  statusText: HTMLElement;
+  nowChip: HTMLAnchorElement;
+  nowKind: HTMLElement;
+  nowName: HTMLElement;
+  nowMeta: HTMLElement;
+  brightnessRange: HTMLInputElement;
+  brightnessPct: HTMLElement;
+  pauseBtn: HTMLButtonElement;
+  stopBtn: HTMLButtonElement;
+  blackoutBtn: HTMLButtonElement;
+}
+let shellRefs: ShellRefs | null = null;
 
 function parseRoute(): string {
   const hash = location.hash.replace(/^#\/?/, "");
@@ -45,22 +72,41 @@ function parseRoute(): string {
   return ROUTES.some((r) => r.id === id) ? id : "dashboard";
 }
 
+function goTo(id: string): void {
+  location.hash = `#/${id}`;
+}
+
+function formatClock(d: Date): string {
+  return d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false });
+}
+
 function buildShell(): HTMLElement {
-  const nav = h("nav", { class: "nav" });
-  for (const r of ROUTES) {
-    nav.appendChild(
-      h(
-        "a",
-        { class: "nav-item", href: `#/${r.id}`, dataset: { route: r.id }, title: r.desc },
-        h("span", { class: "nav-icon" }, icon(r.icon, 18)),
-        h("span", { class: "nav-label", text: r.label }),
-      ),
-    );
+  const nav = h("nav", { class: "nav", "aria-label": "Primary" });
+  for (const section of SECTIONS) {
+    nav.appendChild(h("div", { class: "nav-section", text: section }));
+    for (const r of ROUTES.filter((x) => x.section === section)) {
+      nav.appendChild(
+        h(
+          "a",
+          { class: "nav-item", href: `#/${r.id}`, dataset: { route: r.id }, title: r.desc },
+          h("span", { class: "nav-icon" }, icon(r.icon, 18)),
+          h("span", { class: "nav-label", text: r.label }),
+        ),
+      );
+    }
   }
 
   const wsDot = h("i", { class: "dot" });
   const wsLabel = h("span", { text: "connecting…" });
   const loopLabel = h("span", { class: "mono", text: "loop —" });
+  const clock = h("time", { class: "foot-clock mono", text: formatClock(new Date()) });
+  const searchBtn = h(
+    "button",
+    { class: "nav-search", type: "button", title: `Command palette (${MOD_KEY}+K)`, "aria-label": "Open command palette", onClick: () => openPalette(ROUTES, goTo) },
+    icon("search", 15),
+    h("span", { class: "nav-search-text", text: "Search" }),
+    h("kbd", { text: `${MOD_KEY} K` }),
+  );
   const sidebar = h(
     "aside",
     { class: "sidebar" },
@@ -70,12 +116,13 @@ function buildShell(): HTMLElement {
       h("span", { class: "brand-orb" }),
       h("span", null, h("span", { class: "brand-name", text: "ChromaFlow" }), h("span", { class: "brand-sub", text: "spatial lighting engine" })),
     ),
-    h("div", { class: "nav-section", text: "Control" }),
+    searchBtn,
     nav,
     h(
       "div",
       { class: "sidebar-foot" },
-      h("div", { class: "foot-row" }, h("span", { class: "foot-label" }, wsDot, wsLabel), loopLabel),
+      h("div", { class: "foot-row" }, h("span", { class: "foot-label" }, wsDot, wsLabel), clock),
+      h("div", { class: "foot-row" }, loopLabel, h("a", { class: "foot-help", href: "#", title: "Keyboard shortcuts (?)", onClick: (e: Event) => { e.preventDefault(); openShortcuts(); } }, icon("keyboard", 13), h("span", { text: "Shortcuts" }))),
       h("div", { class: "foot-version mono", text: "v0.1.0 · local-first" }),
     ),
   );
@@ -85,14 +132,25 @@ function buildShell(): HTMLElement {
 
   const statusDot = h("i", { class: "dot" });
   const statusText = h("span", { text: "Idle" });
-  const statusPill = h("span", { class: "top-status" }, statusDot, statusText);
-  const sceneName = h("span", { class: "top-scene muted small", text: "" });
+  const statusPill = h("span", { class: "top-status", role: "status" }, statusDot, statusText);
 
-  const brightnessRange = h("input", { class: "range top-brightness", type: "range", min: 0, max: 100, step: 1, value: "100", title: "Master brightness" });
-  const brightnessPct = h("span", { class: "mono small muted top-brightness-val", text: "100%" });
-  const pauseBtn = h("button", { class: "icon-btn top-ctrl", title: "Pause / resume playback" }, icon("pause", 17));
-  const blackoutBtn = h("button", { class: "icon-btn top-ctrl", title: "Toggle master blackout" }, icon("moon", 17));
-  const stopBtn = h("button", { class: "icon-btn top-ctrl", title: "Stop scene and release outputs" }, icon("stop", 17));
+  const nowKind = h("span", { class: "now-kind", text: "Scene" });
+  const nowName = h("span", { class: "now-name", text: "" });
+  const nowMeta = h("span", { class: "now-meta mono", text: "" });
+  const nowChip = h(
+    "a",
+    { class: "now-chip", href: "#/dashboard", hidden: true },
+    h("i", { class: "now-dot" }),
+    h("span", { class: "now-text" }, nowKind, nowName),
+    nowMeta,
+  );
+
+  const brightnessRange = h("input", { class: "range top-brightness", type: "range", min: 0, max: 100, step: 1, value: "100", title: "Master brightness (applies to every output)", "aria-label": "Master brightness" });
+  const brightnessPct = h("span", { class: "mono small top-brightness-val", text: "100%" });
+  const pauseBtn = h("button", { class: "icon-btn top-ctrl", title: "Pause / resume playback", "aria-label": "Pause or resume playback" }, icon("pause", 17));
+  const blackoutBtn = h("button", { class: "icon-btn top-ctrl", title: "Toggle master blackout", "aria-label": "Toggle blackout" }, icon("moon", 17));
+  const stopBtn = h("button", { class: "icon-btn top-ctrl", title: "Stop scene and release outputs", "aria-label": "Stop playback" }, icon("stop", 17));
+  const paletteBtn = h("button", { class: "icon-btn top-ctrl", title: `Command palette (${MOD_KEY}+K)`, "aria-label": "Open command palette", onClick: () => openPalette(ROUTES, goTo) }, icon("command", 16));
 
   const applyBrightness = debounce(async () => {
     const pct = parseFloat(brightnessRange.value);
@@ -116,32 +174,9 @@ function buildShell(): HTMLElement {
     applyBrightness();
   });
 
-  pauseBtn.addEventListener("click", async () => {
-    try {
-      if (store.engine?.paused) store.engine = await api("/engine/resume", { method: "POST" });
-      else store.engine = await api("/engine/pause", { method: "POST" });
-      store.notifyEngine();
-    } catch (e) {
-      toast(errorMessage(e), "error");
-    }
-  });
-  blackoutBtn.addEventListener("click", async () => {
-    try {
-      store.engine = await api("/engine/blackout", { body: { enabled: !store.engine?.blackout } });
-      store.notifyEngine();
-    } catch (e) {
-      toast(errorMessage(e), "error");
-    }
-  });
-  stopBtn.addEventListener("click", async () => {
-    try {
-      store.engine = await api("/engine/stop", { method: "POST" });
-      store.notifyEngine();
-      toast("Playback stopped; outputs released per device policy", "info", 2200);
-    } catch (e) {
-      toast(errorMessage(e), "error");
-    }
-  });
+  pauseBtn.addEventListener("click", () => void togglePause());
+  blackoutBtn.addEventListener("click", () => void toggleBlackout());
+  stopBtn.addEventListener("click", () => void stopPlayback());
 
   const topbar = h(
     "header",
@@ -150,23 +185,30 @@ function buildShell(): HTMLElement {
     h(
       "div",
       { class: "topbar-controls" },
+      nowChip,
       statusPill,
-      sceneName,
       h("span", { class: "top-sep" }),
-      h("span", { class: "top-brightness-wrap", title: "Master brightness" }, icon("sun", 15), brightnessRange, brightnessPct),
-      h("span", { class: "top-ctrls" }, pauseBtn, blackoutBtn, stopBtn),
+      h(
+        "label",
+        { class: "top-brightness-wrap", title: "Master brightness — the single master control for the whole app" },
+        icon("sun", 15),
+        h("span", { class: "top-brightness-label", text: "Master" }),
+        brightnessRange,
+        brightnessPct,
+      ),
+      h("span", { class: "top-ctrls" }, pauseBtn, blackoutBtn, stopBtn, paletteBtn),
     ),
   );
 
   const view = h("main", { class: "view-root", id: "view-root" });
   const shell = h("div", { class: "shell" }, sidebar, h("div", { class: "main-col" }, topbar, view));
-  (window as any).__cf_shell = { sidebar, topbar, view, nav, wsDot, wsLabel, loopLabel, pageTitle, pageDesc, statusDot, statusText, sceneName, brightnessRange, brightnessPct, pauseBtn, blackoutBtn, stopBtn };
+  shellRefs = { nav, view, wsDot, wsLabel, loopLabel, clock, pageTitle, pageDesc, statusDot, statusText, nowChip, nowKind, nowName, nowMeta, brightnessRange, brightnessPct, pauseBtn, stopBtn, blackoutBtn };
   return shell;
 }
 
 function refreshTopbar() {
-  const s = (window as any).__cf_shell;
-  if (!s || !s.statusText) return;
+  const s = shellRefs;
+  if (!s) return;
   const eng = store.engine;
   // WS status
   s.wsDot.className = `dot ${store.wsConnected ? "ok" : "warn"}`;
@@ -187,7 +229,25 @@ function refreshTopbar() {
   }
   s.statusDot.className = `dot ${tone}`;
   s.statusText.textContent = label;
-  s.sceneName.textContent = eng?.active_scene_id ? store.byId("scenes", eng.active_scene_id)?.name || "" : "";
+
+  // "Now playing" chip: live effect wins over scene (the engine renders only one of them)
+  const live = eng?.live_effect;
+  const scene = eng?.active_scene_id ? store.byId("scenes", eng.active_scene_id) : null;
+  if (eng?.playing && (live || scene)) {
+    const fixtures = live?.fixture_count ?? eng.active_fixtures?.length ?? 0;
+    s.nowKind.textContent = live ? "Live effect" : "Scene";
+    s.nowName.textContent = live ? live.name : scene.name;
+    s.nowMeta.textContent = fixtures ? `${fixtures} fx` : "";
+    s.nowChip.hidden = false;
+    s.nowChip.href = live ? "#/effects" : "#/dashboard";
+    s.nowChip.title = `${live ? "Live effect" : "Scene"} “${s.nowName.textContent}”${fixtures ? ` · ${fixtures} fixture${fixtures === 1 ? "" : "s"}` : ""}${eng.paused ? " · paused" : ""}`;
+    s.nowChip.classList.toggle("is-paused", !!eng.paused || !!eng.blackout);
+    const avg = averagePreview(eng);
+    s.nowChip.style.setProperty("--now-rgb", avg ? avg.join(" ") : "94 234 212");
+  } else {
+    s.nowChip.hidden = true;
+  }
+
   s.pauseBtn.replaceChildren(icon(eng?.paused ? "play" : "pause", 17));
   s.pauseBtn.disabled = !eng?.playing;
   s.stopBtn.disabled = !eng?.playing;
@@ -200,11 +260,30 @@ function refreshTopbar() {
   }
 }
 
+function isTypingTarget(t: EventTarget | null): boolean {
+  const el = t as HTMLElement | null;
+  return !!el && (el.tagName === "INPUT" || el.tagName === "TEXTAREA" || el.tagName === "SELECT" || el.isContentEditable);
+}
+
+function installGlobalKeys() {
+  window.addEventListener("keydown", (e) => {
+    const mod = e.ctrlKey || e.metaKey;
+    if (mod && !e.shiftKey && !e.altKey && e.key.toLowerCase() === "k") {
+      e.preventDefault();
+      openPalette(ROUTES, goTo);
+      return;
+    }
+    if (e.key === "?" && !mod && !e.altKey && !isTypingTarget(e.target) && !document.querySelector(".modal-overlay") && !isPaletteOpen()) {
+      e.preventDefault();
+      openShortcuts();
+    }
+  });
+}
+
 function renderRoute() {
   const routeId = parseRoute();
-  currentRoute = routeId;
   const route = ROUTES.find((r) => r.id === routeId)!;
-  const s = (window as any).__cf_shell;
+  const s = shellRefs!;
   if (cleanup) {
     try {
       cleanup();
@@ -216,7 +295,12 @@ function renderRoute() {
   s.pageTitle.textContent = route.label;
   s.pageDesc.textContent = route.desc;
   document.title = `${route.label} · ChromaFlow`;
-  for (const a of s.nav.querySelectorAll(".nav-item")) a.classList.toggle("active", (a as HTMLElement).dataset.route === routeId);
+  for (const a of s.nav.querySelectorAll<HTMLElement>(".nav-item")) {
+    const on = a.dataset.route === routeId;
+    a.classList.toggle("active", on);
+    if (on) a.setAttribute("aria-current", "page");
+    else a.removeAttribute("aria-current");
+  }
   mount(s.view);
   try {
     cleanup = route.render(s.view);
@@ -314,13 +398,18 @@ async function boot() {
       renderRoute();
     });
     refreshTopbar();
+    installGlobalKeys();
     hideSplash();
     renderRoute();
+    const clockTimer = window.setInterval(() => {
+      if (!document.hidden && shellRefs) shellRefs.clock.textContent = formatClock(new Date());
+    }, 1000);
     const diagTimer = window.setInterval(() => {
       if (!document.hidden) store.refreshDiagnostics().catch(() => {});
     }, 2000);
     window.addEventListener("beforeunload", () => {
       window.clearInterval(diagTimer);
+      window.clearInterval(clockTimer);
       if (cleanup) cleanup();
       try {
         store.connectWS();
@@ -339,7 +428,3 @@ async function boot() {
 }
 
 boot();
-
-// Silence unused import warning for badge while keeping UI kit available for future topbar chips.
-void badge;
-void currentRoute;

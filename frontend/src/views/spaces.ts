@@ -1,5 +1,6 @@
 import { api } from "../api";
 import { clone, h, mount, type Child } from "../dom";
+import { onIntent } from "../fxmeta";
 import { icon } from "../icons";
 import { Space3D, type TransformKind } from "../space3d";
 import { roomCenter, roomDims, round3, snapToSurfaces, yawToward } from "../spaceGeom";
@@ -612,13 +613,17 @@ export function renderSpaces(root: HTMLElement): () => void {
     return fix ? store.byId("devices", fix.device_id) : null;
   }
 
+  function newSpace(): void {
+    openSpaceModal(undefined, (s) => { currentSpaceId = s.id; selectedIds = []; selectedPlacementId = null; reloadAll(); });
+  }
+
   const layout = h(
     "div",
     { class: "view spaces-view" },
     sectionHead(
       "Spaces & spatial mapping",
       "Approximate rooms in meters. Effects sample real world coordinates, so waves roll ceiling → floor or across rooms regardless of wiring.",
-      h("div",      { class: "row gap wrap" }, btn("New space", { icon: "plus", variant: "primary", onClick: () => openSpaceModal(undefined, (s) => { currentSpaceId = s.id; selectedIds = []; selectedPlacementId = null; reloadAll(); }) })),
+      h("div",      { class: "row gap wrap" }, btn("New space", { icon: "plus", variant: "primary", onClick: () => newSpace() })),
     ),
     h(
       "div",
@@ -1062,7 +1067,7 @@ export function renderSpaces(root: HTMLElement): () => void {
       ? btn("Cancel placing", { icon: "x", small: true, variant: "danger", title: "Cancel placement (Esc / right-click)", onClick: () => cancelPlacement() })
       : (() => {
         const sel = selectEl(
-          [{ value: "", label: unplaced.length ? "+ Place light…" : "No unplaced fixtures" }, ...unplaced.map((f: any) => ({ value: f.id, label: f.name }))],
+          [{ value: "", label: unplaced.length ? "+ Place light" : "No unplaced fixtures" }, ...unplaced.map((f: any) => ({ value: f.id, label: f.name }))],
           "",
           (v) => {
             sel.value = "";
@@ -1072,7 +1077,8 @@ export function renderSpaces(root: HTMLElement): () => void {
           "place-select",
         );
         sel.disabled = !unplaced.length || !currentSpaceId;
-        sel.title = "Pick an unplaced fixture, then click the floor of the 3D view to place it";
+        sel.title = "Place light — pick an unplaced fixture, then click the floor of the 3D view to place it";
+        sel.setAttribute("aria-label", "Place light");
         return sel;
       })();
     const toggles = h("div", { class: "segmented" },
@@ -1666,9 +1672,11 @@ export function renderSpaces(root: HTMLElement): () => void {
     }
   };
   window.addEventListener("keydown", onKeyDown);
+  const offNewSpace = onIntent("new-space", () => newSpace());
 
   return () => {
     disposed = true;
+    offNewSpace();
     window.removeEventListener("keydown", onKeyDown);
     if (timer) window.clearTimeout(timer);
     unsub();
