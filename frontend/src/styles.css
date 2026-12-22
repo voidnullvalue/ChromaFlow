@@ -281,7 +281,7 @@ input[type="number"].input { font-variant-numeric: tabular-nums; }
 .code-block { background: #070b13; border: 1px solid var(--line); border-radius: 11px; padding: 12px 14px; font-family: var(--mono); font-size: 11.5px; line-height: 1.65; color: #aebdd8; white-space: pre-wrap; word-break: break-word; overflow: auto; max-height: 320px; margin: 0; }
 
 /* ------------------------------------------------------------------ modal, toast */
-.modal-overlay { position: fixed; inset: 0; z-index: 100; display: grid; place-items: center; padding: 24px; background: rgba(3, 6, 12, 0.72); backdrop-filter: blur(7px); animation: fadeIn 0.15s ease; }
+.modal-overlay { position: fixed; inset: 0; z-index: 1000; display: grid; place-items: center; padding: 24px; background: rgba(3, 6, 12, 0.72); backdrop-filter: blur(7px); animation: fadeIn 0.15s ease; }
 @keyframes fadeIn { from { opacity: 0; } to { opacity: 1; } }
 .modal { width: min(560px, 100%); max-height: 90vh; display: flex; flex-direction: column; background: linear-gradient(180deg, #131a2b, #0d1320); border: 1px solid rgba(148, 163, 184, 0.2); border-radius: 18px; box-shadow: 0 40px 90px -20px rgba(0, 0, 0, 0.8), inset 0 1px 0 rgba(255, 255, 255, 0.06); animation: popIn 0.18s cubic-bezier(0.2, 0.8, 0.3, 1.1); }
 @keyframes popIn { from { opacity: 0; transform: translateY(10px) scale(0.985); } to { opacity: 1; transform: none; } }

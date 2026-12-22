@@ -84,7 +84,7 @@ export async function api<T = any>(
   }
   if (!res.ok) {
     const detail = data && typeof data === "object" ? (data as any).detail ?? data : data;
-    if (res.status === 401) {
+    if (res.status === 401 || res.status === 403) {
       window.dispatchEvent(new CustomEvent("chromaflow:unauthorized", { detail: detail || "API token required" }));
     }
     throw new ApiError(formatDetail(detail) || `HTTP ${res.status}`, res.status, data);

@@ -1,6 +1,6 @@
 import "./styles.css";
 
-import { api, getApiToken, setApiToken } from "./api";
+import { ApiError, api, getApiToken, setApiToken } from "./api";
 import { debounce, h, mount } from "./dom";
 import { icon } from "./icons";
 import { errorMessage, store } from "./store";
@@ -329,6 +329,11 @@ async function boot() {
       }
     });
   } catch (e) {
+    if (e instanceof ApiError && (e.status === 401 || e.status === 403)) {
+      // The unauthorized listener already opened the API token dialog.
+      hideSplash();
+      return;
+    }
     showSplash(`Could not reach the ChromaFlow API: ${errorMessage(e)}`, true, () => boot());
   }
 }
