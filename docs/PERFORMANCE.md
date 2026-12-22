@@ -87,6 +87,7 @@ Lattice noise shares its per-axis hash terms between cell corners (bit-identical
 | `lava_lamp` | 0.4 | 1.8 | 8.9 |
 | `wobble` | 0.5 | 1.8 | 8.7 |
 | `tunnel` | 0.8 | 2.2 | 8.5 |
+| `bleep` | 1.5 | 2.6 | 8.4 |
 | `eq2d` | 0.4 | 1.6 | 8.3 |
 | `concentric` | 0.5 | 1.5 | 8.1 |
 | `audio_pitch` | 0.5 | 1.6 | 8.0 |
@@ -96,6 +97,7 @@ Lattice noise shares its per-axis hash terms between cell corners (bit-identical
 | `sparkle` | 0.3 | 0.9 | 7.2 |
 | `twirl` | 0.4 | 1.5 | 7.1 |
 | `audio_wave` | 0.5 | 1.7 | 7.0 |
+| `filter` | 0.6 | 1.4 | 6.9 |
 | `radial_pulse` | 0.5 | 1.2 | 6.7 |
 | `chase` | 0.5 | 1.1 | 6.5 |
 | `audio_energy` | 0.4 | 0.8 | 6.2 |
@@ -105,13 +107,17 @@ Lattice noise shares its per-axis hash terms between cell corners (bit-identical
 | `plasma` | 0.5 | 1.3 | 6.0 |
 | `vu_meter` | 0.6 | 1.2 | 5.9 |
 | `spectrum_bars` | 0.5 | 0.8 | 5.8 |
+| `magnitude` | 0.7 | 1.6 | 5.6 |
 | `pulse` | 0.2 | 0.7 | 5.5 |
 | `strobe` | 0.3 | 1.1 | 5.4 |
+| `number` | 0.8 | 1.4 | 5.1 |
 | `gradient` | 0.2 | 0.6 | 3.8 |
+| `multi_bar` | 0.4 | 1.3 | 3.8 |
 | `scroll` | 0.2 | 0.7 | 3.6 |
 | `breathe` | 0.3 | 0.6 | 3.6 |
 | `palette_cycle` | 0.2 | 0.5 | 3.5 |
 | `lightning` | 0.3 | 0.6 | 3.4 |
+| `bar` | 0.3 | 0.6 | 2.2 |
 | `solid` | 0.1 | 0.3 | 1.8 |
 
 ### Generators, every count / rate / lifetime at its maximum (10 slowest)
@@ -148,6 +154,7 @@ at once, each with its own noise field. Its defaults are among the tables above.
 | `preset-pitch-aurora` | 3.9 | 8.5 | 31.6 |
 | `preset-beat-riot` | 3.6 | 7.5 | 30.9 |
 | `preset-crawler-highway` | 4.1 | 7.0 | 30.6 |
+| `preset-sunrise-grade` | 2.3 | 5.9 | 30.4 |
 | `preset-dna-lab` | 1.7 | 6.9 | 25.8 |
 | `preset-ripple-pond` | 2.9 | 6.3 | 25.3 |
 | `preset-soap-bubble` | 1.7 | 5.0 | 24.4 |
@@ -164,15 +171,19 @@ at once, each with its own noise field. Its defaults are among the tables above.
 | `preset-bass-cathedral` | 1.6 | 3.5 | 15.8 |
 | `preset-twirl-tunnel` | 1.5 | 3.8 | 15.5 |
 | `preset-kaleidoscope-bloom` | 1.5 | 4.0 | 15.5 |
+| `preset-keybeat-club` | 2.0 | 4.3 | 14.6 |
 | `preset-glitch-storm` | 1.0 | 3.3 | 12.5 |
+| `preset-magnitude-glow` | 1.6 | 3.9 | 12.5 |
 | `preset-vu-pillars` | 1.5 | 2.8 | 11.3 |
 | `preset-waterfall-room` | 1.3 | 3.8 | 11.3 |
 | `preset-spectrum-wall` | 0.9 | 3.6 | 11.2 |
+| `preset-marquee-ticker` | 1.4 | 3.8 | 10.0 |
 | `preset-stereo-horizon` | 1.2 | 2.6 | 9.4 |
 | `preset-ocean-waves` | 0.6 | 1.7 | 7.5 |
 | `preset-fireplace` | 1.0 | 1.9 | 7.5 |
 | `preset-hypno-rings` | 0.5 | 2.0 | 6.4 |
 | `preset-deep-ocean` | 0.6 | 1.9 | 6.4 |
+| `preset-matrix-clock` | 0.9 | 1.6 | 6.0 |
 | `preset-spinning-beams` | 0.5 | 1.1 | 5.9 |
 | `preset-lava-lamp` | 0.8 | 1.2 | 5.0 |
 | `preset-hsv-cycle` | 0.3 | 1.2 | 4.8 |

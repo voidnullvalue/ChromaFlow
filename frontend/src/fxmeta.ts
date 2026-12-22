@@ -25,6 +25,8 @@ const GENERATOR_FAMILY: Record<string, Family> = {
   fade: "Atmospheric", pulse: "Motion", strobe: "Party", glitch: "Party",
   // further spatial generators
   concentric: "Motion", smoke: "Atmospheric", soap: "Atmospheric", lava_lamp: "Atmospheric", searchlights: "Party",
+  // LedFx-gap generators: text/colour grade are classic; the rest react to audio
+  number: "Classic", filter: "Classic", magnitude: "Audio", multi_bar: "Audio", bar: "Audio", bleep: "Audio",
 };
 
 /** True for a generator that reacts to audio by default (catalog flag, with a fallback while the catalog loads). */
@@ -72,6 +74,10 @@ const FALLBACK_STOPS: PaletteStop[] = [
 
 function layerStops(layer: any): PaletteStop[] | null {
   if (Array.isArray(layer?.palette) && layer.palette.length) return layer.palette;
+  if (layer?.palette_ref) {
+    const ref = store.catalog?.palettes?.find((x: any) => x.id === layer.palette_ref);
+    if (ref?.stops?.length) return ref.stops;
+  }
   const gen = store.catalog?.generators?.find((g: any) => g.type === layer?.type);
   if (gen?.palette_default) {
     const p = store.catalog?.palettes?.find((x: any) => x.id === gen.palette_default);

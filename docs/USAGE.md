@@ -30,7 +30,17 @@ Data lives in `~/.local/share/chromaflow/chromaflow.db` unless `--data-dir` or `
 2. For real sound choose **WAV file** (a PCM `.wav` path on the ChromaFlow host; loop optional) or **Capture device**. Capture needs the optional extra: `.venv/bin/pip install -e '.[audio]'` (installs `sounddevice`; on Linux also `libportaudio2`). To react to what a PC plays, select a loopback/monitor input (PipeWire/PulseAudio "Monitor of …", Windows "Stereo Mix"/WASAPI loopback). If the library or device is missing the view shows a clear error and everything else keeps working.
 3. Calibrate: **Input gain** and **Sensitivity** until quiet passages register but the noise floor stays at 0 %; **Decay** sets meter/band fall-off; **Beat sensitivity** raises or lowers the beat threshold (the beat dot should pulse on the kick, BPM should settle); **Level offset** shifts all meters; **Automatic gain** lifts quiet sources. Press **Save & apply** (changes apply live; the enable switch applies immediately).
 4. In **Effects**, use the **Audio** family filter or the AUDIO badge to find reactive effects/presets (Bass Cathedral, Spectrum Wall, Beat Riot, Stereo Horizon, VU Pillars, Onset Sparks, Pitch Aurora, Waterfall Room, …). Each audio layer has an `origin` and/or `axis`/`layout`: place the origin where the "speaker" should be (e.g. `[0.5, 0, 0.5]` = floor centre, with the effect's coordinate mode set to *world* so it is in room terms), choose which axis carries frequency or level, and tune *Reactivity* and *Idle glow*. Without audio, effects render their idle state (so scenes never go black). Previews and live playback both use the current analysis.
-5. Kinetic effects (melt, twirl, scroll, wobble, bounce, crawler, strobe, fade, pulse, glitch) need no audio; strobe/pulse/glitch can lock to the beat via `sync`/`trigger`. **Strobe and glitch flash — keep rates low around people sensitive to flashing lights.**
+5. LedFx-gap generators: **magnitude** (spectrum magnitude as a smooth heat strip along an axis, with ghost/peak hold and depth fade), **multi_bar** (a few thick band meters, standing along an axis or as sectors around an origin), **bar** (one bar that hops on every beat — step, glide or random) and **bleep** (beat-locked pings: grid cells like pressed keys, dots or rings, with echoes; set *Ping space* to *Front wall* for panels). All idle with a gentle motion or a free-running metronome when no audio flows. Presets: *Magnitude Glow*, *Keybeat Club*.
+6. Kinetic effects (melt, twirl, scroll, wobble, bounce, crawler, strobe, fade, pulse, glitch) need no audio; strobe/pulse/glitch can lock to the beat via `sync`/`trigger`. **Strobe and glitch flash — keep rates low around people sensitive to flashing lights.**
+
+## Text, clocks and colour grading
+
+- **number** draws text with a built-in 5×7 pixel font (0-9, A-Z and `: . , - + / % ! ? = _ * ' ( ) # < >`) on a plane of your matrix: *Front wall* (X/Y), *Floor* (X/Z) or *Side wall* (Z/Y). Modes: *Text*, *Counter* (digits, rate), *Stopwatch* and *Countdown* (MM:SS) and *Clock* (HH:MM, optional seconds, blinking colon). Time comes from the effect clock, not the wall clock: set **Start** (seconds since midnight for the clock) and **Count rate**, or drive them live with overrides/keyframes. Coordinates are normalised per axis, so set **Target width / height** to your matrix's aspect (a 48×20 matrix is `2.4`) or glyphs look stretched; **Shrink to fit width** keeps long strings on the wall, and a non-zero **Marquee scroll** turns it into a ticker. Presets: *Matrix Clock*, *Marquee Ticker*.
+- **filter** grades its own palette sweep or solid colour (hue shift/rotation, saturation, brightness, contrast, gamma, tint, invert, posterize). It cannot read the layers below it; put it above them with *overlay*, *multiply*, *soft light* or *screen* to tint a whole look. Preset: *Sunrise Grade*.
+
+## Custom palettes
+
+Effects → any layer's **Palette** selector lists the 25 built-in palettes and your custom ones (★). **Manage palettes…** opens the palette manager: create palettes (a named list of `#rrggbb` colours, optional stop positions), edit or delete them, or paste a CSS / LedFx `linear-gradient(...)` and preview it as a palette before saving. A custom palette is linked to the layer by reference (`palette_ref`), so editing the palette recolours every effect that uses it, and a palette in use cannot be deleted. REST: CRUD on `/api/palettes`, `POST /api/palettes/from-gradient` (`{gradient, name, save}`; without `save` it only previews), custom palettes also appear in `GET /api/catalog` (`builtin: false`). Palettes are part of export/import/backup; exports from before this feature still load.
 
 Audio is process-wide, not per scene. It is disabled by default, and a failing audio source never interrupts output.
 
@@ -45,29 +55,42 @@ Audio is process-wide, not per scene. It is disabled by default, and a failing a
 
 ## Not supported / deliberate differences from LedFx
 
-ChromaFlow sends only **DDP and E1.31/sACN**. Hue, Nanoleaf, Govee, Twinkly, LIFX, Art-Net, OpenRGB, Adalight/serial and Home-Assistant-native lights are not integrated (use a WLED/sACN bridge, or keep LedFx for them). GIF/image/video/text/webcam effects, per-virtual blur/mirror filters, LedFx plugins, Spotify integration and LedFx API compatibility are not implemented, and effects are stateless (no persistent simulations). Audio analysis is ChromaFlow's own NumPy implementation: beat/BPM quality is good on clear rhythmic material and weaker on dense or ambient audio; live capture has been verified only through a mocked `sounddevice` in tests, not on real audio hardware. The full parity matrix is in the README.
+ChromaFlow sends only **DDP and E1.31/sACN**. Hue, Nanoleaf, Govee, Twinkly, LIFX, Art-Net, OpenRGB, Adalight/serial and Home-Assistant-native lights are not integrated (use a WLED/sACN bridge, or keep LedFx for them). GIF/image/video/webcam effects, a generic per-virtual blur, LedFx plugins/community effect packages, Spotify integration and LedFx REST/WebSocket API compatibility (including aliases) are not implemented, nor are LedFx's `blender`/`clone` composite effects and stateful simulations such as Game of Life (scene assignments that use them are reported and skipped on import), and effects are stateless (no persistent simulations). Audio analysis is ChromaFlow's own NumPy implementation: beat/BPM quality is good on clear rhythmic material and weaker on dense or ambient audio; live capture has been verified only through a mocked `sounddevice` in tests, not on real audio hardware. The full parity matrix is in the README.
 
 ## LedFx import
 
 ```bash
-chromaflow import-ledfx /path/to/ledfx/config.json          # dry run + audit
+chromaflow import-ledfx /path/to/ledfx/config.json          # dry run: full report, writes nothing
 chromaflow import-ledfx http://192.168.88.26:8888           # or pull read-only from LedFx's API
-chromaflow import-ledfx http://192.168.88.26:8888 --apply   # write devices/fixtures into ChromaFlow
+chromaflow import-ledfx http://192.168.88.26:8888 --apply   # write the plan into ChromaFlow (one transaction)
+chromaflow import-ledfx config.json --apply --overwrite     # also update previously imported items that differ
 ```
 
-Supported entries: `ddp`, `wled` (must have `sync_mode: DDP`; imported as DDP realtime), `e131`/`e1_31`. LedFx 2.x list-style virtuals with `[device, start, inclusive_end, reverse]` segments are expanded into fixtures; RGBW is detected from `rgbw_led`; multiple sACN universes on one receiver host are allowed. Dummy virtual-only devices are reported unsupported; motor/laser/specialized virtuals (e.g. Spooboola motors and lasers, Projector Motor) are excluded and listed under `specialized` rather than imported as RGB. All imported devices are created **output-disabled**. The importer never transmits, never writes to the LedFx install, and never copies credentials. Review the dry-run output before `--apply`; stop/release the same endpoints in LedFx before enabling ChromaFlow output. See [docs/LEDFX_AUDIT.md](LEDFX_AUDIT.md) for the real inventory audit.
+The same flow is in the UI (Devices → *Import from LedFx*: choose or paste `config.json`, **Preview import (dry run)**, review, **Apply import…**) and over REST (`POST /api/integrations/ledfx/import` with `{config, dry_run, confirm, overwrite}`; `GET /api/integrations/ledfx/audit` reads a local LedFx config). All three produce the same report.
+
+What is imported:
+
+- **Devices and virtuals** (unchanged behaviour): `ddp`, `wled` (must have `sync_mode: DDP`; imported as DDP realtime), `e131`/`e1_31`; list-style virtuals with `[device, start, inclusive_end, reverse]` segments become fixtures; RGBW from `rgbw_led`; several sACN universes on one receiver host are allowed. Dummy devices are unsupported; motor/laser/specialized virtuals (Spooboola motors/lasers, Projector Motor) are excluded and listed under `specialized`. Devices are created **output-disabled**. Each virtual also becomes a **group** (`ledfx-vg-<virtual>`) of its fixtures.
+- **Scenes** (`scenes` as an object or a list): each scene becomes a ChromaFlow scene with one assignment per `activate`d virtual. The LedFx effect `type` + `config` are translated to an effect (`ledfx-fx-<scene>--<virtual>`); see the mapping table in the README. `ignore` skips the virtual, `forceblack`/`stop` assign a shared black effect. Virtuals missing from the export, not imported (unsupported/specialized device) or using an effect type without an equivalent are listed in the report and warnings, and that assignment is skipped; a scene left with no assignments is not created.
+- **Playlists** become looping playlists of the imported scenes with per-item durations (`duration_ms`, else `default_duration_ms`, else 10 s). Shuffle mode and jitter are dropped with a warning; scenes that were not imported are dropped; a playlist with nothing left is reported unsupported.
+- **`user_gradients` / `user_colors`** become custom palettes. **`user_presets` / `ledfx_presets`** become effects. LedFx gradient names used in effects resolve to your imported palettes; LedFx's built-in gradient names are approximated and flagged.
+- **`audio`**: only `audio_device`/`device`, `source`, `gain`, `sensitivity`, `decay`, `beat_sensitivity`, `agc` are applied, and **capture is never enabled** by an import. If audio is currently enabled the section is skipped (turn audio off, then import again). The LedFx device index may not match this host's capture devices; check it in the Audio view.
+
+Safety: the import never transmits, never writes to LedFx, never copies credentials, and never activates a scene, playlist, schedule or autoplay, so the running engine state is unaffected. Imported fixtures have no placement yet: put them in a Space before the imported scenes show anything. Review `warnings`, `effect_notes` (approximated or dropped settings per effect) and `scene_report` in the dry run; stop/release the same endpoints in LedFx before enabling ChromaFlow output.
+
+Repeating an import is safe: every imported item has a stable `ledfx-…` id. Identical items are `unchanged`; items that differ are skipped (they may have local edits) unless `overwrite` is on, in which case only `ledfx-…` items are updated. Your own items are never touched. The apply is all-or-nothing, including the audio settings. See [docs/LEDFX_AUDIT.md](LEDFX_AUDIT.md) for the real inventory audit.
 
 ## API
 
 The UI uses the same REST/WebSocket API under `/api/...`. Highlights:
 
-- Entity CRUD: `/api/{devices,fixtures,spaces,placements,groups,effects,scenes,playlists,schedules}`
+- Entity CRUD: `/api/{devices,fixtures,spaces,placements,groups,palettes,effects,scenes,playlists,schedules}`; `POST /api/palettes/from-gradient` turns a CSS/LedFx gradient into a palette (preview unless `save`)
 - POST `/api/scenes/{id}/activate`, `/api/playlists/{id}/play`, `/api/playlists/stop`, `/api/engine/{pause,resume,blackout,release,brightness}`
 - Live runtime parameter overrides for the active scene (not persisted): POST `/api/engine/effect-param` with `{assignment_index, layer, param, value}`, DELETE `/api/engine/effect-param[?assignment_index=]`
 - Devices: `/api/devices/{id}/test` (bounded identify), `/api/devices/{id}/release`
 - Previews (no transmission): POST `/api/preview/effect`, `/api/preview/scene`, GET `/api/spaces/{id}/geometry` (includes `floor_polygon` and `world_spaces` context)
 - Config: GET `/api/export`, POST `/api/import`, GET `/api/backup`, POST `/api/restore`
-- Discovery/import: POST `/api/discover/wled`, POST `/api/import/ledfx` (dry-run/apply)
+- Discovery/import: POST `/api/devices/discover`, POST `/api/integrations/ledfx/import` (dry-run/apply), GET `/api/integrations/ledfx/audit`
 - Settings and status: GET/PUT `/api/settings`, GET `/api/status`, POST `/api/diagnostics/refresh`
 - Audio: GET/PUT `/api/audio/settings`, GET `/api/audio/status` (full snapshot incl. spectrum/waveform; the UI polls it every 200 ms only while the Audio view is open), GET `/api/audio/devices`, POST/DELETE `/api/audio/synthetic` (temporary test signal). `/api/engine/state`, `/ws/state` and `/api/diagnostics` carry a compact `audio` block (level, bands, beat, BPM, balance, state, last_error).
 - WebSocket `/ws` streams live engine state.
@@ -82,4 +105,4 @@ Detailed request/response schemas are described by OpenAPI at `/openapi.json` an
 - **A failing frame** (render error) keeps the previous look on the lights; the error shows in Diagnostics and is logged at most every 30 s.
 - **Audio device lost** (unplugged): effects fall back to silence and ChromaFlow retries with backoff. A device that never opened, or a WAV file that has finished, starts again when you re-apply the audio settings.
 - **Audio punch**: raise `punch` (2-4) on VU meter, energy, stereo and bass-ripple layers when loud music keeps them near full scale.
-- **New presets** are seeded into new databases only. Existing installations keep their effects; add the new generators as layers, or load the demo configuration, which adds any missing presets.
+- **New presets** are seeded into new databases only. Existing installations keep their effects; add the new generators as layers, or load the demo configuration, which adds any missing presets (the five LedFx-gap presets arrive that way).

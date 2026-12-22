@@ -1365,4 +1365,6 @@ def test_audio_presets_seeded_in_a_fresh_store_and_listed_in_catalog(tmp_path):
     finally:
         store.close()
     cat = {g["type"]: g for g in fx.generator_catalog()}
-    assert {n for n, g in cat.items() if g["audio"]} == set(AUDIO_GENERATORS)
+    # the LedFx-gap generators (tests/test_ledfx_gap_effects.py) are audio-reactive too
+    gap = {"magnitude", "multi_bar", "bar", "bleep"}
+    assert {n for n, g in cat.items() if g["audio"]} == set(AUDIO_GENERATORS) | gap

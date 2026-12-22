@@ -589,6 +589,90 @@ export async function openLedfxImport(): Promise<void> {
         h("div", { class: "import-stat" }, h("span", { class: "label", text: "LedFx version" }), h("strong", { text: String(plan.ledfx_version || "unknown") })),
       ),
     );
+    const stat = (label: string, v: any) => h("div", { class: "import-stat" }, h("span", { class: "label", text: label }), h("strong", { text: String(v ?? 0) }));
+    reportTarget.appendChild(
+      h(
+        "div",
+        { class: "import-summary" },
+        stat("Groups", plan.counts?.groups),
+        stat("Palettes", plan.counts?.palettes),
+        stat("Effects", plan.counts?.effects),
+        stat("Scenes", plan.counts?.scenes),
+        stat("Playlists", plan.counts?.playlists),
+        stat("Audio settings", plan.counts?.audio),
+        stat("Updated", plan.counts?.updated),
+        stat("Unchanged", plan.counts?.unchanged),
+      ),
+    );
+    if (plan.errors?.length) {
+      reportTarget.appendChild(
+        h("div", { class: "notice error" }, icon("warning", 16), h("div", null, h("strong", { text: "This import cannot be applied" }), h("ul", { class: "plain-list" }, plan.errors.map((w: string) => h("li", { text: w }))))),
+      );
+    }
+    if (plan.audio) {
+      const a = plan.audio;
+      const changes = Object.entries(a.patch || {}).map(([k, v]) => `${k}=${v}`).join(", ") || "no changes";
+      reportTarget.appendChild(
+        h("div", { class: "notice" }, icon("info", 16), h("span", { text: `Audio settings (${a.status}): ${changes}. Capture stays disabled${a.ignored?.length ? `; not carried over: ${a.ignored.join(", ")}` : ""}.` })),
+      );
+    }
+    if (plan.scene_report?.length) {
+      reportTarget.appendChild(
+        h(
+          "div",
+          { class: "import-plan" },
+          h("h4", { text: "Scenes (imported inactive)" }),
+          h(
+            "table",
+            { class: "table compact" },
+            h("thead", null, h("tr", null, h("th", { text: "LedFx scene" }), h("th", { text: "Result" }), h("th", { text: "Assignments" }), h("th", { text: "Ignored" }), h("th", { text: "Skipped" }))),
+            h(
+              "tbody",
+              null,
+              plan.scene_report.map((r: any) =>
+                h(
+                  "tr",
+                  null,
+                  h("td", { text: r.name }),
+                  h("td", null, badge(r.status || "?", r.status === "skipped" || r.status === "conflict" ? "warn" : "cyan")),
+                  h("td", { class: "mono", text: String(r.assignments) }),
+                  h("td", { class: "mono", text: String(r.ignored) }),
+                  h("td", { class: "small muted", text: r.skipped?.length ? `${r.skipped.length} (see warnings)` : "—" }),
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+    }
+    if (plan.playlist_report?.length) {
+      reportTarget.appendChild(
+        h(
+          "div",
+          { class: "import-plan" },
+          h("h4", { text: "Playlists" }),
+          h(
+            "ul",
+            { class: "plain-list" },
+            plan.playlist_report.map((r: any) => h("li", null, h("strong", { text: r.name }), ` — ${r.status}, ${r.items} scene(s)`, r.dropped?.length ? ` · ${r.dropped.length} note(s) in warnings` : "")),
+          ),
+        ),
+      );
+    }
+    if (plan.effect_notes?.length) {
+      reportTarget.appendChild(
+        h(
+          "details",
+          { class: "notice" },
+          h("summary", { text: `${plan.effect_notes.length} imported effect(s) are approximations or drop settings` }),
+          h(
+            "ul",
+            { class: "plain-list" },
+            plan.effect_notes.map((n: any) => h("li", null, h("code", { text: n.id }), ` — ${[...(n.notes || []), n.ignored?.length ? `not carried over: ${n.ignored.join(", ")}` : ""].filter(Boolean).join("; ")}`)),
+          ),
+        ),
+      );
+    }
     if (plan.applied) {
       reportTarget.appendChild(h("div", { class: "notice success" }, icon("check", 16), h("span", { text: `Applied — ${JSON.stringify(plan.applied_counts || {})}. Imported devices are configured and inactive until you activate a scene.` })));
     }
@@ -694,7 +778,7 @@ export async function openLedfxImport(): Promise<void> {
       );
     }
     if (!plan.devices?.length) {
-      reportTarget.appendChild(h("p", { class: "muted", text: "No compatible devices would be imported." }));
+      reportTarget.appendChild(h("p", { class: "muted", text: "No new devices would be imported (already imported devices are reused)." }));
     }
   };
 
@@ -741,8 +825,8 @@ export async function openLedfxImport(): Promise<void> {
   const body = h(
     "div",
     { class: "stack" },
-    h("div", { class: "notice" }, icon("info", 16), h("span", { text: "Import never transmits frames and never starts output. Review the dry-run report; unsupported or ambiguous devices are listed rather than guessed. Credentials in the LedFx export are ignored." })),
-    h("div", { class: "row gap wrap" }, h("label", { class: "file-label" }, icon("upload", 16), h("span", { text: "Choose config.json" }), fileInput), h("label", { class: "check" }, overwrite, h("span", { text: "Overwrite existing device IDs" })), btn("Audit this host", { icon: "search" as any, variant: "ghost", small: true, onClick: audit })),
+    h("div", { class: "notice" }, icon("info", 16), h("span", { text: "Import never transmits frames and never starts output. Review the dry-run report; unsupported or ambiguous devices, scenes and effects are listed rather than guessed. Credentials in the LedFx export are ignored." })),
+    h("div", { class: "row gap wrap" }, h("label", { class: "file-label" }, icon("upload", 16), h("span", { text: "Choose config.json" }), fileInput), h("label", { class: "check" }, overwrite, h("span", { text: "Update previously imported items that differ" })), btn("Audit this host", { icon: "search" as any, variant: "ghost", small: true, onClick: audit })),
     textarea,
     h("div", { class: "modal-actions sticky-inline" }, btn("Preview import (dry run)", { icon: "eye", variant: "soft", onClick: dryRun }), btn("Apply import…", { icon: "check", variant: "primary", onClick: apply })),
     reportTarget,
@@ -761,8 +845,8 @@ async function confirmImport(plan: any): Promise<boolean> {
       body: h(
         "div",
         { class: "stack" },
-        h("p", { text: `This will add ${plan.counts?.devices ?? 0} devices and ${plan.counts?.fixtures ?? 0} fixtures to ChromaFlow.` }),
-        h("p", { class: "muted", text: "Imported devices are not activated and no UDP output is sent. Unsupported devices remain unimported." }),
+        h("p", { text: `This will add ${plan.counts?.devices ?? 0} devices, ${plan.counts?.fixtures ?? 0} fixtures, ${plan.counts?.groups ?? 0} groups, ${plan.counts?.palettes ?? 0} palettes, ${plan.counts?.effects ?? 0} effects, ${plan.counts?.scenes ?? 0} scenes and ${plan.counts?.playlists ?? 0} playlists${plan.counts?.audio ? " and the audio settings subset" : ""} to ChromaFlow (${plan.counts?.updated ?? 0} existing items updated, ${plan.counts?.unchanged ?? 0} unchanged).` }),
+        h("p", { class: "muted", text: "Nothing is activated and no UDP output is sent: devices stay output-disabled, scenes and playlists are stored inactive, audio capture stays disabled. Unsupported items remain unimported." }),
       ),
       footer: h(
         "div",

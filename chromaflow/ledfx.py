@@ -14,6 +14,7 @@ import re
 from pathlib import Path
 from typing import Any
 
+from .ledfx_content import ContentPlanner
 from .models import Device, ValidationError
 
 SUPPORTED_TYPES = {
@@ -214,6 +215,13 @@ def build_import_plan(store, raw: Any, *, overwrite: bool = False,
         return out
 
     all_vsegs = _virtual_segments(cfg)
+    vfix: dict[str, list[str]] = {}  # LedFx virtual id -> ChromaFlow fixture ids (new or already imported)
+    dev_fix: dict[str, list[str]] = {}  # LedFx device id -> every fixture id on it
+    excluded_vids: dict[str, str] = {}  # virtual id -> why it was not imported
+    virtual_names = {vid: str((vobj.get("config") or {}).get("name") or vid) if isinstance(vobj.get("config"), dict)
+                     else vid for vid, vobj in _virtual_items(cfg)}
+    unchanged_devices: list[str] = []
+    unchanged_fixtures: list[str] = []
     device_ids = {str(d.get("id") or d.get("name") or "") for d in _devices_list(cfg)}
     seen_vwarn: set[str] = set()
     for vs in all_vsegs:
@@ -294,10 +302,14 @@ def build_import_plan(store, raw: Any, *, overwrite: bool = False,
             skipped.append({"id": dev_id, "reason": "device id already exists (use overwrite to replace)"})
             warnings.append(f"device {dev_id!r}: already exists in ChromaFlow; skipped (overwrite not requested)")
             continue
-        id_taken = set(existing_devices.keys()) if overwrite else used_ids
-        final_id = unique_id(base_id, id_taken) if base_id in id_taken else base_id
-        if final_id != base_id:
-            warnings.append(f"device {dev_id!r}: id renamed to {final_id!r} to avoid collision")
+        prior = existing_devices.get(base_id)  # an earlier import of this LedFx device?
+        if prior is not None:
+            final_id = base_id  # decided below, once the receiver endpoint is known
+        else:
+            id_taken = set(existing_devices.keys()) if overwrite else used_ids
+            final_id = unique_id(base_id, id_taken) if base_id in id_taken else base_id
+            if final_id != base_id:
+                warnings.append(f"device {dev_id!r}: id renamed to {final_id!r} to avoid collision")
 
         dev_payload: dict[str, Any] = {
             "id": final_id,
@@ -378,7 +390,17 @@ def build_import_plan(store, raw: Any, *, overwrite: bool = False,
             int(dev_payload.get("channel_offset", 0) or 0),
             int(dev_payload.get("pixel_count", 1) or 1), len(str(dev_payload.get("channels", "RGB"))),
         )
-        conflict = next((k for k in ep_keys if k in endpoints), None)
+        reuse = False
+        if prior is not None:
+            if set(_device_endpoint_keys(prior)) == set(ep_keys) and int(prior["pixel_count"]) == pixel_count:
+                reuse = True  # same receiver as an earlier import: idempotent, nothing to add
+                unchanged_devices.append(final_id)
+            else:
+                id_taken = set(existing_devices.keys()) if overwrite else used_ids
+                final_id = unique_id(base_id, id_taken)
+                dev_payload["id"] = final_id
+                warnings.append(f"device {dev_id!r}: id renamed to {final_id!r} to avoid collision")
+        conflict = None if reuse else next((k for k in ep_keys if k in endpoints), None)
         if conflict is not None:
             detail = (f"sACN {host}:{dev_payload['port']} universe {conflict[3]}"
                       if conflict[0] == "sacn" else f"DDP {host}:{dev_payload['port']}")
@@ -388,14 +410,15 @@ def build_import_plan(store, raw: Any, *, overwrite: bool = False,
             )
             skipped.append({"id": dev_id, "reason": "endpoint already configured"})
             continue
-        for k in ep_keys:
-            endpoints[k] = final_id
-        if dev_payload["protocol"] == "sacn" and dev_payload["multicast"]:
+        if not reuse:
+            for k in ep_keys:
+                endpoints[k] = final_id
+        if not reuse and dev_payload["protocol"] == "sacn" and dev_payload["multicast"]:
             warnings.append(
                 f"device {dev_id!r}: sACN multicast enabled; receivers must join universe "
                 "multicast group(s); multicast on Wi-Fi is lossy"
             )
-        if dev_payload["protocol"] == "sacn":
+        if not reuse and dev_payload["protocol"] == "sacn":
             universe_start = int(dcfg.get("universe", 1))
             universe_end = dcfg.get("universe_end")
             try:
@@ -410,29 +433,39 @@ def build_import_plan(store, raw: Any, *, overwrite: bool = False,
                 )
 
         fixtures_here: list[dict[str, Any]] = []
+        # Fixtures of an earlier import of this device are reused when a segment matches exactly.
+        prior_fixtures = [f for f in existing["fixtures"].values() if f["device_id"] == final_id] if reuse else []
+        mapped_here: list[str] = []  # every fixture id this device ends up with (reused or new)
 
-        def add_segment(seg_name: str, s: int, e: int, rev: bool, note: str) -> None:
+        def add_segment(seg_name: str, s: int, e: int, rev: bool, note: str) -> str | None:
             if s < 0 or e > pixel_count or s >= e:
                 warnings.append(
                     f"device {dev_id!r}: segment {seg_name!r} [{s},{e}) out of range 0..{pixel_count}; skipped"
                 )
-                return
-            for k in fixtures_here:
+                return None
+            for k in prior_fixtures:
+                if k["start_pixel"] == s and k["pixel_count"] == e - s:
+                    if k["id"] not in mapped_here:
+                        mapped_here.append(k["id"])
+                        unchanged_fixtures.append(k["id"])
+                    return k["id"]
+            for k in fixtures_here + prior_fixtures:
                 ks, ke = k["start_pixel"], k["start_pixel"] + k["pixel_count"]
                 if s < ke and ks < e:
                     warnings.append(
                         f"device {dev_id!r}: segment {seg_name!r} [{s},{e}) overlaps fixture "
                         f"{k['name']!r}; skipped (overlapping patches are rejected)"
                     )
-                    return
+                    return None
             one = (e - s) == 1
             if dev_payload["channels"] == "RGBW":
                 prof = "point-rgbw" if one else "pixel-rgbw"
             else:
                 prof = "point-rgb" if one else "pixel-rgb"
             fixture_name = name if seg_name.strip().lower() == name.strip().lower() else f"{name}: {seg_name}"
+            fid = unique_id(_slug(f"ledfx-{final_id}-{seg_name}"), used_ids)
             fixtures_here.append({
-                "id": unique_id(_slug(f"ledfx-{final_id}-{seg_name}"), used_ids),
+                "id": fid,
                 "name": fixture_name,
                 "device_id": final_id,
                 "profile": prof,
@@ -441,6 +474,8 @@ def build_import_plan(store, raw: Any, *, overwrite: bool = False,
                 "reverse": rev,
                 "notes": note,
             })
+            mapped_here.append(fid)
+            return fid
 
         # Virtuals targeting this device. LedFx 2.x /api/config stores segments as
         # [device_id, start, inclusive_end, reverse]; older configs use object segments.
@@ -462,6 +497,8 @@ def build_import_plan(store, raw: Any, *, overwrite: bool = False,
                               "from generic colour import (non-colour/specialized channel)",
                 })
                 excluded_here.append(vlabel)
+                excluded_vids[str(vs.get("virtual_id"))] = (
+                    "specialized (motor/laser/motion) output; excluded from colour import")
                 continue
             s_i = int(vs.get("start") or 0)
             e_raw = vs.get("end")
@@ -469,15 +506,17 @@ def build_import_plan(store, raw: Any, *, overwrite: bool = False,
             display_vname = str(vs.get("name") or vlabel)
             if display_vname.lower().startswith(name.lower() + " "):
                 display_vname = display_vname[len(name) + 1:].strip() or display_vname
-            add_segment(display_vname, s_i, e_i, bool(vs.get("reverse")),
-                        f"Imported from LedFx virtual {vs.get('virtual_id')}")
+            fid = add_segment(display_vname, s_i, e_i, bool(vs.get("reverse")),
+                              f"Imported from LedFx virtual {vs.get('virtual_id')}")
+            if fid is not None and fid not in vfix.setdefault(str(vs.get("virtual_id")), []):
+                vfix[str(vs.get("virtual_id"))].append(fid)
 
         if excluded_here:
             warnings.append(
                 f"device {dev_id!r}: excluded {len(excluded_here)} specialized virtual(s) from generic "
                 f"colour import: {', '.join(sorted(set(excluded_here)))}"
             )
-        if "spooboola" in name.lower() or "spooboola" in dev_id.lower():
+        if not reuse and ("spooboola" in name.lower() or "spooboola" in dev_id.lower()):
             color_map = ", ".join(
                 f"{f['name'].split(': ')[-1]}@{f['start_pixel']}" for f in sorted(
                     fixtures_here, key=lambda f: f["start_pixel"])
@@ -488,21 +527,27 @@ def build_import_plan(store, raw: Any, *, overwrite: bool = False,
                 "Verify firmware/DDP layout and the RGBW-ball stream format before enabling."
             )
 
-        if my_vsegs and not fixtures_here:
+        if my_vsegs and not mapped_here:
             warnings.append(
                 f"device {dev_id!r}: no colour fixtures remain after segment filtering; device skipped"
             )
             skipped.append({"id": dev_id, "reason": "no colour fixtures after specialized/segment filtering"})
             continue
-        if not my_vsegs and not fixtures_here:
+        whole = next((f for f in prior_fixtures if f["start_pixel"] == 0 and f["pixel_count"] == pixel_count), None)
+        if not my_vsegs and not mapped_here and whole is not None:
+            mapped_here.append(whole["id"])
+            unchanged_fixtures.append(whole["id"])
+        if not my_vsegs and not mapped_here:
             # Default full-device fixture when no virtuals/segments were defined.
             one = pixel_count == 1
             if dev_payload["channels"] == "RGBW":
                 prof = "point-rgbw" if one else "pixel-rgbw"
             else:
                 prof = "point-rgb" if one else "pixel-rgb"
+            all_id = unique_id(_slug(f"ledfx-{final_id}-all"), used_ids)
+            mapped_here.append(all_id)
             fixtures_here.append({
-                "id": unique_id(_slug(f"ledfx-{final_id}-all"), used_ids),
+                "id": all_id,
                 "name": f"{name} (full output)",
                 "device_id": final_id,
                 "profile": prof,
@@ -512,8 +557,10 @@ def build_import_plan(store, raw: Any, *, overwrite: bool = False,
                 "notes": "Imported LedFx device output",
             })
 
-        plan_devices.append(dev_payload)
+        if not reuse:
+            plan_devices.append(dev_payload)
         plan_fixtures.extend(fixtures_here)
+        dev_fix[raw_id] = mapped_here
 
     if plan_devices:
         warnings.append(
@@ -521,46 +568,122 @@ def build_import_plan(store, raw: Any, *, overwrite: bool = False,
             "before enabling ChromaFlow output to avoid competing streams."
         )
     # auto_activate stays false: importing never starts output.
-    meta = meta or {}
-    return {
+    planner = ContentPlanner(
+        cfg, existing, store.get_settings(), vfix=vfix, dev_fix=dev_fix, virtual_names=virtual_names,
+        excluded=excluded_vids, overwrite=overwrite, warnings=warnings, skipped=skipped, unsupported=unsupported)
+    content = planner.run()
+    docs = content["docs"]
+    unchanged = content["unchanged"]
+    updates = content["updates"]
+    if unchanged_devices:
+        unchanged["devices"] = unchanged_devices
+    if unchanged_fixtures:
+        unchanged["fixtures"] = sorted(set(unchanged_fixtures))
+    placed = {pl["fixture_id"] for pl in existing["placements"].values()}
+    group_docs = list(docs["groups"]) + [existing["groups"][g] for g in unchanged.get("groups", [])]
+    in_groups = {m["fixture_id"] for g in group_docs for m in g["members"]}
+    if any(r.get("status") in ("new", "update", "unchanged") for r in content["scene_report"]) and in_groups - placed:
+        warnings.append(
+            "Some imported fixtures are not placed in a Space yet: place them (Spaces view) before the imported "
+            "scenes show anything on them. Scenes are stored inactive; nothing is activated by the import."
+        )
+    audio = content["audio"]
+    plan_doc: dict[str, Any] = {
         "dry_run": True,
         "applied": False,
-        "ledfx_version": meta.get("version"),
+        "ledfx_version": meta.get("version") if meta else None,
         "configuration_version": cfg.get("configuration_version"),
-        "source": meta.get("source"),
+        "source": meta.get("source") if meta else None,
         "devices": plan_devices,
         "fixtures": plan_fixtures,
+        "groups": docs["groups"],
+        "palettes": docs["palettes"],
+        "effects": docs["effects"],
+        "scenes": docs["scenes"],
+        "playlists": docs["playlists"],
+        "audio": audio,
+        "scene_report": content["scene_report"],
+        "playlist_report": content["playlist_report"],
+        "effect_notes": content["effect_notes"],
+        "unchanged": unchanged,
+        "updates": updates,
         "unsupported": unsupported,
         "specialized": specialized,
         "skipped": skipped,
         "warnings": warnings,
-        "counts": {"devices": len(plan_devices), "fixtures": len(plan_fixtures),
-                   "unsupported": len(unsupported), "specialized": len(specialized),
-                   "skipped": len(skipped)},
+        "counts": {
+            "devices": len(plan_devices), "fixtures": len(plan_fixtures),
+            "groups": len(docs["groups"]), "palettes": len(docs["palettes"]),
+            "effects": len(docs["effects"]), "scenes": len(docs["scenes"]),
+            "playlists": len(docs["playlists"]),
+            "audio": 1 if audio and audio.get("status") in ("new", "update") else 0,
+            "updated": sum(len(v) for v in updates.values()),
+            "unchanged": sum(len(v) for v in unchanged.values()),
+            "unsupported": len(unsupported), "specialized": len(specialized),
+            "skipped": len(skipped),
+        },
         "transmits_output": False,
+        "errors": [],
     }
+    # Safety net: the whole result must pass the same graph validation the store applies on write.
+    try:
+        _check_graph(store, plan_doc)
+    except ValidationError as exc:
+        plan_doc["errors"].append(str(exc))
+    plan_doc["applicable"] = not plan_doc["errors"]
+    return plan_doc
+
+
+_APPLY_ORDER = ("devices", "fixtures", "groups", "palettes", "effects", "scenes", "playlists")
+
+
+def _plan_items(plan: dict[str, Any]) -> list[tuple[str, dict[str, Any]]]:
+    return [(kind, doc) for kind in _APPLY_ORDER for doc in plan.get(kind, [])]
+
+
+def _audio_patch(plan: dict[str, Any]) -> dict[str, Any] | None:
+    audio = plan.get("audio")
+    if audio and audio.get("status") in ("new", "update") and audio.get("settings"):
+        return {"audio": audio["settings"]}
+    return None
+
+
+def _check_graph(store, plan: dict[str, Any]) -> None:
+    from .models import validate_model
+
+    data = store.snapshot()
+    for kind, doc in _plan_items(plan):
+        norm = validate_model(kind, doc)
+        data[kind][norm["id"]] = norm
+    store.validate_graph(data)
 
 
 def import_ledfx(store, raw: Any, *, dry_run: bool = True, confirm: bool = False,
                  overwrite: bool = False, meta: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Plan (and with ``dry_run=False, confirm=True`` apply) a LedFx import. Never talks to LedFx.
+
+    Applying writes every planned entity, and the audio settings subset, in one transaction: either all of it
+    lands or none. It does not start output, activate a scene, change the playing scene, schedule or autoplay
+    anything, and keeps audio capture disabled.
+    """
     plan = build_import_plan(store, raw, overwrite=overwrite, meta=meta)
     plan["dry_run"] = bool(dry_run)
     if dry_run:
         return plan
     if not confirm:
         raise ValidationError("import requires confirm=true when dry_run is false")
-    items: list[tuple[str, dict[str, Any]]] = []
-    for d in plan["devices"]:
-        items.append(("devices", d))
-    for f in plan["fixtures"]:
-        items.append(("fixtures", f))
-    if items:
-        counts = store.put_many(items)
-        plan["applied"] = True
+    if plan["errors"]:
+        raise ValidationError("import cannot be applied: " + "; ".join(plan["errors"]))
+    items = _plan_items(plan)
+    patch = _audio_patch(plan)
+    if items or patch:
+        counts = store.put_many(items, settings_patch=patch)
         plan["applied_counts"] = counts
     else:
-        plan["applied"] = True
         plan["applied_counts"] = {}
+    if patch:
+        plan["applied_counts"]["settings"] = 1
+    plan["applied"] = True
     plan["transmits_output"] = False
     return plan
 

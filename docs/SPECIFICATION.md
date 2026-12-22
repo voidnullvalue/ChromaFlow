@@ -71,6 +71,8 @@ Read a user-provided LedFx config.json export and optionally support a read-only
 
 Import compatible endpoint/protocol details, device names, pixel counts, E1.31 settings, virtuals, segment ranges and reversal flags. Provide dry-run review, mapping warnings, duplicate detection and explicit confirmation. Unknown device types or incompatible settings are reported, not silently transformed. Never import credentials unnecessarily or overwrite the LedFx installation. A fixture may start as an unplaced virtual segment until the user maps it.
 
+The import also covers LedFx **scenes** (virtual → group of the imported fixtures, effect `type`/`config` translated through a mapping table, `activate`/`ignore`/`forceblack` actions), **playlists** (scene lists with durations; shuffle and jitter reported and dropped), `user_gradients`/`user_colors` (custom palettes), `user_presets`/`ledfx_presets` (effects) and a safe subset of `audio`. Rules: the report lists counts, warnings, `scene_report`, `playlist_report`, `effect_notes`, `unchanged` and `updates`; unmapped effect types, missing virtuals and specialized (motor/laser) targets skip the affected assignment with an explicit warning; every generated id lives in the `ledfx-` namespace and derives from LedFx ids, so a repeat import reports identical items `unchanged` and skips (or, with `overwrite`, updates) differing ones without touching entities outside that namespace; all writes, including the audio settings, commit in one transaction; scenes and playlists are stored inactive and the import never changes the playing scene, schedules, autoplay or audio capture (`enabled` stays off and a running capture is left alone). The planned result is graph-validated before it can be applied (`errors`, `applicable`).
+
 The user's actual LedFx device inventory and version must be checked before marking migration complete.
 
 ### Device ownership
@@ -145,13 +147,18 @@ Provide deterministic behavior for degenerate/zero-width axes and unplaced fixtu
 | Modulation | Sine/breathing, triangle, noise, seeded random, phase offsets |
 | Procedural | Ocean/water, fire, cloud/plasma, lightning simulation |
 | Immersive scenes | Aurora curtains, fireworks, meteors, rain, vortex, galaxy nebula, matrix rain, laser fan, embers, kaleidoscope, DNA helix, confetti, ripple interference, silk/flame curtains, cyber tunnel, concentric shapes, smoke, soap film, lava lamp, searchlights |
-| Audio-reactive (spatial) | Audio energy wash, power bands, spectrum bars (axis or ring), 2D equalizer/waterfall, VU meter, audio wave, bass ripple, stereo field, onset sparks, pitch tracker |
+| Audio-reactive (spatial) | Audio energy wash, power bands, spectrum bars (axis or ring), 2D equalizer/waterfall, VU meter, audio wave, bass ripple, stereo field, onset sparks, pitch tracker, spectrum magnitude heat strip, multi-bar band meters (axis or radial), beat-hopping bar, beat-locked bleep/keybeat pings |
+| Matrix text and grading | `number` (5×7 pixel font: text, counter, stopwatch, countdown, simulated clock, marquee; effect-time driven, no wall clock) and `filter` (hue/saturation/brightness/contrast/gamma/tint/invert/posterize grade of its own palette or solid source) |
 | Kinetic | Melt, twirl, scroll (gradient/bands/noise), wobble, bouncing packets, crawler, strobe, fade trails, pulse, glitch (strobe/pulse/glitch optionally beat-synced) |
 | Timing | Looping keyframes, easing, playback speed and phase |
 | Composition | Replace/normal, add, multiply, screen, mix, overlay, soft light, lighten, darken and difference |
 | Transition | Fade, crossfade, dissolve, directional wipe |
 
-Effect definitions should be portable, versioned JSON documents with validation, generator type, parameters, palette, layers, blend mode, timing and coordinate mode. GUI controls are generated from parameter schemas (color pickers, sliders, selectors, curves). Keep parameters bounded and show units. Trusted local Python plugins may be added later; arbitrary uploaded executable code is not part of the initial GUI.
+Effect definitions should be portable, versioned JSON documents with validation, generator type, parameters, palette (literal stops, or `palette_ref` naming a built-in or custom palette), layers, blend mode, timing and coordinate mode. GUI controls are generated from parameter schemas (color pickers, sliders, selectors, curves). Keep parameters bounded and show units. Trusted local Python plugins may be added later; arbitrary uploaded executable code is not part of the initial GUI.
+
+### Custom palettes
+
+A `palettes` entity is a named list of `#rrggbb` colours (1-64) with optional ascending stop `positions` (0..1; evenly spread when absent), `description` and `version: 1`. A layer chooses its palette by literal `palette` stops or by `palette_ref` (a built-in palette id or a stored palette id; both together are rejected). Resolution order at render time: `palette`, `palette_ref`, a palette-typed generator parameter, the generator default; an unresolvable name falls back to the generator default so a frame never fails. Storage validates references (unknown names are rejected, a palette in use cannot be deleted, custom ids may not shadow built-in ids) and the compositor passes the stored palettes to the renderer, so editing a palette recolours every effect that references it. Palettes are included in export/import/backup; documents and exports written before palettes existed load unchanged (missing `palette_ref` and `palettes` default to none). REST: CRUD on `/api/palettes`, `POST /api/palettes/from-gradient` to convert a CSS/LedFx `linear-gradient(...)` (percent stops; optional `save`), custom palettes listed in `/api/catalog` with `builtin: false`.
 
 ### Visual effect designer
 
@@ -191,7 +198,7 @@ Spatial adaptation: every audio generator maps the snapshot into normalised effe
 
 ### 5.2 LedFx parity (audio and effects)
 
-See the matrix in the README. Summary: audio capture/analysis, reactive and kinetic effect families, meters and beat/BPM are implemented natively and spatially; deliberate differences are the absence of non-DDP/sACN device integrations (Hue, Nanoleaf, Govee, Art-Net, OpenRGB, serial), no GIF/image/video/text effects, no per-virtual blur/mirror filters, no LedFx plugin or API compatibility, and stateless effects (no persistent per-pixel simulations such as Game of Life).
+See the matrix in the README. Summary: audio capture/analysis, reactive and kinetic effect families, meters and beat/BPM are implemented natively and spatially; deliberate differences are the absence of non-DDP/sACN device integrations (Hue, Nanoleaf, Govee, LIFX, Twinkly, Art-Net, OpenRGB, serial), no GIF/image/video/webcam effects, no generic per-virtual blur (mirror/flip are layer transforms), no LedFx plugin/community packages or REST/WebSocket API compatibility (no aliases), no `blender`/`clone` composites, and stateless effects (no persistent per-pixel simulations such as Game of Life). LedFx matrix text and colour filters are covered by `number` and `filter`; the filter grades its own source because generators are pure functions of position and time and cannot read the layers beneath.
 
 ## 6. Groups, scenes and automation
 
@@ -212,7 +219,7 @@ MQTT topics and REST endpoints expose discovery/status, scene start/stop/pause, 
 | Spaces | 3D/orthographic spatial room editor, geometry templates and live preview. |
 | Groups | Create and edit selections; highlight members in spatial editor. |
 | Audio | Source/device/file selection, gain, sensitivity, decay and beat controls, live level/band/stereo/beat meters, spectrum and waveform. |
-| Effects | Preset library (Audio family filter, AUDIO badges), layer editor, palette/keyframe controls, preview/play. |
+| Effects | Preset library (Audio family filter, AUDIO badges), layer editor, palette selector (built-in and custom, with a palette manager and CSS/LedFx gradient import) and keyframe controls, preview/play. |
 | Scenes | Multi-group assignments, priority, transitions and activation. |
 | Automation | MQTT control settings, schedules and playlists. |
 | Diagnostics | Frame rate, timing, packet counters, errors and management reachability where available. |

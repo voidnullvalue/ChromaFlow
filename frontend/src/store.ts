@@ -6,6 +6,7 @@ export const KINDS = [
   "spaces",
   "placements",
   "groups",
+  "palettes",
   "effects",
   "scenes",
   "playlists",
@@ -19,6 +20,7 @@ export interface EntityMap {
   spaces: any[];
   placements: any[];
   groups: any[];
+  palettes: any[];
   effects: any[];
   scenes: any[];
   playlists: any[];
@@ -34,6 +36,7 @@ class AppStore {
     spaces: [],
     placements: [],
     groups: [],
+    palettes: [],
     effects: [],
     scenes: [],
     playlists: [],
@@ -113,6 +116,14 @@ class AppStore {
   async refreshKind(kind: Kind): Promise<void> {
     (this.entities as any)[kind] = await api("/" + kind);
     this.notify(kind);
+  }
+
+  /** Reload custom palettes and the catalog (whose palette list merges built-in and custom ones). */
+  async refreshPalettes(): Promise<void> {
+    const [catalog, palettes] = await Promise.all([api("/catalog"), api("/palettes")]);
+    this.catalog = catalog;
+    this.entities.palettes = palettes || [];
+    this.notify("palettes");
   }
 
   async refreshSettings(): Promise<void> {

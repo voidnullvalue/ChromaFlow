@@ -54,6 +54,15 @@ class Conflict(ValidationError):
     """Referential conflict, e.g. deleting an entity still in use."""
 
 
+def _palette_param_names(layer: dict[str, Any]) -> list[str]:
+    """Values of a layer's palette-type generator parameters (palette names it refers to)."""
+    gen = fx.GENERATORS.get(layer.get("type"))
+    if gen is None:
+        return []
+    params = layer.get("params") or {}
+    return [params[s["name"]] for s in gen.params if s["type"] == "palette" and s["name"] in params]
+
+
 def _default_data() -> dict[str, dict[str, dict[str, Any]]]:
     return {kind: {} for kind in KINDS}
 
@@ -249,8 +258,13 @@ class Store:
             self._revision += 1
             return copy.deepcopy(data)
 
-    def put_many(self, items: list[tuple[str, dict[str, Any]]]) -> dict[str, int]:
-        """Transactionally validate and upsert several entities (all-or-nothing)."""
+    def put_many(self, items: list[tuple[str, dict[str, Any]]],
+                 settings_patch: dict[str, Any] | None = None) -> dict[str, int]:
+        """Transactionally validate and upsert several entities (all-or-nothing).
+
+        ``settings_patch`` (a partial settings document, merged like :meth:`set_settings`) is applied in the
+        same transaction, so a failure rolls back the entities *and* the settings.
+        """
         validated: list[tuple[str, dict[str, Any]]] = []
         seen: set[tuple[str, str]] = set()
         for kind, payload in items:
@@ -263,29 +277,47 @@ class Store:
             seen.add(key)
             validated.append((kind, data))
         with self._lock:
+            new_settings: dict[str, Any] | None = None
+            if settings_patch is not None:
+                merged = dict(self._settings)
+                merged.update(settings_patch)
+                try:
+                    new_settings = EngineSettings.model_validate(merged).model_dump()
+                except ValueError as exc:  # pydantic
+                    raise ValidationError(f"settings: {describe_error(exc)}") from exc
             previous: list[tuple[str, str, dict[str, Any] | None]] = []
-            for kind, data in validated:
-                previous.append((kind, data["id"], self._data[kind].get(data["id"])))
-                self._data[kind][data["id"]] = data
-            try:
-                self.validate_graph()
-            except ValidationError:
+            old_settings = self._settings
+
+            def rollback() -> None:
                 for kind, eid, old in reversed(previous):
                     if old is None:
                         self._data[kind].pop(eid, None)
                     else:
                         self._data[kind][eid] = old
+                self._settings = old_settings
+
+            for kind, data in validated:
+                previous.append((kind, data["id"], self._data[kind].get(data["id"])))
+                self._data[kind][data["id"]] = data
+            if new_settings is not None:
+                self._settings = new_settings
+            try:
+                self.validate_graph()
+            except ValidationError:
+                rollback()
                 raise
             try:
                 with self._conn:
                     for kind, data in validated:
                         self._persist_entity(kind, data)
+                    if new_settings is not None:
+                        self._conn.execute(
+                            "INSERT INTO meta(key, value) VALUES('settings', ?) "
+                            "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                            (json.dumps(new_settings, separators=(",", ":")),),
+                        )
             except Exception:
-                for kind, eid, old in reversed(previous):
-                    if old is None:
-                        self._data[kind].pop(eid, None)
-                    else:
-                        self._data[kind][eid] = old
+                rollback()
                 raise
             self._revision += 1
         counts: dict[str, int] = {}
@@ -316,6 +348,11 @@ class Store:
             for s in self._data["scenes"].values():
                 if any(a["group_id"] == entity_id for a in s["assignments"]):
                     refs.append(f"scenes/{s['id']}")
+        elif kind == "palettes":
+            for e in self._data["effects"].values():
+                if any(entity_id == layer.get("palette_ref") or entity_id in _palette_param_names(layer)
+                       for layer in e["layers"]):
+                    refs.append(f"effects/{e['id']}")
         elif kind == "effects":
             for s in self._data["scenes"].values():
                 if any(a["effect_id"] == entity_id for a in s["assignments"]):
@@ -534,10 +571,15 @@ class Store:
         if data is None and auto and auto not in scenes:
             raise ValidationError("settings.autoplay_scene_id references a missing scene")
 
+        # Palettes: ids must not shadow a built-in palette (names resolve built-ins first)
+        for pal in d["palettes"].values():
+            if pal["id"] in fx.PALETTES:
+                raise ValidationError(f"palette id {pal['id']!r} is reserved for a built-in palette")
+
         # Effects: validate generator payloads deeply
         for eff in d["effects"].values():
             try:
-                fx.validate_effect(eff)
+                fx.validate_effect(eff, d["palettes"])
             except ValidationError as exc:
                 raise ValidationError(f"effect {eff['id']}: {exc}") from exc
 

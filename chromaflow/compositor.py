@@ -68,6 +68,11 @@ class Compositor:
                 return SILENT
         return SILENT
 
+    def custom_palettes(self) -> dict[str, list[dict[str, Any]]]:
+        """Stops of the stored custom palettes (id -> stops); cached until a palette document changes."""
+        docs = tuple(self.store.view()["palettes"].values())
+        return self._memo(("palettes",), docs, lambda: fx.custom_palette_map(docs))
+
     # ------------------------------------------------------------------ geometry helpers
 
     def _memo(self, key: tuple, deps: tuple, build: Callable[[], Any]) -> Any:
@@ -259,7 +264,8 @@ class Compositor:
         out: dict[str, tuple[np.ndarray, np.ndarray]] = {}
         if not target.targets or target.coords is None:
             return out
-        colors = fx.render_effect(target.effect, target.coords, t, overrides, audio=self.current_audio(audio))
+        colors = fx.render_effect(target.effect, target.coords, t, overrides, audio=self.current_audio(audio),
+                                  palettes=self.custom_palettes())
         offset = 0
         for tgt in target.targets:
             k = len(tgt.coords)

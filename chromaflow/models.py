@@ -438,6 +438,9 @@ class Layer(StrictModel):
     type: str
     params: dict[str, Any] = Field(default_factory=dict)
     palette: list[PaletteStop] | None = None
+    # Reference to a built-in palette id or a stored custom palette (entity kind ``palettes``).
+    # Mutually exclusive with ``palette`` (literal stops); resolved when the layer renders.
+    palette_ref: str | None = Field(default=None, min_length=1, max_length=120)
     blend_mode: Literal[
         "normal", "add", "multiply", "screen", "mix",
         "overlay", "soft_light", "lighten", "darken", "difference",
@@ -446,6 +449,64 @@ class Layer(StrictModel):
     enabled: bool = True
     keyframes: dict[str, list[Keyframe]] = Field(default_factory=dict)
     transform: LayerTransform | None = None
+
+    @model_validator(mode="after")
+    def _palette_choice(self) -> Layer:
+        if self.palette is not None and self.palette_ref is not None:
+            raise ValueError("a layer may use either palette stops or palette_ref, not both")
+        return self
+
+
+class Palette(StrictModel):
+    """A named, user-defined color palette usable by effect layers (``Layer.palette_ref``).
+
+    ``colors`` are sRGB hex strings. ``positions`` (0..1, non-decreasing, one per color) are optional;
+    without them the colors are spread evenly, so a plain list of hex colors is a complete palette.
+    """
+
+    id: str = ""
+    name: str = Field(min_length=1, max_length=120)
+    description: str = Field(default="", max_length=500)
+    version: Literal[1] = 1
+    colors: list[str] = Field(min_length=1, max_length=64)
+    positions: list[float] | None = None
+
+    @field_validator("colors")
+    @classmethod
+    def _colors(cls, v: list[str]) -> list[str]:
+        for c in v:
+            if not isinstance(c, str) or not HEX_RE.match(c):
+                raise ValueError("palette colors must be #rrggbb")
+        return [c.lower() for c in v]
+
+    @model_validator(mode="after")
+    def _positions(self) -> Palette:
+        if self.positions is not None:
+            if len(self.positions) != len(self.colors):
+                raise ValueError("positions must have one value per color")
+            prev = 0.0
+            for p in self.positions:
+                if not 0.0 <= p <= 1.0:
+                    raise ValueError("positions must be between 0 and 1")
+                if p < prev - 1e-12:
+                    raise ValueError("positions must be in ascending order")
+                prev = p
+        return self
+
+    def stops(self) -> list[dict[str, Any]]:
+        return palette_stops(self.model_dump())
+
+
+def palette_stops(doc: dict[str, Any]) -> list[dict[str, Any]]:
+    """Gradient stops ``[{pos, color}]`` for a palette document (evenly spread when no positions)."""
+    colors = list(doc["colors"])
+    pos = doc.get("positions")
+    if pos is None:
+        n = len(colors)
+        if n == 1:
+            return [{"pos": 0.0, "color": colors[0]}, {"pos": 1.0, "color": colors[0]}]
+        pos = [i / (n - 1) for i in range(n)]
+    return [{"pos": float(p), "color": c} for p, c in zip(pos, colors, strict=True)]
 
 
 class Effect(StrictModel):
@@ -620,6 +681,7 @@ ENTITY_MODELS: dict[str, type[BaseModel]] = {
     "spaces": Space,
     "placements": Placement,
     "groups": Group,
+    "palettes": Palette,
     "effects": Effect,
     "scenes": Scene,
     "playlists": Playlist,

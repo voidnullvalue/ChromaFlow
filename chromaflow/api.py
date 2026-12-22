@@ -28,6 +28,7 @@ from .compositor import CompositorError
 from .engine import Engine, EngineError
 from .geometry import GeometryError
 from .ledfx import audit_host, import_ledfx
+from .ledfx_effects import parse_css_gradient
 from .models import ENTITY_MODELS, PROFILES, ValidationError, validate_model
 from .mqtt import MqttBridge
 from .storage import SCHEMA_VERSION, Conflict, NotFound, Store
@@ -116,6 +117,14 @@ class LedfxImportReq(BaseModel):
     dry_run: bool = True
     confirm: bool = False
     overwrite: bool = False
+
+
+class GradientReq(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    gradient: str = Field(min_length=1, max_length=8000)
+    name: str = Field(default="Imported gradient", min_length=1, max_length=120)
+    id: str | None = None
+    save: bool = False
 
 
 class ConfigImportReq(BaseModel):
@@ -459,7 +468,11 @@ def create_app(*, db_path: str | os.PathLike[str] | None = None,
     @app.get("/api/catalog")
     def catalog():
         profiles = [{"id": k, **v} for k, v in PROFILES.items()]
-        palettes = [{"id": k, "name": v["name"], "stops": v["stops"]} for k, v in fx.PALETTES.items()]
+        palettes = [{"id": k, "name": v["name"], "stops": v["stops"], "builtin": True}
+                    for k, v in fx.PALETTES.items()]
+        custom = store.view()["palettes"]
+        palettes += [{"id": pid, "name": custom[pid]["name"], "stops": stops, "builtin": False}
+                     for pid, stops in fx.custom_palette_map(custom).items()]
         geometry_types = [
             {"type": "point", "label": "Point / wash (single emitter)", "params": []},
             {"type": "strip", "label": "Linear strip", "params": [
@@ -577,6 +590,28 @@ def create_app(*, db_path: str | os.PathLike[str] | None = None,
         app.add_api_route(f"/api/{kind}/{{entity_id}}", _make_delete(kind), methods=["DELETE"],
                           name=f"delete_{kind}")
 
+    @app.post("/api/palettes/from-gradient")
+    def palette_from_gradient(req: GradientReq):
+        """Turn a CSS ``linear-gradient(...)`` (e.g. a LedFx gradient) into a custom palette.
+
+        Without ``save`` this is a preview: nothing is stored. With ``save`` the palette is created (or, with
+        ``id`` of an existing palette, replaced).
+        """
+        try:
+            colors, positions = parse_css_gradient(req.gradient)
+        except ValueError as exc:
+            raise ValidationError(f"gradient: {exc}") from exc
+        doc: dict[str, Any] = {"name": req.name, "colors": colors, "positions": positions}
+        if req.id:
+            doc["id"] = req.id
+        if not req.save:
+            preview = validate_model("palettes", doc)
+            if not req.id:
+                preview.pop("id", None)
+            return {"saved": False, "palette": preview, "stops": fx.custom_palette_map([{**preview, "id": "p"}])["p"]}
+        saved = store.put("palettes", doc)
+        return {"saved": True, "palette": saved, "stops": fx.custom_palette_map([saved])[saved["id"]]}
+
     # ------------------------------------------------------------------ engine control
 
     @app.get("/api/engine/state")
@@ -676,7 +711,7 @@ def create_app(*, db_path: str | os.PathLike[str] | None = None,
                 raise NotFound(f"effect {req.effect_id} not found")
         else:
             effect = validate_model("effects", req.effect or {})
-            fx.validate_effect(effect)
+            fx.validate_effect(effect, store.view()["palettes"])
         target_kinds = int(bool(req.space_id)) + int(bool(req.device_id)) + int(bool(req.group_ids))
         if target_kinds > 1:
             raise ValidationError("provide at most one of space_id, device_id or group_ids")
@@ -844,9 +879,9 @@ def create_app(*, db_path: str | os.PathLike[str] | None = None,
 
     @app.post("/api/preview/effect")
     def preview_effect(req: PreviewEffectReq):
-        effect = validate_model("effects", req.effect)
-        fx.validate_effect(effect)
         snap = store.view()
+        effect = validate_model("effects", req.effect)
+        fx.validate_effect(effect, snap["palettes"])
         group_ids = req.group_ids
         if group_ids:
             for gid in group_ids:

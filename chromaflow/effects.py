@@ -174,6 +174,29 @@ def default_palette(name: str) -> list[dict[str, Any]]:
     return [dict(s) for s in PALETTES[name]["stops"]]
 
 
+def custom_palette_map(docs: Any) -> dict[str, list[dict[str, Any]]]:
+    """id -> gradient stops for stored custom palette documents (an iterable of dicts or id->dict)."""
+    from .models import palette_stops
+
+    items = docs.values() if hasattr(docs, "values") else docs
+    return {d["id"]: palette_stops(d) for d in items}
+
+
+def resolve_palette(name: Any, custom: Any = None) -> list[dict[str, Any]] | None:
+    """Stops for a built-in palette id or a custom palette id; ``None`` when the name is unknown.
+
+    Built-in ids win (custom palette ids may not shadow them, which storage enforces). ``custom`` is
+    the mapping from :func:`custom_palette_map`.
+    """
+    if not isinstance(name, str):
+        return None
+    if name in PALETTES:
+        return default_palette(name)
+    if custom and name in custom:
+        return [dict(s) for s in custom[name]]
+    return None
+
+
 # --------------------------------------------------------------------------- directions
 
 DIRECTION_VECTORS: dict[str, tuple[float, float, float]] = {
@@ -334,6 +357,10 @@ def P_vec3(name: str, label: str, default: list[float]) -> dict[str, Any]:
 
 def P_palette(name: str, label: str, default_name: str) -> dict[str, Any]:
     return {"name": name, "label": label, "type": "palette", "default": default_name}
+
+
+def P_text(name: str, label: str, default: str, max_length: int = 64) -> dict[str, Any]:
+    return {"name": name, "label": label, "type": "text", "default": default, "max_length": max_length}
 
 
 @dataclass
@@ -1719,7 +1746,7 @@ _register(Generator(
 
 # Audio-reactive, kinetic and further spatial generator families register themselves into GENERATORS. They are
 # imported here (after the shared helpers and the registry exist) to avoid a circular import.
-from . import effects_audio, effects_kinetic, effects_spatial  # noqa: E402,F401
+from . import effects_audio, effects_kinetic, effects_ledfx, effects_spatial  # noqa: E402,F401
 
 BLEND_MODES = [
     {"value": "normal", "label": "Normal (replace)"},
@@ -1789,6 +1816,14 @@ def _coerce_param(spec: dict[str, Any], value: Any, name: str) -> Any:
         if not isinstance(value, str):
             raise ValidationError(f"parameter {name} must be a palette name")
         return value
+    if t == "text":
+        if not isinstance(value, str):
+            raise ValidationError(f"parameter {name} must be text")
+        if len(value) > spec.get("max_length", 64):
+            raise ValidationError(f"parameter {name} must be at most {spec.get('max_length', 64)} characters")
+        if any(ord(c) < 32 or ord(c) == 127 for c in value):
+            raise ValidationError(f"parameter {name} must not contain control characters")
+        return value
     raise ValidationError(f"unsupported parameter type for {name}")
 
 
@@ -1817,11 +1852,21 @@ def validate_params(gen_type: str, params: dict[str, Any] | None) -> dict[str, A
     return out
 
 
-def validate_layer(layer: dict[str, Any], loop_duration: float) -> None:
+def validate_layer(layer: dict[str, Any], loop_duration: float,
+                   custom_palettes: Any = None) -> None:
+    """Validate one layer. ``custom_palettes`` (ids of stored custom palettes) enables palette-name checks."""
     gen = GENERATORS.get(layer["type"])
     if gen is None:
         raise ValidationError(f"unknown generator type {layer['type']!r}")
     params = validate_params(layer["type"], layer.get("params", {}))
+    if layer.get("palette") is not None and layer.get("palette_ref") is not None:
+        raise ValidationError("a layer may use either palette stops or palette_ref, not both")
+    if custom_palettes is not None:
+        names = [layer.get("palette_ref")] + [
+            params[s["name"]] for s in gen.params if s["type"] == "palette"]
+        for nm in names:
+            if nm is not None and nm not in PALETTES and nm not in custom_palettes:
+                raise ValidationError(f"unknown palette {nm!r}: not a built-in or custom palette")
     mode = layer.get("blend_mode", "normal")
     if mode not in BLEND_MODE_NAMES:
         raise ValidationError(f"unknown blend mode {mode!r}; expected one of {sorted(BLEND_MODE_NAMES)}")
@@ -1849,12 +1894,16 @@ def validate_layer(layer: dict[str, Any], loop_duration: float) -> None:
     _ = params
 
 
-def validate_effect(effect: dict[str, Any]) -> dict[str, Any]:
-    """Validate layer types, params, palettes and keyframes for an Effect dict."""
+def validate_effect(effect: dict[str, Any], custom_palettes: Any = None) -> dict[str, Any]:
+    """Validate layer types, params, palettes and keyframes for an Effect dict.
+
+    Pass ``custom_palettes`` (a collection of stored custom palette ids) to also verify that named
+    palettes (``palette_ref`` / palette-type parameters) exist; without it names are not checked.
+    """
     loop = float(effect.get("loop_duration", 10.0))
     for i, layer in enumerate(effect.get("layers", [])):
         try:
-            validate_layer(layer, loop)
+            validate_layer(layer, loop, custom_palettes)
         except ValidationError as exc:
             raise ValidationError(f"layer {i}: {exc}") from exc
     return effect
@@ -2035,12 +2084,15 @@ def transform_coords(coords: np.ndarray, tf: dict[str, Any] | None, t: float) ->
 
 def render_effect(effect: dict[str, Any], coords: np.ndarray, t: float,
                   overrides: dict[str, dict[str, float]] | None = None,
-                  audio: AudioSnapshot | None = None) -> np.ndarray:
+                  audio: AudioSnapshot | None = None,
+                  palettes: dict[str, list[dict[str, Any]]] | None = None) -> np.ndarray:
     """Render an effect to linear RGB (N,3) at time t for normalized coords (N,3).
 
     ``audio`` is the frame's shared analysis snapshot; ``None`` means silence, so audio-reactive
     generators render their deterministic idle state. ``overrides`` (layer index -> {param: value})
     replace stored values *and* keyframes, so an explicit override is never silently ignored.
+    ``palettes`` maps custom palette ids to stops (see :func:`custom_palette_map`) for layers that
+    reference one; an unknown name falls back to the generator's default palette.
     """
     audio = audio if audio is not None else SILENT
     coords = np.asarray(coords, dtype=float)
@@ -2070,13 +2122,15 @@ def render_effect(effect: dict[str, Any], coords: np.ndarray, t: float,
         # palette
         palette = layer.get("palette")
         if palette is None:
+            palette = resolve_palette(layer.get("palette_ref"), palettes)
+        if palette is None:
             pname = None
             for s in gen.params:
                 if s["type"] == "palette":
                     pname = s["name"]
                     break
-            if pname is not None and isinstance(params.get(pname), str) and params[pname] in PALETTES:
-                palette = default_palette(params[pname])
+            if pname is not None and (named := resolve_palette(params.get(pname), palettes)) is not None:
+                palette = named
             elif gen.palette_default:
                 palette = default_palette(gen.palette_default)
             else:
@@ -2541,9 +2595,100 @@ def preset_effects() -> list[dict[str, Any]]:
     ]
     presets.extend(new_presets)
     presets.extend(_audio_kinetic_presets())
+    presets.extend(_ledfx_gap_presets())
     for e in presets:
         validate_effect(e)
     return presets
+
+
+def _ledfx_gap_presets() -> list[dict[str, Any]]:
+    """Showcases for the number / filter / magnitude / multi_bar / bar / bleep generators."""
+    return [
+        {
+            "id": "preset-matrix-clock", "name": "Matrix Clock",
+            "description": "Pixel-font clock (HH:MM, blinking colon) on the front wall over a slow neon "
+                           "glow. Set the layer's Start (seconds since midnight) to the time you want and "
+                           "Target width/height to your matrix's aspect. Effect time, not the wall clock. "
+                           "60 s loop.",
+            "coordinate_mode": "group", "loop_duration": 60.0,
+            "layers": [
+                _layer("palette_cycle", "midnight", cycle_seconds=60.0, axis="diag", span=0.8, offset=0.0,
+                       opacity=0.6),
+                _layer("number", "neon", mode="clock", plane="xy", aspect=2.0, height=0.7, fit_width=0.9,
+                       spacing=1, start=43200.0, count_rate=1.0, blink=True, seconds=False, softness=0.3,
+                       base=0.0, palette_span=0.6, palette_offset=0.2, blend="add",
+                       keyframes={"palette_offset": _kf((0, 0.1), (30, 0.6), (60, 0.1))}),
+            ],
+        },
+        {
+            "id": "preset-marquee-ticker", "name": "Marquee Ticker",
+            "description": "Rainbow marquee text scrolling across the front wall; edit the text on the "
+                           "layer. 40 s loop.",
+            "coordinate_mode": "group", "loop_duration": 40.0,
+            "layers": [
+                _layer("solid", color="#04030c"),
+                _layer("number", "rainbow", mode="text", text="CHROMAFLOW", plane="xy", aspect=2.0,
+                       height=0.55, fit_width=0.0, spacing=1, scroll_speed=7.0, softness=0.2, base=0.0,
+                       palette_span=1.0, palette_offset=0.0, blend="add"),
+                _layer("sparkle", "white", blend="add", opacity=0.25, density=40.0, density_ratio=0.1,
+                       rate=0.5, sharpness=3.0, base=0.0, amplitude=0.8, palette_span=0.0,
+                       palette_offset=0.0, seed=5),
+            ],
+        },
+        {
+            "id": "preset-magnitude-glow", "name": "Magnitude Glow",
+            "description": "Audio-reactive. The spectrum's magnitude as a smooth heat strip along the room "
+                           "with a peak-hold ghost, radial band sectors around the centre and a beat flash. "
+                           "Idles as a slow shimmer. 30 s loop.",
+            "coordinate_mode": "group", "loop_duration": 30.0,
+            "layers": [
+                _layer("magnitude", "spectrum", axis="x", bands=24, smooth=0.75, floor=0.04, contrast=1.0,
+                       ghost=0.55, hold_s=1.5, fade_axis="y", fade_origin=0.0, depth_fade=0.45,
+                       color_mode="position", reactivity=1.4, base=0.16, palette_span=1.0,
+                       keyframes={"smooth": _kf((0, 0.5), (15, 0.9), (30, 0.5))}),
+                _layer("multi_bar", "neon", blend="add", opacity=0.55, layout="radial", plane="xz",
+                       origin=[0.5, 0.5, 0.5], radius=0.55, bars=10, source_mode="spectrum", gap=0.2,
+                       cap=True, track=0.04, idle_level=0.4, reactivity=1.2, punch=2.0),
+            ],
+        },
+        {
+            "id": "preset-keybeat-club", "name": "Keybeat Club",
+            "description": "Audio-reactive. A beat-hopping bar sweeps the room, grid cells light like "
+                           "pressed keys on every beat with fading echoes, and five band meters stand "
+                           "under it. Free-runs at ~100 BPM when silent. Contains flashing. 24 s loop.",
+            "coordinate_mode": "group", "loop_duration": 24.0,
+            "layers": [
+                _layer("solid", color="#05020d"),
+                _layer("multi_bar", "spectrum", blend="add", opacity=0.6, layout="axis", axis="x", up="y",
+                       bars=5, source_mode="bands", gap=0.18, segments=12, cap=True, track=0.05,
+                       idle_level=0.35, reactivity=1.3, punch=2.5),
+                _layer("bleep", "candy", blend="add", shape="cell", axes="xy", pings=2, grid=8,
+                       decay=0.25, echo=2, echo_decay=0.5, intensity=1.0, idle_bpm=100.0, base=0.03, seed=7,
+                       keyframes={"grid": _kf((0, 6), (12, 10), (24, 6), easing="step")}),
+                _layer("bar", "party", blend="screen", opacity=0.7, shape="slab", axis="x", motion="glide",
+                       step=0.19, pingpong=True, size=0.1, size_from_level=0.6, flash=1.0, hold=0.25,
+                       idle_bpm=100.0, base=0.0),
+            ],
+        },
+        {
+            "id": "preset-sunrise-grade", "name": "Sunrise Grade",
+            "description": "A sunset gradient colour-graded in real time: the filter layer rotates hue, "
+                           "breathes saturation and contrast and tints the whole picture. 60 s loop.",
+            "coordinate_mode": "group", "loop_duration": 60.0,
+            "layers": [
+                _layer("gradient", "sunset", axis="y", reverse=False, center=[0.5, 0.5, 0.5]),
+                _layer("filter", "aurora", blend="overlay", opacity=0.55, source="palette", axis="diag",
+                       palette_span=1.2, palette_offset=0.0, palette_cycle_seconds=45.0, hue_shift=0.0,
+                       hue_speed=6.0, saturation=1.2, brightness=1.0, contrast=1.15, gamma=1.0,
+                       tint_amount=0.0, invert=False, posterize=0,
+                       keyframes={"saturation": _kf((0, 0.7), (30, 1.6), (60, 0.7)),
+                                  "tint_amount": _kf((0, 0.0), (30, 0.5), (60, 0.0))}),
+                _layer("sparkle", "warm_white", blend="add", opacity=0.3, density=30.0, density_ratio=0.15,
+                       rate=0.4, sharpness=3.0, base=0.0, amplitude=0.8, palette_span=0.0,
+                       palette_offset=0.0, seed=2),
+            ],
+        },
+    ]
 
 
 def _audio_kinetic_presets() -> list[dict[str, Any]]:

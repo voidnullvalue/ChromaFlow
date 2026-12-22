@@ -4,6 +4,7 @@ import { FAMILIES, effectFamily, effectGradient, gradientCss, generatorFamily, i
 import { icon } from "../icons";
 import { MOD_KEY } from "../palette";
 import { errorMessage, store } from "../store";
+import { openPaletteManager } from "./palettes";
 import {
   badge,
   btn,
@@ -56,8 +57,19 @@ const DEFAULT_TRANSFORM = {
   rotate_axis: "z", rotate: 0, spin: 0, flip_x: false, flip_y: false, flip_z: false, radial: "none", mirror: "none",
 };
 
+/** Stops a layer renders with: its own, its referenced (built-in/custom) palette, or the generator default. */
+function layerPaletteStops(layer: any, gen: any): any[] | null {
+  if (layer.palette) return layer.palette;
+  if (layer.palette_ref) {
+    const stops = paletteStops(layer.palette_ref);
+    if (stops.length) return stops;
+  }
+  return gen?.palette_default ? paletteStops(gen.palette_default) : null;
+}
+
 function inferPaletteName(layer: any, gen: any): string {
   const def = gen?.palette_default || "white";
+  if (layer.palette_ref) return layer.palette_ref;
   if (!layer.palette) return def;
   for (const p of store.catalog?.palettes || []) {
     if (JSON.stringify(p.stops) === JSON.stringify(layer.palette)) return p.id;
@@ -590,18 +602,34 @@ export function renderEffects(root: HTMLElement): () => void {
 
   function renderPaletteControl(layer: any, gen: any): HTMLElement | null {
     if (!gen?.palette_default) return null;
-    const currentStops = layer.palette || paletteStops(gen.palette_default);
+    const currentStops = layerPaletteStops(layer, gen) || paletteStops(gen.palette_default);
     const name = inferPaletteName(layer, gen);
-    const opts = (store.catalog?.palettes || []).map((p: any) => ({ value: p.id, label: p.name }));
+    const all: any[] = store.catalog?.palettes || [];
+    const opts = all.filter((p: any) => p.builtin !== false).map((p: any) => ({ value: p.id, label: p.name }));
+    for (const p of all.filter((x: any) => x.builtin === false)) opts.push({ value: p.id, label: `★ ${p.name}` });
     opts.push({ value: "__custom", label: "Custom palette…" });
     const sel = selectEl(opts, name, (v) => {
-      if (v === "__custom") layer.palette = clone(currentStops);
-      else layer.palette = paletteStops(v);
+      const picked = all.find((p: any) => p.id === v);
+      if (v === "__custom") {
+        layer.palette = clone(currentStops);
+        delete layer.palette_ref;
+      } else if (picked && picked.builtin === false) {
+        // stored custom palettes are linked by reference, so editing the palette updates every effect using it
+        layer.palette_ref = v;
+        delete layer.palette;
+      } else {
+        layer.palette = paletteStops(v);
+        delete layer.palette_ref;
+      }
       markDirty();
       buildEditor();
     });
     const grad = h("div", { class: "palette-bar", style: { background: gradientCss(currentStops) } });
-    const wrap = h("div", { class: "palette-control" }, labeled("Palette", sel), grad);
+    const manage = btn("Manage palettes…", {
+      icon: "sliders", small: true, variant: "ghost",
+      onClick: () => void openPaletteManager(() => buildEditor()),
+    });
+    const wrap = h("div", { class: "palette-control" }, labeled("Palette", sel), grad, manage);
     if (name === "__custom" || (!layer.palette && name === "__custom")) {
       const stopsBox = h("div", { class: "stops-editor" });
       const stops = layer.palette || currentStops;
@@ -749,7 +777,7 @@ export function renderEffects(root: HTMLElement): () => void {
     const total = draft.layers.length;
     const collapsed = collapsedLayers.has(layer);
     const family = generatorFamily(layer.type);
-    const palStops = layer.palette || (gen?.palette_default ? paletteStops(gen.palette_default) : null);
+    const palStops = layerPaletteStops(layer, gen);
 
     const toggleCollapse = () => {
       const now = !collapsedLayers.has(layer);
