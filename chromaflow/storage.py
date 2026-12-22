@@ -9,10 +9,12 @@ from __future__ import annotations
 
 import copy
 import json
+import logging
 import os
 import sqlite3
 import threading
 import time
+from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -24,8 +26,11 @@ from .models import (
     PROFILES,
     EngineSettings,
     ValidationError,
+    describe_error,
     validate_model,
 )
+
+_LOGGER = logging.getLogger("chromaflow.storage")
 
 SCHEMA_VERSION = 1
 
@@ -58,13 +63,17 @@ class Store:
         self.db_path = Path(db_path)
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.RLock()
-        self._conn = sqlite3.connect(str(self.db_path), check_same_thread=False)
-        self._conn.row_factory = sqlite3.Row
+        self._conn = self._connect()
+        self._closed = False
         self._data = _default_data()
         self._settings: dict[str, Any] = EngineSettings().model_dump()
         self._revision = 0
-        self._migrate()
-        self._load()
+        try:
+            self._migrate()
+            self._load()
+        except BaseException:
+            self._conn.close()  # e.g. not a database: do not leak the handle
+            raise
         if seed_presets and not self._data["effects"]:
             for preset in fx.preset_effects():
                 self._data["effects"][preset["id"]] = validate_model("effects", preset)
@@ -72,6 +81,11 @@ class Store:
         self._revision = 1
 
     # ------------------------------------------------------------------ setup
+
+    def _connect(self) -> sqlite3.Connection:
+        conn = sqlite3.connect(str(self.db_path), check_same_thread=False)
+        conn.row_factory = sqlite3.Row
+        return conn
 
     def _migrate(self) -> None:
         cur = self._conn.cursor()
@@ -94,21 +108,68 @@ class Store:
     def _load(self) -> None:
         self._data = _default_data()
         for row in self._conn.execute("SELECT kind, id, json FROM entities"):
-            if row["kind"] in self._data:
-                self._data[row["kind"]][row["id"]] = json.loads(row["json"])
-        row = self._conn.execute("SELECT value FROM meta WHERE key='settings'").fetchone()
-        if row:
+            kind, eid = row["kind"], row["id"]
+            if kind not in self._data:
+                continue
             try:
-                self._settings = EngineSettings.model_validate(json.loads(row["value"])).model_dump()
-            except Exception:  # noqa: BLE001 - corrupt settings fall back to safe defaults
-                self._settings = EngineSettings().model_dump()
+                doc = json.loads(row["json"])
+            except ValueError:
+                _LOGGER.error("skipping unreadable %s/%s in %s", kind, eid, self.db_path.name)
+                continue
+            try:
+                # Documents written by older versions gain the defaults of fields added since.
+                doc = validate_model(kind, doc)
+            except ValidationError as exc:
+                _LOGGER.warning("stored %s/%s does not validate, keeping it unchanged: %s", kind, eid, exc)
+            self._data[kind][eid] = doc
+        row = self._conn.execute("SELECT value FROM meta WHERE key='settings'").fetchone()
+        self._settings = self._load_settings(row["value"]) if row else EngineSettings().model_dump()
+        if self._settings.get("autoplay_scene_id") not in (None, *self._data["scenes"]):
+            _LOGGER.warning("autoplay scene no longer exists; autoplay disabled")
+            self._settings["autoplay_scene_id"] = None
+
+    @staticmethod
+    def _load_settings(raw: str) -> dict[str, Any]:
+        """Parse stored settings; one invalid section falls back to its default, not all of them."""
+        try:
+            stored = json.loads(raw)
+        except ValueError:
+            stored = None
+        if not isinstance(stored, dict):
+            _LOGGER.error("stored settings are unreadable; using defaults")
+            return EngineSettings().model_dump()
+        try:
+            return EngineSettings.model_validate(stored).model_dump()
+        except ValueError as exc:
+            _LOGGER.warning("stored settings are partly invalid: %s", describe_error(exc))
+        good: dict[str, Any] = {}
+        for key, value in stored.items():
+            try:
+                EngineSettings.model_validate({key: value})
+            except ValueError:
+                continue
+            good[key] = value
+        return EngineSettings.model_validate(good).model_dump()
 
     @property
     def revision(self) -> int:
         return self._revision
 
+    @property
+    def lock(self) -> threading.RLock:
+        """Hold this for a read-modify-write that must not interleave with other writers."""
+        return self._lock
+
+    def reopen(self) -> None:
+        """Reconnect after close() (an app object may be started again). No-op while open."""
+        with self._lock:
+            if self._closed:
+                self._conn = self._connect()
+                self._closed = False
+
     def close(self) -> None:
         with self._lock:
+            self._closed = True
             try:
                 self._conn.close()
             except Exception:  # noqa: BLE001
@@ -295,14 +356,13 @@ class Store:
             self._revision += 1
 
     def set_settings(self, payload: dict[str, Any]) -> dict[str, Any]:
-        merged = dict(self._settings)
-        merged.update(payload)
-        try:
-            model = EngineSettings.model_validate(merged)
-        except Exception as exc:  # pydantic
-            raise ValidationError(f"settings: {exc}") from exc
-        data = model.model_dump()
-        with self._lock:
+        with self._lock:  # merge under the lock: concurrent partial updates must not undo each other
+            merged = dict(self._settings)
+            merged.update(payload)
+            try:
+                data = EngineSettings.model_validate(merged).model_dump()
+            except ValueError as exc:  # pydantic
+                raise ValidationError(f"settings: {describe_error(exc)}") from exc
             if data.get("autoplay_scene_id") and data["autoplay_scene_id"] not in self._data["scenes"]:
                 raise ValidationError("autoplay_scene_id does not reference an existing scene")
             old = self._settings
@@ -507,8 +567,13 @@ class Store:
                 "settings": settings,
             }
 
-    def import_config(self, payload: dict[str, Any], *, dry_run: bool = True) -> dict[str, Any]:
-        """Validate an export/import payload. Applies only when dry_run is False."""
+    def import_config(self, payload: dict[str, Any], *, dry_run: bool = True,
+                      before_apply: Callable[[], Any] | None = None) -> dict[str, Any]:
+        """Validate an export/import payload. Applies only when dry_run is False.
+
+        ``before_apply`` runs once the payload is known to be good (and without the store lock), so
+        a rejected import never interrupts playback.
+        """
         if not isinstance(payload, dict) or payload.get("format") != "chromaflow-export":
             raise ValidationError("not a ChromaFlow export (format must be 'chromaflow-export')")
         if payload.get("version") != 1:
@@ -532,8 +597,6 @@ class Store:
                 if d["id"] != key:
                     raise ValidationError(f"export {kind}/{key} id mismatch ({d['id']})")
                 data[kind][key] = validate_model(kind, d)
-        for _ in ("fixtures", "placements", "groups", "scenes", "playlists", "schedules"):
-            pass
         self.validate_graph(data)
         settings_in = payload.get("settings")
         settings: dict[str, Any] | None = None
@@ -555,10 +618,18 @@ class Store:
             try:
                 settings = EngineSettings.model_validate(merged).model_dump()
             except Exception as exc:
-                raise ValidationError(f"export settings: {exc}") from exc
+                raise ValidationError(f"export settings: {describe_error(exc)}") from exc
             auto = settings.get("autoplay_scene_id")
             if auto and auto not in data["scenes"]:
-                raise ValidationError(f"export settings autoplay_scene_id {auto!r} references a missing scene")
+                if "autoplay_scene_id" in settings_in:
+                    raise ValidationError(f"export settings autoplay_scene_id {auto!r} references a missing scene")
+                settings["autoplay_scene_id"] = None
+        elif self._settings.get("autoplay_scene_id") not in (None, *data["scenes"]):
+            # Entities-only import: the current autoplay scene is about to disappear. Leaving the
+            # dangling reference would make every later edit fail graph validation.
+            settings = {**self._settings, "autoplay_scene_id": None}
+            warnings.append("autoplay was disabled: its scene is not part of the import")
+        if settings is not None:
             if not settings.get("timezone"):
                 settings["timezone"] = "UTC"
         report = {
@@ -569,6 +640,8 @@ class Store:
         }
         if dry_run:
             return report
+        if before_apply is not None:
+            before_apply()
         with self._lock:
             old_data = self._data
             old_settings = self._settings
@@ -602,7 +675,11 @@ class Store:
 
     def backup(self) -> str:
         with self._lock:
-            name = f"chromaflow-backup-{datetime.now().strftime('%Y%m%d-%H%M%S')}.db"
+            stem = f"chromaflow-backup-{datetime.now().strftime('%Y%m%d-%H%M%S')}"
+            name, n = f"{stem}.db", 1
+            while (self.backup_dir() / name).exists():  # never overwrite one from the same second
+                n += 1
+                name = f"{stem}-{n:02d}.db"
             dest = self.backup_dir() / name
             target = sqlite3.connect(str(dest))
             try:
@@ -618,19 +695,25 @@ class Store:
             out.append({"name": p.name, "size": st.st_size, "modified": st.st_mtime})
         return out
 
-    def restore(self, name: str) -> dict[str, Any]:
+    def restore(self, name: str, *, before_apply: Callable[[], Any] | None = None) -> dict[str, Any]:
+        """Replace everything with a backup; ``before_apply`` runs only once it is known to be good."""
         if "/" in name or "\\" in name or not name.startswith("chromaflow-backup-") or not name.endswith(".db"):
             raise ValidationError("invalid backup name")
         path = self.backup_dir() / name
         if not path.is_file():
             raise NotFound(f"backup {name} not found")
-        tmp = Store(path, seed_presets=False)
+        try:
+            tmp = Store(path, seed_presets=False)
+        except sqlite3.DatabaseError as exc:
+            raise ValidationError(f"backup {name} is not a readable database") from exc
         try:
             tmp.validate_graph()
             new_data = tmp.snapshot()
             new_settings = tmp.get_settings()
         finally:
             tmp.close()
+        if before_apply is not None:
+            before_apply()
         with self._lock:
             old_data, old_settings = self._data, self._settings
             self._data, self._settings = new_data, new_settings

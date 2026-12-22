@@ -42,6 +42,8 @@ from .effects import (
     direction_vector,
     fbm,
     sample_palette,
+    sample_palette_cyclic,
+    splat,
     value_noise,
 )
 
@@ -55,8 +57,8 @@ def _pal(ctx: Ctx, pos: np.ndarray | float) -> np.ndarray:
 
 
 def _palw(ctx: Ctx, pos: np.ndarray | float) -> np.ndarray:
-    """Palette lookup that wraps (for cyclic palettes)."""
-    return sample_palette(ctx.palette, np.asarray(pos, dtype=float) % 1.0)
+    """Palette lookup that wraps seamlessly."""
+    return sample_palette_cyclic(ctx.palette, pos)
 
 
 def _tri(x: np.ndarray | float) -> np.ndarray:
@@ -182,7 +184,9 @@ def _g_bounce(ctx: Ctx) -> np.ndarray:
     dt = p["trail"] / max(steps, 1)
     ai = _AXIS_INDEX[p["axis"]][0]
     sigma = p["size"]
-    out = np.zeros((n, 3))
+    weights = p["trail_decay"] ** np.arange(steps + 1)
+    times = ctx.t - np.arange(steps + 1) * dt
+    centers, amps = [], []
     for i in range(balls):
         start = np.array([_hash01(seed, i, 1), _hash01(seed, i, 2), _hash01(seed, i, 3)])
         direction = np.array([_hash01(seed, i, 4), _hash01(seed, i, 5), _hash01(seed, i, 6)]) * 2.0 - 1.0
@@ -191,16 +195,10 @@ def _g_bounce(ctx: Ctx) -> np.ndarray:
         norm = float(np.linalg.norm(direction))
         direction = direction / norm if norm > 1e-6 else np.array([0.0, 1.0, 0.0])
         vel = direction * p["speed"] * (0.6 + 0.8 * _hash01(seed, i, 8))
-        col = _pal(ctx, np.array([(i + 0.5) / balls]))[0]
-        glow = np.zeros(n)
-        for k in range(steps + 1):
-            pos = _tri(start + vel * (ctx.t - k * dt))
-            if p["mode"] == "line":
-                d2 = np.square(ctx.coords[:, ai] - pos[ai])
-            else:
-                d2 = np.sum(np.square(ctx.coords - pos), axis=1)
-            glow += np.exp(-d2 / (2.0 * sigma * sigma)) * (p["trail_decay"] ** k)
-        out += _scaled(np.tile(col, (n, 1)), glow)
+        centers.append(_tri(start + vel * times[:, None]))
+        amps.append(weights[:, None] * _pal(ctx, np.array([(i + 0.5) / balls])))
+    axes = [ai] if p["mode"] == "line" else [0, 1, 2]
+    out = splat(ctx.coords[:, axes], np.concatenate(centers)[:, axes], sigma, np.concatenate(amps))
     base = _scaled(_pal(ctx, np.full(n, 0.0)), np.full(n, p["base"]))
     return np.clip(out + base, 0.0, 1.0)
 
@@ -239,8 +237,8 @@ def _g_crawler(ctx: Ctx) -> np.ndarray:
         if p["lane_width"] < 2.0:
             la, lb = _hash01(seed, k, 2), _hash01(seed, k, 3)
             w = np.exp(-(np.square(a - la) + np.square(b2 - lb)) / (2.0 * p["lane_width"] ** 2))
-        col = _pal(ctx, np.full(n, (k + 0.5) / heads))
-        out += _scaled(col, np.clip((0.85 * tail + tip) * w, 0.0, 1.0))
+        col = _pal(ctx, (k + 0.5) / heads)
+        out += np.clip((0.85 * tail + tip) * w, 0.0, 1.0)[:, None] * col
     base = _scaled(_pal(ctx, q), np.full(n, p["base"]))
     return np.clip(out + base, 0.0, 1.0)
 
@@ -301,25 +299,23 @@ def _g_fade(ctx: Ctx) -> np.ndarray:
     steps = int(p["trail_steps"])
     dt = p["trail"] / max(steps, 1)
     orbiters = int(p["orbiters"])
-    out = np.zeros((n, 3))
     sigma = p["size"]
     r = p["orbit"]
+    weights = p["decay"] ** np.arange(steps + 1)
+    tk = ctx.t - np.arange(steps + 1) * dt
+    cycle = max(p["fade_seconds"], 1e-3)
+    centers, amps = [], []
     for i in range(orbiters):
         fx_, fy_, fz_ = (p["speed"] * (0.6 + 0.8 * _hash01(seed, i, m)) for m in (1, 2, 3))
         ph = [_hash01(seed, i, m) for m in (4, 5, 6)]
-        glow = np.zeros(n)
-        for k in range(steps + 1):
-            tk = ctx.t - k * dt
-            pos = 0.5 + r * np.array([
-                math.sin(_TWO_PI * (fx_ * tk + ph[0])),
-                math.sin(_TWO_PI * (fy_ * tk * 1.31 + ph[1])),
-                math.sin(_TWO_PI * (fz_ * tk * 0.77 + ph[2])),
-            ])
-            w = np.exp(-np.sum(np.square(ctx.coords - pos), axis=1) / (2.0 * sigma * sigma)) * (p["decay"] ** k)
-            glow += w
-        cycle = max(p["fade_seconds"], 1e-3)
-        cpos = (i / orbiters + ctx.t / cycle + p["palette_offset"]) % 1.0
-        out += _scaled(_palw(ctx, np.full(n, cpos)), glow)
+        centers.append(0.5 + r * np.stack([
+            np.sin(_TWO_PI * (fx_ * tk + ph[0])),
+            np.sin(_TWO_PI * (fy_ * tk * 1.31 + ph[1])),
+            np.sin(_TWO_PI * (fz_ * tk * 0.77 + ph[2])),
+        ], axis=1))
+        color = _palw(ctx, np.array([i / orbiters + ctx.t / cycle + p["palette_offset"]]))
+        amps.append(weights[:, None] * color)
+    out = splat(ctx.coords, np.concatenate(centers), sigma, np.concatenate(amps))
     base = _scaled(_palw(ctx, np.full(n, (ctx.t / max(p["fade_seconds"], 1e-3)) % 1.0)),
                    np.full(n, p["base"]))
     return np.clip(out + base, 0.0, 1.0)

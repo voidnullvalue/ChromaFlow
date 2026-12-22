@@ -38,6 +38,7 @@ from .effects import (
     _scaled,
     _smooth01,
     sample_palette,
+    splat,
 )
 
 _SOURCE_OPTIONS = [
@@ -70,6 +71,19 @@ def _source(a: AudioSnapshot, name: str) -> float:
     if name == "right":
         return a.right
     return a.band(name)
+
+
+def _drive(a: AudioSnapshot, p: dict, name: str) -> float:
+    """Source level with its dynamics expanded by ``punch``.
+
+    Levels are dB-scaled, so ordinary music hovers in the top third of 0..1; used directly, meters
+    and washes sit near full scale and barely move. 1 is neutral, 2-4 suits most music.
+    """
+    return float(np.clip(_source(a, name), 0.0, 1.0)) ** p["punch"]
+
+
+def _punch_param() -> dict:
+    return P_number("punch", "Punch (dynamics)", 1.0, 0.5, 5.0, 0.1)
 
 
 def _origin(p: dict) -> np.ndarray:
@@ -107,7 +121,7 @@ def _g_audio_energy(ctx: Ctx) -> np.ndarray:
     p, a = ctx.p, ctx.audio
     if (z := _empty(ctx)) is not None:
         return z
-    e = _source(a, p["source"]) + p["beat_boost"] * a.beat_envelope(0.18)
+    e = _drive(a, p, p["source"]) + p["beat_boost"] * a.beat_envelope(0.18)
     drive = float(np.clip(e * p["reactivity"], 0.0, 1.5))
     dn = _dist(ctx.coords, _origin(p)) / max(p["radius"], 1e-3)
     fall = (1.0 - _smooth01(dn)) ** (0.4 + 2.2 * (1.0 - p["softness"]))
@@ -228,7 +242,7 @@ def _g_vu_meter(ctx: Ctx) -> np.ndarray:
     else:
         pos_cmp = pos
         gap = np.ones(len(pos))
-    level = float(np.clip(_source(a, p["source"]) * p["reactivity"], 0.0, 1.0))
+    level = float(np.clip(_drive(a, p, p["source"]) * p["reactivity"], 0.0, 1.0))
     soft = max(p["softness"], 1e-3)
     fill = _smooth01((level * (1.0 + soft) - pos_cmp) / soft)  # level 1.0 lights the very top
     col = _pal(ctx, pos_cmp)
@@ -236,7 +250,7 @@ def _g_vu_meter(ctx: Ctx) -> np.ndarray:
     b = np.maximum(fill * gap, track * (0.5 + 0.5 * gap))
     out = _scaled(col, np.clip(b, 0.0, 1.0))
     if p["peak_marker"]:
-        peak = float(np.clip(a.peak * p["reactivity"], 0.0, 1.0))
+        peak = float(np.clip(_drive(a, p, "peak") * p["reactivity"], 0.0, 1.0))
         marker = _gauss(pos - peak, 0.025) * (1.0 if peak > 0.02 else 0.0)
         out = out + _scaled(_pal(ctx, np.ones(len(pos))), marker * 0.9)
     return np.clip(out, 0.0, 1.0)
@@ -284,11 +298,12 @@ def _g_bass_ripple(ctx: Ctx) -> np.ndarray:
             if amp < 1e-3:
                 continue
             out += amp * _gauss(d - p["speed"] * age, p["width"] * (1.0 + 0.6 * age))
-    core = _gauss(d, 0.12 + 0.25 * p["radius"] * a.band("bass")) * a.band("bass") * p["bass_gain"]
+    bass = _drive(a, p, "bass")
+    core = _gauss(d, 0.12 + 0.25 * p["radius"] * bass) * bass * p["bass_gain"]
     idle = p["idle_ripple"] * 0.35 * (0.5 + 0.5 * np.cos(_TWO_PI * (d / 0.45 - 0.12 * ctx.t))) ** 4
     b = np.clip(p["base"] * (1.0 - 0.5 * dn) + out + core + idle, 0.0, 1.0)
     pos = p["palette_offset"] + p["palette_span"] * (0.25 * dn + 0.5 * np.clip(out, 0.0, 1.0)
-                                                   + 0.25 * a.band("bass"))
+                                                   + 0.25 * bass)
     return _scaled(_pal(ctx, pos), b)
 
 
@@ -298,12 +313,12 @@ def _g_stereo_field(ctx: Ctx) -> np.ndarray:
         return z
     x = _coord(ctx.coords, p["axis"], p["reverse"])  # 0 = left speaker side, 1 = right
     w = max(p["spread"], 0.05)
-    left = np.clip(a.left * p["reactivity"], 0.0, 1.0)
-    right = np.clip(a.right * p["reactivity"], 0.0, 1.0)
+    left = np.clip(_drive(a, p, "left") * p["reactivity"], 0.0, 1.0)
+    right = np.clip(_drive(a, p, "right") * p["reactivity"], 0.0, 1.0)
     glow_l = left * np.exp(-np.square(x / w))
     glow_r = right * np.exp(-np.square((1.0 - x) / w))
     spot_x = 0.5 + 0.5 * a.balance
-    energy = np.clip(a.level * p["reactivity"], 0.0, 1.0)
+    energy = np.clip(_drive(a, p, "level") * p["reactivity"], 0.0, 1.0)
     spot = p["marker"] * energy * _gauss(x - spot_x, 0.08 + 0.1 * w)
     idle = p["base"] * (0.5 + 0.5 * np.cos(_TWO_PI * 0.5 * (x - 0.5)))
     base_col = _pal(ctx, x * p["palette_span"] + p["palette_offset"])
@@ -329,20 +344,16 @@ def _g_onset_sparks(ctx: Ctx) -> np.ndarray:
                 continue
             fade = math.exp(-age / (0.45 * p["life"])) * (a.beat_strength if j == 0 else 0.6 * a.beat_strength)
             sigma = p["size"] * (1.0 + 0.8 * age)
-            for k in range(int(p["sparks"])):
-                key = bc * 131 + k
-                z = 2.0 * _hash01(seed, key, 1) - 1.0
-                phi = _TWO_PI * _hash01(seed, key, 2)
-                r = math.sqrt(max(0.0, 1.0 - z * z))
-                direction = np.array([r * math.cos(phi), z, r * math.sin(phi)])
-                speed = p["speed"] * (0.4 + 0.9 * _hash01(seed, key, 3))
-                jitter = (np.array([_hash01(seed, key, 4), _hash01(seed, key, 5), _hash01(seed, key, 6)])
-                          - 0.5) * p["scatter"]
-                pos = o + jitter + direction * speed * age + np.array([0.0, -p["gravity"], 0.0]) * age * age
-                d2 = np.sum(np.square(ctx.coords - pos), axis=1)
-                spark = np.exp(-d2 / (2.0 * sigma * sigma)) * fade
-                col = _pal(ctx, np.full(n, (_hash01(seed, key, 7) * 0.7 + p["palette_offset"]) % 1.0))
-                out += _scaled(col, spark)
+            sparks = int(p["sparks"])
+            h = np.array([[_hash01(seed, bc * 131 + k, m) for m in range(1, 8)] for k in range(sparks)])
+            z = 2.0 * h[:, 0] - 1.0
+            phi = _TWO_PI * h[:, 1]
+            r = np.sqrt(np.maximum(0.0, 1.0 - z * z))
+            direction = np.stack([r * np.cos(phi), z, r * np.sin(phi)], axis=1)
+            speed = p["speed"] * (0.4 + 0.9 * h[:, 2])
+            pos = o + (h[:, 3:6] - 0.5) * p["scatter"] + direction * (speed * age)[:, None]
+            pos[:, 1] -= p["gravity"] * age * age
+            out += splat(ctx.coords, pos, sigma, fade * _pal(ctx, (h[:, 6] * 0.7 + p["palette_offset"]) % 1.0))
     flash = p["flash"] * a.beat_envelope(0.07)
     if flash > 1e-4:
         out += _scaled(_pal(ctx, np.full(n, 0.6)), np.full(n, flash))
@@ -415,6 +426,7 @@ _register(Generator(
         P_number("radius", "Falloff radius", 1.0, 0.1, 3.0, 0.05, "norm"),
         P_number("softness", "Falloff softness", 0.6, 0.0, 1.0, 0.01),
         P_number("beat_boost", "Beat boost", 0.35, 0.0, 1.0, 0.01),
+        _punch_param(),
         *_common_audio_params(0.14, 1.4),
         *_palette_params(1.0),
     ],
@@ -499,6 +511,7 @@ _register(Generator(
         P_number("softness", "Edge softness", 0.04, 0.005, 0.4, 0.005),
         P_bool("peak_marker", "Peak-hold marker", True),
         P_number("track", "Unlit track glow", 0.08, 0.0, 0.5, 0.01),
+        _punch_param(),
         P_number("reactivity", "Reactivity", 1.2, 0.1, 4.0, 0.05),
     ],
     _g_vu_meter, palette_default="vu",
@@ -521,7 +534,7 @@ _register(Generator(
         *_common_audio_params(0.1, 1.3),
         *_palette_params(1.0),
     ],
-    _g_audio_wave, palette_default="aurora",
+    _g_audio_wave, palette_default="aurora", rates=("drift",),
     keyframe_params=("radius", "speed", "cycles", "drift", "reactivity", "base"), audio=True,
 ))
 _register(Generator(
@@ -537,11 +550,12 @@ _register(Generator(
         P_number("ring_decay", "Older ring fade", 0.65, 0.1, 1.0, 0.01),
         P_number("life", "Ring life", 1.4, 0.3, 4.0, 0.05, "s"),
         P_number("bass_gain", "Bass core", 0.9, 0.0, 3.0, 0.05),
+        _punch_param(),
         P_number("idle_ripple", "Idle ripple", 0.5, 0.0, 1.0, 0.01),
         P_number("base", "Idle glow", 0.1, 0.0, 1.0, 0.01),
         *_palette_params(1.0),
     ],
-    _g_bass_ripple, palette_default="neon",
+    _g_bass_ripple, palette_default="neon", rates=(),
     keyframe_params=("radius", "speed", "width", "life", "bass_gain", "base"), audio=True,
 ))
 _register(Generator(
@@ -553,6 +567,7 @@ _register(Generator(
         P_bool("reverse", "Swap sides", False),
         P_number("spread", "Edge spread", 0.45, 0.05, 1.5, 0.01),
         P_number("marker", "Balance marker", 0.8, 0.0, 1.0, 0.01),
+        _punch_param(),
         *_common_audio_params(0.12, 1.3),
         *_palette_params(1.0),
     ],
@@ -576,7 +591,7 @@ _register(Generator(
         P_number("palette_offset", "Palette offset", 0.0, 0.0, 1.0, 0.01),
         P_int("seed", "Seed", 1, 0, 9999),
     ],
-    _g_onset_sparks, palette_default="party",
+    _g_onset_sparks, palette_default="party", rates=(),
     keyframe_params=("speed", "size", "life", "scatter", "flash", "base"), audio=True,
 ))
 _register(Generator(

@@ -79,7 +79,7 @@ One ChromaFlow output compositor owns each active physical endpoint. All active 
 
 States: configured/released, active, and observable error (with diagnostics); DDP/sACN are normally one-way UDP and successful transmission is not proof the physical device received or displayed the frame. Use management-protocol reachability when available and label it accurately.
 
-A released device receives no ongoing frames from ChromaFlow; explicitly configure whether stop means fade to black or release/return to native behavior, since actual receiver timeout behavior varies. Do not black out or take control of unrelated devices on import or service startup. Release all outputs on demand. Future optional input bridging may ingest LedFx output as a compositable layer.
+A released device receives no ongoing frames from ChromaFlow; explicitly configure whether stop means fade to black or release/return to native behavior, since actual receiver timeout behavior varies. Do not black out or take control of unrelated devices on import or service startup. Release all outputs on demand. The `release_mode` policy applies once whenever ChromaFlow stops driving a device it was driving: on stop, shutdown, a scene or live-effect switch that no longer uses it (after the transition), the end of test playback, and when the device is disabled, deleted or re-addressed (at its old address). For a disabled device that single release frame is the last thing sent. Future optional input bridging may ingest LedFx output as a compositable layer.
 
 ### Custom fixtures and non-color channels
 
@@ -144,7 +144,7 @@ Provide deterministic behavior for degenerate/zero-width axes and unplaced fixtu
 | Spatial | Directional wave, wipe, chase, radial pulse, rotation |
 | Modulation | Sine/breathing, triangle, noise, seeded random, phase offsets |
 | Procedural | Ocean/water, fire, cloud/plasma, lightning simulation |
-| Immersive scenes | Aurora curtains, fireworks, meteors, rain, vortex, galaxy nebula, matrix rain, laser fan, embers, kaleidoscope, DNA helix, confetti, ripple interference, silk/flame curtains, cyber tunnel |
+| Immersive scenes | Aurora curtains, fireworks, meteors, rain, vortex, galaxy nebula, matrix rain, laser fan, embers, kaleidoscope, DNA helix, confetti, ripple interference, silk/flame curtains, cyber tunnel, concentric shapes, smoke, soap film, lava lamp, searchlights |
 | Audio-reactive (spatial) | Audio energy wash, power bands, spectrum bars (axis or ring), 2D equalizer/waterfall, VU meter, audio wave, bass ripple, stereo field, onset sparks, pitch tracker |
 | Kinetic | Melt, twirl, scroll (gradient/bands/noise), wobble, bouncing packets, crawler, strobe, fade trails, pulse, glitch (strobe/pulse/glitch optionally beat-synced) |
 | Timing | Looping keyframes, easing, playback speed and phase |
@@ -163,6 +163,10 @@ Effect definitions should be portable, versioned JSON documents with validation,
 - Keyframe timeline supports duration and interpolation, with logical looping and smooth wraparound.
 
 Generators receive a context `(coords, t, params, palette, audio)`. `audio` is an immutable snapshot (section 5.1); with no audio it is deterministic silence, so every effect remains a pure function of its inputs and previews stay reproducible.
+
+Each layer may carry a `transform` that remaps coordinates before the generator samples them, in this order, about the centre of the volume: `rotate`/`spin` around `rotate_axis`, `flip_x/y/z`, `radial` (X becomes distance from an axis, Y the angle, Z the position along it), `mirror`. It costs almost nothing and applies to every generator.
+
+Keyframe semantics: a keyframe takes effect exactly at its time and the track wraps cyclically at `loop_duration`. Rate parameters (`speed`, `rate`, `rotation`, ...) and periods are *integrated* over time, so animating a speed changes how fast the pattern moves without making it jump. Animating a purely spatial scale (`bands`, `scale`, `count`) of a moving pattern is not compensated. Parameter overrides replace keyframes. Time-cycled palettes that do not end on their first colour blend back over the last 10 % of the cycle.
 
 Example: Deep Ocean uses a 120-second palette cycle, a downward 20-second spatial wave and a 15-second slow breathing layer. It can target selected water lights, ambient fixtures, or the whole room without rewriting the definition.
 
@@ -197,7 +201,7 @@ Scene editing assigns effects and parameters independently to each group. Suppor
 
 When groups overlap, the compositor must apply a deterministic documented priority/order and blend policy at the pixel/attribute level; do not use last UDP packet as conflict resolution. The GUI should expose overlaps. Defaults should be predictable (explicit z-order/priority, replace) and allow compositing only for compatible attributes.
 
-MQTT topics and REST endpoints expose discovery/status, scene start/stop/pause, effect parameters, brightness and release. Define an explicit, versioned API contract, use configurable topic prefix, and publish state; prevent command/state feedback loops. Scheduling should respect configured local timezone and document missed-run/restart behavior. Persist configuration; automatic playback after restart is opt-in.
+MQTT topics and REST endpoints expose discovery/status, scene start/stop/pause, effect parameters, brightness and release. Define an explicit, versioned API contract, use configurable topic prefix, and publish state; prevent command/state feedback loops. Scheduling should respect configured local timezone and document missed-run/restart behavior. Times skipped when clocks go forward run in the first minute after the gap; times repeated when they go back run once; runs missed while the service is down are not replayed. Persist configuration; automatic playback after restart is opt-in.
 
 ## 7. GUI information architecture
 

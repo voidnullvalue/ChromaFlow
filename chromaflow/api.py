@@ -8,12 +8,14 @@ import ipaddress
 import json
 import logging
 import os
+from collections.abc import Callable
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any, Literal
 
 import numpy as np
 from fastapi import FastAPI, Query, Request, WebSocket, WebSocketDisconnect
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field
@@ -34,6 +36,7 @@ _LOGGER = logging.getLogger("chromaflow.api")
 
 LOCAL_HOSTS = {"127.0.0.1", "::1", "localhost", "testclient"}
 KINDS = tuple(ENTITY_MODELS.keys())
+WS_SEND_TIMEOUT_S = 10.0  # a client that cannot take one message in this time is dropped
 
 
 # --------------------------------------------------------------------------- request schemas
@@ -81,14 +84,14 @@ class PreviewSceneReq(BaseModel):
     model_config = ConfigDict(extra="forbid")
     scene_id: str | None = None
     scene: dict[str, Any] | None = None
-    t: float | None = None
+    t: float | None = Field(default=None, ge=-1e9, le=1e9)  # bounds also reject NaN/Infinity
 
 
 class PreviewEffectReq(BaseModel):
     model_config = ConfigDict(extra="forbid")
     effect: dict[str, Any]
     group_ids: list[str] | None = None
-    t: float | None = None
+    t: float | None = Field(default=None, ge=-1e9, le=1e9)  # bounds also reject NaN/Infinity
 
 
 class SpaceOutputsReq(BaseModel):
@@ -320,6 +323,7 @@ def create_app(*, db_path: str | os.PathLike[str] | None = None,
                start_loop: bool = True, start_mqtt: bool = True,
                frontend_dir: str | os.PathLike[str] | None = None,
                trust_lan: bool = False) -> FastAPI:
+    owns_store = store is None
     if store is None:
         if db_path is None:
             base = Path(data_dir or os.environ.get("CHROMAFLOW_DATA_DIR") or (Path.home() / ".local" / "share" / "chromaflow"))
@@ -333,43 +337,50 @@ def create_app(*, db_path: str | os.PathLike[str] | None = None,
     @asynccontextmanager
     async def lifespan(app: FastAPI):
         task: asyncio.Task | None = None
-        try:
-            engine.audio.apply_settings(store.get_settings().get("audio"))
-        except Exception as exc:  # noqa: BLE001 - audio is optional; never block startup
-            _LOGGER.warning("audio startup failed: %s", exc)
-        if start_loop:
-            engine.start_loop()
+        stopping = asyncio.Event()
 
         async def _bridge_ticker() -> None:
-            while True:
+            # Starting/stopping an MQTT client can block for seconds (joining a thread that is stuck
+            # connecting), so it runs in a worker thread and never stalls the render loop. The task
+            # is asked to finish instead of being cancelled: cancelling would abandon that thread.
+            loop = asyncio.get_running_loop()
+
+            def step() -> None:
+                mqtt_bridge.sync(loop)
+                mqtt_bridge.publish_state()
+
+            while not stopping.is_set():
                 try:
-                    mqtt_bridge.sync(asyncio.get_running_loop())
-                    mqtt_bridge.publish_state()
+                    await asyncio.to_thread(step)
                 except Exception as exc:  # noqa: BLE001
                     mqtt_bridge.last_error = str(exc)
-                await asyncio.sleep(0.25)
+                try:
+                    await asyncio.wait_for(stopping.wait(), 0.25)
+                except TimeoutError:
+                    pass
 
-        if start_mqtt:
-            task = asyncio.create_task(_bridge_ticker(), name="chromaflow-mqtt")
+        # Everything after this point is torn down again even when startup itself fails.
         try:
+            if owns_store:
+                store.reopen()
+            try:
+                engine.audio.apply_settings(store.get_settings().get("audio"))
+            except Exception as exc:  # noqa: BLE001 - audio is optional; never block startup
+                _LOGGER.warning("audio startup failed: %s", exc)
+            if start_loop:
+                engine.start_loop()
+            if start_mqtt:
+                task = asyncio.create_task(_bridge_ticker(), name="chromaflow-mqtt")
             yield
         finally:
+            # Remote commands first, then outputs/audio/sockets, then the database.
+            stopping.set()
             if task is not None:
-                task.cancel()
-                try:
-                    await task
-                except (asyncio.CancelledError, Exception):  # noqa: BLE001
-                    pass
-            mqtt_bridge.close()
-            try:
-                engine.audio.close()
-            except Exception:  # noqa: BLE001
-                pass
-            if start_loop:
-                await engine.stop_loop()
-            else:
-                with engine.lock:
-                    engine._stop_locked(engine.clock())
+                await asyncio.gather(task, return_exceptions=True)
+            await asyncio.to_thread(mqtt_bridge.close)
+            await engine.stop_loop()
+            if owns_store:
+                store.close()
 
     app = FastAPI(title="ChromaFlow", version=__version__, lifespan=lifespan)
     app.state.store = store
@@ -402,6 +413,17 @@ def create_app(*, db_path: str | os.PathLike[str] | None = None,
     @app.exception_handler(GeometryError)
     async def _on_geometry_error(request: Request, exc: GeometryError):
         return JSONResponse(status_code=400, content={"detail": str(exc)})
+
+    @app.exception_handler(RequestValidationError)
+    async def _on_request_validation(request: Request, exc: RequestValidationError):
+        # Without the rejected input: it may be a credential, or NaN (which cannot be serialised).
+        detail = [{"loc": list(e["loc"]), "msg": e["msg"], "type": e["type"]} for e in exc.errors()]
+        return JSONResponse(status_code=422, content={"detail": detail})
+
+    @app.exception_handler(Exception)
+    async def _on_unexpected(request: Request, exc: Exception):
+        # The traceback is logged by the server; clients get the same JSON shape as other errors.
+        return JSONResponse(status_code=500, content={"detail": "internal server error"})
 
     @app.exception_handler(StarletteHTTPException)
     async def _on_http(request: Request, exc: StarletteHTTPException):
@@ -865,7 +887,6 @@ def create_app(*, db_path: str | os.PathLike[str] | None = None,
     def put_settings(body: dict[str, Any]):
         if not isinstance(body, dict):
             raise ValidationError("settings payload must be an object")
-        current = store.get_settings()
         patch = dict(body)
         patch.pop("id", None)
         for flag in ("has_api_token", "api_token_set"):
@@ -879,17 +900,19 @@ def create_app(*, db_path: str | os.PathLike[str] | None = None,
                 patch.pop("api_token", None)  # keep existing unless explicitly cleared
         elif clear_token:
             patch["api_token"] = ""
-        if "mqtt" in patch and isinstance(patch["mqtt"], dict):
-            m = dict(patch["mqtt"])
-            m.pop("password_set", None)
-            merged_mqtt = dict(current.get("mqtt") or {})
-            if not m.get("password"):
-                m.pop("password", None)
-            merged_mqtt.update(m)
-            patch["mqtt"] = merged_mqtt
-        if "audio" in patch:
-            patch["audio"] = _merge_audio(current, patch["audio"])
-        updated = store.set_settings(patch)
+        with store.lock:  # nested sections are read-modify-write
+            current = store.get_settings()
+            if "mqtt" in patch and isinstance(patch["mqtt"], dict):
+                m = dict(patch["mqtt"])
+                m.pop("password_set", None)
+                merged_mqtt = dict(current.get("mqtt") or {})
+                if not m.get("password"):
+                    m.pop("password", None)
+                merged_mqtt.update(m)
+                patch["mqtt"] = merged_mqtt
+            if "audio" in patch:
+                patch["audio"] = _merge_audio(current, patch["audio"])
+            updated = store.set_settings(patch)
         if "audio" in patch:
             engine.audio.apply_settings(updated.get("audio"), retry=True)
         return _redacted_settings(updated)
@@ -911,7 +934,8 @@ def create_app(*, db_path: str | os.PathLike[str] | None = None,
     def put_audio_settings(body: dict[str, Any]):
         if not isinstance(body, dict):
             raise ValidationError("audio settings payload must be an object")
-        updated = store.set_settings({"audio": _merge_audio(store.get_settings(), body)})
+        with store.lock:
+            updated = store.set_settings({"audio": _merge_audio(store.get_settings(), body)})
         engine.audio.apply_settings(updated.get("audio"), retry=True)
         return updated["audio"]
 
@@ -944,8 +968,7 @@ def create_app(*, db_path: str | os.PathLike[str] | None = None,
         if not req.dry_run:
             if not req.confirm:
                 raise ValidationError("import requires confirm=true when dry_run is false")
-            engine.stop_scene()
-        return store.import_config(req.config, dry_run=req.dry_run)
+        return store.import_config(req.config, dry_run=req.dry_run, before_apply=engine.stop_scene)
 
     @app.post("/api/config/backup")
     def config_backup():
@@ -958,8 +981,7 @@ def create_app(*, db_path: str | os.PathLike[str] | None = None,
 
     @app.post("/api/config/restore")
     def config_restore(req: RestoreReq):
-        engine.stop_scene()
-        return store.restore(req.name)
+        return store.restore(req.name, before_apply=engine.stop_scene)
 
     @app.post("/api/demo")
     def load_demo():
@@ -980,8 +1002,8 @@ def create_app(*, db_path: str | os.PathLike[str] | None = None,
 
     # ------------------------------------------------------------------ websockets
 
-    @app.websocket("/ws/state")
-    async def ws_state(websocket: WebSocket):
+    async def _ws_stream(websocket: WebSocket, interval: float, payload: Callable[[], dict[str, Any]]) -> None:
+        """Push ``payload()`` every ``interval`` seconds until the client leaves or stalls."""
         host = websocket.client.host if websocket.client else ""
         token = websocket.query_params.get("token") or websocket.headers.get("x-api-token")
         allowed, reason = _authorize(store, host, token, trust_lan=trust_lan)
@@ -989,30 +1011,31 @@ def create_app(*, db_path: str | os.PathLike[str] | None = None,
             await websocket.close(code=1008, reason=reason)
             return
         await websocket.accept()
+
+        async def _until_disconnect() -> None:
+            # Reading is what surfaces a disconnect promptly; it also drains unexpected messages.
+            while (await websocket.receive())["type"] != "websocket.disconnect":
+                pass
+
+        reader = asyncio.create_task(_until_disconnect())
         try:
-            while True:
-                payload = {"type": "state", **engine.state()}
-                await websocket.send_json(payload)
-                await asyncio.sleep(0.5)
-        except (WebSocketDisconnect, RuntimeError, asyncio.CancelledError):
-            return
+            while not reader.done():
+                await asyncio.wait_for(websocket.send_json(payload()), WS_SEND_TIMEOUT_S)
+                await asyncio.wait({reader}, timeout=interval)
+        except (WebSocketDisconnect, RuntimeError, TimeoutError):
+            pass
+        finally:
+            reader.cancel()
+            await asyncio.gather(reader, return_exceptions=True)
+
+    @app.websocket("/ws/state")
+    async def ws_state(websocket: WebSocket):
+        await _ws_stream(websocket, 0.5, lambda: {"type": "state", **engine.state()})
 
     @app.websocket("/ws/pixels")
     async def ws_pixels(websocket: WebSocket):
-        host = websocket.client.host if websocket.client else ""
-        token = websocket.query_params.get("token") or websocket.headers.get("x-api-token")
-        allowed, reason = _authorize(store, host, token, trust_lan=trust_lan)
-        if not allowed:
-            await websocket.close(code=1008, reason=reason)
-            return
-        await websocket.accept()
-        try:
-            while True:
-                data = engine.live_pixels(max_per_fixture=128, max_total=2048)
-                await websocket.send_json({"type": "pixels", **data})
-                await asyncio.sleep(0.2)
-        except (WebSocketDisconnect, RuntimeError, asyncio.CancelledError):
-            return
+        await _ws_stream(websocket, 0.2, lambda: {
+            "type": "pixels", **engine.live_pixels(max_per_fixture=128, max_total=2048)})
 
     # ------------------------------------------------------------------ frontend
 

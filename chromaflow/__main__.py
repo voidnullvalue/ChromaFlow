@@ -46,6 +46,7 @@ def cmd_serve(args: argparse.Namespace) -> int:
                 "or pass --trust-lan to auto-authorize private LAN clients (public clients still need a token).",
                 file=sys.stderr,
             )
+            store.close()
             return 2
         if token:
             store.set_settings({"api_token": token})
@@ -179,8 +180,15 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--seconds", type=float, default=5.0)
     p.add_argument("--target-fps", type=float, default=30.0)
 
+    p.add_argument("--effects", action="store_true",
+                   help="Time every generator and preset instead (CPU ms per frame, as Markdown tables)")
+
     def _cmd_benchmark(a: argparse.Namespace) -> int:
-        from .benchmark import run_benchmark
+        from .benchmark import format_effects_benchmark, run_benchmark, run_effects_benchmark
+
+        if a.effects:
+            print(format_effects_benchmark(run_effects_benchmark()))
+            return 0
 
         print(json.dumps(run_benchmark(a.samples, a.devices, a.seconds, a.target_fps, a.rooms), indent=2))
         return 0

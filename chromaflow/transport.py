@@ -68,7 +68,8 @@ class DeviceLink:
         self.last_send_at: float | None = None
         self.frames_skipped = 0
         self.frames_encoded = 0
-        self.released = False
+        # True while the receiver is showing frames from this link (sent since the last release).
+        self.active = False
 
         self.ddp: DDPFrameEncoder | None = None
         self.sacn: SACNFrameEncoder | None = None
@@ -125,6 +126,10 @@ class DeviceLink:
                 self._record_error(msg)
             return
         elif self.address is None:
+            if self.protocol == "sacn" and self.device.get("multicast", True):
+                # Multicast destinations derive from the universe; the host is informational only.
+                self.address = self.host
+        if self.address is None:
             if self._resolve_thread is not None:
                 return
             if now < self._resolve_retry_at:
@@ -192,6 +197,7 @@ class DeviceLink:
                 self.bytes_sent += n
                 self.last_ok_at = time.time()
                 self.consecutive_errors = 0
+                self.active = True
             except BlockingIOError:
                 self.frames_skipped += 1
                 ok = False
@@ -214,7 +220,6 @@ class DeviceLink:
         """Encode and send a compositor buffer (uint8 pixel x channels)."""
         raw = encode_channel_bytes(self.device, buf)
         self.frames_encoded += 1
-        self.released = False
         if self.ddp is not None:
             packets = [(self.address or self.host, self.port, p) for p in self.ddp.encode(raw)]
             return self._send_packets(packets)
@@ -236,7 +241,27 @@ class DeviceLink:
             packets.append((host, port, pkt))
         if packets:
             self._send_packets(packets)
-        self.released = True
+        self.active = False
+
+    def release(self, mode: str | None = None) -> bool:
+        """Hand the receiver back per ``mode`` (default: the device's ``release_mode``).
+
+        Only acts when this link has sent frames since the last release, so idle devices are never
+        touched. ``release`` just stops sending; ``black`` sends one zero frame; ``terminate`` sends
+        sACN stream termination (DDP has none, so it falls back to a zero frame).
+        """
+        if not self.active:
+            return False
+        mode = mode or self.device.get("release_mode", "release")
+        if mode == "terminate" and self.sacn is not None:
+            self.terminate()
+        elif mode in ("black", "terminate"):
+            shape = (int(self.device["pixel_count"]), _CHANNELS[self.device["channels"]])
+            self.send_buffer(np.zeros(shape, dtype=np.uint8))
+        elif mode != "release":
+            raise ValueError(f"unknown release mode {mode!r}")
+        self.active = False
+        return True
 
     def stats(self) -> dict[str, Any]:
         return {
@@ -268,8 +293,18 @@ def _device_signature(device: dict[str, Any]) -> tuple:
     return tuple(device.get(k) for k in keys)
 
 
+def _device_footprint(device: dict[str, Any]) -> tuple:
+    """What the receiver sees: when this changes, the old destination must be released."""
+    keys = ("protocol", "host", "port", "channels", "pixel_count", "offset_pixels", "universe",
+            "universe_size", "channel_offset", "multicast", "source_name")
+    return tuple(device.get(k) for k in keys)
+
+
 class Transport:
-    """Owns the DeviceLink for every output-enabled device."""
+    """Owns the DeviceLink for every output-enabled device.
+
+    Not thread-safe on its own: the engine serialises every call under ``Engine.lock``.
+    """
 
     def __init__(self, store):
         self.store = store
@@ -277,19 +312,30 @@ class Transport:
         self._signatures: dict[str, tuple] = {}
         self._seen_revision = -1
 
-    def sync(self) -> None:
+    def sync(self) -> set[str]:
+        """Reconcile links with the stored devices. Returns ids whose link was dropped/replaced.
+
+        A link that is still driving its receiver is released per policy *before* it is closed, so
+        deleting, disabling or re-addressing a device while playing never leaves it stuck lit.
+        """
         rev = self.store.revision
         if rev == self._seen_revision:
-            return
+            return set()
         self._seen_revision = rev
-        devices = {d["id"]: d for d in self.store.list_entities("devices")}
-        # Drop links for removed, disabled or reconfigured devices
+        devices = self.store.view()["devices"]
+        dropped: set[str] = set()
         for did in list(self.links):
             dev = devices.get(did)
-            if dev is None or not dev.get("output_enabled", True):
-                self._drop(did)
-            elif self._signatures.get(did) != _device_signature(dev):
-                self._drop(did)
+            link = self.links[did]
+            if dev is not None and self._signatures.get(did) == _device_signature(dev):
+                if dev.get("output_enabled", True):
+                    link.device = dict(dev)  # pick up release_mode and other non-wire fields
+                    continue
+            if (dev is None or not dev.get("output_enabled", True)
+                    or _device_footprint(dev) != _device_footprint(link.device)):
+                self._safe_release(link, dev.get("release_mode") if dev is not None else None)
+            self._drop(did)
+            dropped.add(did)
         for did, dev in devices.items():
             if not dev.get("output_enabled", True):
                 continue
@@ -298,12 +344,29 @@ class Transport:
                 link.open()
                 self.links[did] = link
                 self._signatures[did] = _device_signature(dev)
+        return dropped
 
     def _drop(self, device_id: str) -> None:
         link = self.links.pop(device_id, None)
         self._signatures.pop(device_id, None)
         if link is not None:
             link.close()
+
+    @staticmethod
+    def _safe_release(link: DeviceLink, mode: str | None = None) -> bool:
+        try:
+            return link.release(mode)
+        except Exception as exc:  # noqa: BLE001 - releasing must never block a config change or stop
+            _LOGGER.warning("release failed for device %s: %s", link.device_id, exc)
+            return False
+
+    def active_ids(self) -> set[str]:
+        """Devices currently showing ChromaFlow output (frames sent since their last release)."""
+        return {did for did, link in self.links.items() if link.active}
+
+    def release(self, device_id: str, mode: str | None = None) -> bool:
+        link = self.links.get(device_id)
+        return self._safe_release(link, mode) if link is not None else False
 
     def link(self, device_id: str) -> DeviceLink | None:
         self.sync()
@@ -315,6 +378,10 @@ class Transport:
         self.sync()
         link = self.links.get(device["id"])
         if link is None:
+            return False
+        if np.shape(buf) != (link.device["pixel_count"], _CHANNELS[link.device["channels"]]):
+            # The device was reconfigured after this frame was rendered: drop the stale frame.
+            link.frames_skipped += 1
             return False
         return link.send_buffer(buf)
 
@@ -329,3 +396,4 @@ class Transport:
     def close(self) -> None:
         for did in list(self.links):
             self._drop(did)
+        self._seen_revision = -1  # a later sync() (engine restart) must reopen every link

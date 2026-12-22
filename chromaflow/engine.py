@@ -23,11 +23,13 @@ import numpy as np
 from . import effects as fx
 from .audio import SILENT, AudioAnalyzer, AudioSnapshot
 from .compositor import Compositor
-from .models import HEX_RE
+from .models import HEX_RE, Transition
 from .storage import Conflict, NotFound, ValidationError
 from .transport import Transport
 
 _LOGGER = logging.getLogger("chromaflow.engine")
+
+LOG_REPEAT_S = 30.0  # a persistently failing frame path logs at most this often per problem
 
 
 class EngineError(RuntimeError):
@@ -63,6 +65,11 @@ class Engine:
         self.last_buffers: dict[str, np.ndarray] = {}
         self.active_fixture_ids: list[str] = []
         self.active_device_ids: list[str] = []
+        # Paused playback holds one frame; it is only re-rendered when this key changes.
+        self._paused_at: float | None = None
+        self._held_key: tuple[int, int] | None = None
+        self._held_audio: AudioSnapshot | None = None
+        self._param_epoch = 0
         self.test_overrides: dict[str, dict[str, Any]] = {}
         # Runtime parameter overrides for the active scene: assignment index ->
         # layer index string -> {param: value}. Never persisted; cleared on scene change.
@@ -75,7 +82,8 @@ class Engine:
 
         # Timers
         self._last_sent_at: dict[str, float] = {}
-        self._last_keepalive_at: dict[str, float] = {}
+        self._next_due_at: dict[str, float] = {}  # per-device max_fps schedule
+        self._last_payload: dict[str, np.ndarray] = {}
         self._last_tick_at: float | None = None
         self._last_schedule_check: float | None = None
         self._fired_schedules: dict[str, str] = {}
@@ -89,7 +97,8 @@ class Engine:
         self.last_loop_error: str | None = None
         self.last_loop_error_at: float | None = None
         self._frame_ms: deque[float] = deque(maxlen=120)
-        self._render_window: deque[tuple[float, float]] = deque(maxlen=600)
+        self._render_window: deque[float] = deque(maxlen=600)
+        self._log_times: dict[str, tuple[float, int]] = {}
 
         # Injectables for tests
         self.datetime_provider: Callable[[], datetime] | None = None
@@ -104,6 +113,27 @@ class Engine:
     def _settings(self) -> dict[str, Any]:
         return self.store.get_settings()
 
+    # ------------------------------------------------------------------ error reporting
+
+    def _note_error(self, key: str, message: str, *, exc_info: bool = False) -> None:
+        """Record a frame-path error for diagnostics and log it (rate limited)."""
+        self.last_loop_error = message
+        self.last_loop_error_at = time.time()
+        self._log_limited(key, message, exc_info=exc_info)
+
+    def _log_limited(self, key: str, message: str, *, exc_info: bool = False) -> None:
+        """Log at most once per LOG_REPEAT_S per key, so a per-frame failure cannot flood the log."""
+        now = time.monotonic()
+        last, suppressed = self._log_times.get(key, (None, 0))
+        if last is not None and now - last < LOG_REPEAT_S:
+            self._log_times[key] = (last, suppressed + 1)
+            return
+        if len(self._log_times) >= 256:
+            self._log_times.clear()
+        self._log_times[key] = (now, 0)
+        extra = f" ({suppressed} similar suppressed)" if suppressed else ""
+        _LOGGER.warning("%s%s", message, extra, exc_info=exc_info)
+
     # ------------------------------------------------------------------ playback control
 
     def activate_scene(self, scene_id: str, *, transition: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -111,33 +141,46 @@ class Engine:
             self._activate_scene_locked(scene_id, transition_override=transition, keep_playlist=False)
             return self.state()
 
-    def _activate_scene_locked(self, scene_id: str, *, transition_override: dict[str, Any] | None = None,
-                               keep_playlist: bool = False) -> None:
-        snap = self.store.view()
-        scene = snap["scenes"].get(scene_id)
-        if scene is None:
-            raise NotFound(f"scene {scene_id} not found")
-        now = self.clock()
-        had_active = bool((self.active_scene_id or self.live_effect is not None) and self.playing)
-        from_colors: dict[str, np.ndarray] = {}
-        prev_devices: set[str] = set(self.active_device_ids) if had_active else set()
-        if had_active and self.last_linear:
-            from_colors = {fid: arr.copy() for fid, arr in self.last_linear.items()}
-        self.active_scene_id = scene_id
-        self.playing = True
-        self.paused = False
+    def _reset_playback_locked(self) -> None:
+        """State shared by every start/stop: nothing from the previous show may leak into the next.
+
+        ``last_linear`` deliberately survives until the next render: it is what the lights still show,
+        so it seeds the next transition even when scenes are switched faster than the frame rate.
+        """
         self.scene_time_offset = 0.0
-        self.resume_at = now
-        self.last_linear = None
+        self.paused = False
+        self._paused_at = None
+        self._held_key = None
+        self._held_audio = None
         self.transition = None
         self.live_effect = None
         self.live_effect_fixture_ids = None
         self.live_effect_brightness = 1.0
         self.live_effect_meta = {}
         self.live_param_overrides = {}
+
+    def _activate_scene_locked(self, scene_id: str, *, transition_override: dict[str, Any] | None = None,
+                               keep_playlist: bool = False, now: float | None = None) -> None:
+        scene = self.store.view()["scenes"].get(scene_id)
+        if scene is None:
+            raise NotFound(f"scene {scene_id} not found")
+        trans = scene.get("transition") or {}
+        if transition_override is not None:
+            try:
+                trans = Transition.model_validate(transition_override).model_dump()
+            except ValueError as exc:
+                raise ValidationError(f"transition: {exc}") from exc
+        now = self.clock() if now is None else now
+        from_colors: dict[str, np.ndarray] = {}
+        if self.playing and self.last_linear:
+            from_colors = self.last_linear  # replaced, never mutated, by the render path
+        self._reset_playback_locked()
+        self.active_scene_id = scene_id
+        self.playing = True
+        self.resume_at = now
         if not keep_playlist:
             self.playlist_id = None
-        trans = transition_override if transition_override is not None else scene.get("transition") or {}
+            self.playlist_index = 0
         ttype = trans.get("type", "none")
         tdur = float(trans.get("duration", 0.0) or 0.0)
         if ttype != "none" and tdur > 0.0:
@@ -146,23 +189,38 @@ class Engine:
                 "start": now,
                 "duration": tdur,
                 "from": from_colors,
-                "prev_devices": prev_devices,
                 "scene_id": scene_id,
             }
 
     def pause(self) -> dict[str, Any]:
         with self.lock:
             if self.playing and not self.paused:
-                self.scene_time_offset = self._elapsed(self.clock())
+                now = self.clock()
+                self.scene_time_offset = self._elapsed(now)
                 self.paused = True
+                self._paused_at = now
             return self.state()
 
     def resume(self) -> dict[str, Any]:
         with self.lock:
             if self.playing and self.paused:
-                self.resume_at = self.clock()
+                now = self.clock()
+                if self.transition is not None and self._paused_at is not None:
+                    # The transition froze with the scene; continue where it stopped.
+                    self.transition["start"] += max(0.0, now - self._paused_at)
+                self.resume_at = now
                 self.paused = False
+                self._paused_at = None
+                self._held_audio = None
             return self.state()
+
+    def _transition_progress(self, now: float) -> float:
+        tr = self.transition
+        if tr is None:
+            return 1.0
+        if self.paused and self._paused_at is not None:
+            now = self._paused_at
+        return min(max((now - tr["start"]) / max(tr["duration"], 1e-6), 0.0), 1.0)
 
     def set_blackout(self, enabled: bool) -> dict[str, Any]:
         with self.lock:
@@ -174,53 +232,40 @@ class Engine:
             self._stop_locked(self.clock(), mode_override=mode)
             return self.state()
 
-    def _release_device(self, dev: dict[str, Any], last_buf: np.ndarray | None,
-                        now: float, mode_override: str | None = None) -> None:
-        mode = mode_override or dev.get("release_mode", "release")
-        if mode == "release":
-            return
-        if mode == "black":
-            if last_buf is not None and self.send_enabled:
-                self.transport.send(dev, np.zeros_like(last_buf))
-            return
-        if mode == "terminate":
-            if dev["protocol"] == "sacn":
-                self.transport.terminate(dev)
-            elif last_buf is not None and self.send_enabled:
-                self.transport.send(dev, np.zeros_like(last_buf))
-            return
-        raise EngineError(f"unknown release mode {mode!r}")
-
     def _stop_locked(self, now: float, mode_override: str | None = None) -> None:
-        snap = self.store.view()
-        for did, buf in self.last_buffers.items():
-            dev = snap["devices"].get(did)
-            if dev is None or not dev.get("output_enabled", True):
-                continue
-            try:
-                self._release_device(dev, buf, now, mode_override)
-            except Exception as exc:  # noqa: BLE001 - stop must never fail hard
-                _LOGGER.warning("release failed for device %s: %s", did, exc)
+        if self.send_enabled:
+            # Disabled/deleted/re-addressed devices are released by sync(); everything else still
+            # showing our output (scene, live effect or test playback) is released here.
+            self.transport.sync()
+            for did in self.transport.active_ids():
+                self.transport.release(did, mode_override)
+        self._reset_playback_locked()
         self.active_scene_id = None
         self.playlist_id = None
         self.playlist_index = 0
         self.playing = False
-        self.paused = False
         self.blackout = False
-        self.scene_time_offset = 0.0
-        self.transition = None
         self.last_linear = None
         self.last_buffers = {}
         self.active_fixture_ids = []
         self.active_device_ids = []
-        self.live_param_overrides = {}
-        self.live_effect = None
-        self.live_effect_fixture_ids = None
-        self.live_effect_brightness = 1.0
-        self.live_effect_meta = {}
         self.test_overrides.clear()
         self._last_sent_at.clear()
-        self._last_keepalive_at.clear()
+        self._next_due_at.clear()
+        self._last_payload.clear()
+
+    def _release_unowned(self) -> None:
+        """Release every device we still drive that neither playback nor a test wants any more.
+
+        One rule covers scene/live-effect switches, finished transitions, group/fixture edits while
+        playing and expired test playback.
+        """
+        for did in self.transport.active_ids():
+            if did in self.active_device_ids or did in self.test_overrides:
+                continue
+            self.transport.release(did)
+            for timers in (self._last_sent_at, self._next_due_at, self._last_payload):
+                timers.pop(did, None)
 
     def release_all(self) -> dict[str, Any]:
         """Stop playback and release every controlled output."""
@@ -230,24 +275,9 @@ class Engine:
                           *, brightness: float = 1.0, meta: dict[str, Any] | None = None) -> dict[str, Any]:
         """Ad-hoc live playback of one effect (not added to scenes/groups/effects)."""
         with self.lock:
-            now = self.clock()
-            snap = self.store.view()
-            if fixture_ids is not None:
-                target_fids = set(fixture_ids)
-            else:
-                target_fids = {pl["fixture_id"] for pl in snap["placements"].values()} or set(snap["fixtures"])
-            target_devs = {
-                snap["fixtures"][fid]["device_id"] for fid in target_fids
-                if fid in snap["fixtures"] and snap["fixtures"][fid]["device_id"] in snap["devices"]
-            }
-            # Switching targets: release devices no longer covered, keep shared devices seamless.
-            for did in set(self.active_device_ids) - target_devs:
-                dev = snap["devices"].get(did)
-                if dev is not None and dev.get("output_enabled", True):
-                    try:
-                        self._release_device(dev, self.last_buffers.get(did), now)
-                    except Exception:  # noqa: BLE001
-                        pass
+            # Devices the new target no longer covers are released by the next tick
+            # (_release_unowned); shared devices switch seamlessly.
+            self._reset_playback_locked()
             self.live_effect = copy.deepcopy(effect)
             self.live_effect_fixture_ids = list(fixture_ids) if fixture_ids is not None else None
             self.live_effect_brightness = max(0.0, min(1.0, float(brightness)))
@@ -256,13 +286,8 @@ class Engine:
             self.playlist_id = None
             self.playlist_index = 0
             self.playing = True
-            self.paused = False
             self.blackout = False
-            self.scene_time_offset = 0.0
-            self.resume_at = now
-            self.last_linear = None
-            self.transition = None
-            self.live_param_overrides = {}
+            self.resume_at = self.clock()
             self.test_overrides.clear()
             return self.state()
 
@@ -284,6 +309,7 @@ class Engine:
     def stop_playlist(self) -> dict[str, Any]:
         with self.lock:
             self.playlist_id = None
+            self.playlist_index = 0
             return self.state()
 
     def _advance_playlist(self, now: float) -> None:
@@ -294,28 +320,47 @@ class Engine:
         if pl is None or not pl["items"]:
             self.playlist_id = None
             return
-        guard = 0
-        while self.playlist_id and guard < 1000:
-            guard += 1
-            if not self.playing or not self.active_scene_id:
+        if not self.playing or not self.active_scene_id:
+            return
+        idx = min(self.playlist_index, len(pl["items"]) - 1)
+        duration = float(pl["items"][idx]["duration_s"])
+        elapsed = self._elapsed(now)
+        if elapsed < duration:
+            return
+        nxt = idx + 1
+        if nxt >= len(pl["items"]):
+            if not pl.get("loop", True):
+                self._stop_locked(now)
                 return
-            elapsed = self._elapsed(now)
-            idx = min(self.playlist_index, len(pl["items"]) - 1)
-            item = pl["items"][idx]
-            if elapsed < float(item["duration_s"]):
-                return
-            nxt = idx + 1
-            if nxt >= len(pl["items"]):
-                if pl.get("loop", True):
-                    nxt = 0
-                else:
-                    self.playlist_id = None
-                    self._stop_locked(now)
-                    return
-            self.playlist_index = nxt
-            self._activate_scene_locked(pl["items"][nxt]["scene_id"], keep_playlist=True)
+            nxt = 0
+        try:
+            self._activate_scene_locked(pl["items"][nxt]["scene_id"], keep_playlist=True, now=now)
+        except NotFound as exc:
+            self._note_error("playlist", f"playlist {self.playlist_id}: {exc}")
+            self.playlist_id = None
+            return
+        self.playlist_index = nxt
+        # Carry the sub-tick overshoot so long playlists do not drift by a frame per item. After a
+        # real stall (suspend, blocked host) start fresh instead of racing through missed items.
+        overshoot = elapsed - duration
+        if overshoot < min(1.0, float(pl["items"][nxt]["duration_s"])):
+            self.scene_time_offset = overshoot
 
     # ------------------------------------------------------------------ schedules
+
+    @staticmethod
+    def _due_local_minutes(now_dt: datetime, tz: ZoneInfo) -> list[datetime]:
+        """Local wall-clock minutes represented by this instant (naive).
+
+        Normally just the current minute. In the first minute after clocks jump forward it also
+        includes the wall times that were skipped, so a 02:30 schedule still runs that night.
+        """
+        local = now_dt.astimezone(tz).replace(tzinfo=None, second=0, microsecond=0)
+        prev = (now_dt - timedelta(minutes=1)).astimezone(tz).replace(tzinfo=None, second=0, microsecond=0)
+        gap = int((local - prev).total_seconds() // 60)
+        if not 1 < gap <= 180:
+            return [local]
+        return [prev + timedelta(minutes=i) for i in range(1, gap + 1)]
 
     def check_schedules(self, now_dt: datetime | None = None) -> list[str]:
         """Trigger scenes whose local day/time matches. Missed runs are not replayed."""
@@ -328,6 +373,7 @@ class Engine:
             if now_dt.tzinfo is None:
                 raise ValidationError("schedule check requires a timezone-aware datetime")
             snap = self.store.view()
+            default_tz = self._settings().get("timezone", "UTC")
             triggered: list[str] = []
             for sch in snap["schedules"].values():
                 if not sch.get("enabled"):
@@ -335,23 +381,27 @@ class Engine:
                 if sch["scene_id"] not in snap["scenes"]:
                     continue
                 try:
-                    tz = ZoneInfo(sch.get("timezone") or self._settings().get("timezone", "UTC"))
+                    tz = ZoneInfo(sch.get("timezone") or default_tz)
                 except Exception:  # noqa: BLE001
                     tz = ZoneInfo("UTC")
-                local = now_dt.astimezone(tz)
-                if sch["days"] and local.weekday() not in sch["days"]:
+                due = None
+                for minute in self._due_local_minutes(now_dt, tz):
+                    if sch["days"] and minute.weekday() not in sch["days"]:
+                        continue
+                    if minute.strftime("%H:%M") in sch["times"]:
+                        due = minute
+                if due is None:
                     continue
-                hhmm = local.strftime("%H:%M")
-                if hhmm not in sch["times"]:
-                    continue
-                key = f"{sch['id']}|{local.date().isoformat()}|{hhmm}"
+                # Keyed by local wall time, so the repeated hour at the end of DST fires once.
+                key = f"{sch['id']}|{due.strftime('%Y-%m-%d|%H:%M')}"
                 if key in self._fired_schedules:
                     continue
-                self._fired_schedules[key] = local.date().isoformat()
+                self._fired_schedules[key] = due.date().isoformat()
                 try:
                     self._activate_scene_locked(sch["scene_id"])
                 except Exception as exc:  # noqa: BLE001
-                    _LOGGER.warning("schedule %s could not activate scene: %s", sch["id"], exc)
+                    self._note_error(f"schedule {sch['id']}",
+                                     f"schedule {sch['id']} could not activate scene: {exc}")
                     continue
                 triggered.append(sch["scene_id"])
             if len(self._fired_schedules) > 500:
@@ -438,6 +488,8 @@ class Engine:
                 self.test_overrides.clear()
             else:
                 self.test_overrides.pop(device_id, None)
+            if self.send_enabled:
+                self._release_unowned()
             return self.state()
 
     # ------------------------------------------------------------------ live effect parameters
@@ -474,6 +526,7 @@ class Engine:
             coerced = fx.validate_params(layer_obj["type"], trial)[param]
             bucket = self.live_param_overrides.setdefault(int(assignment_index), {})
             bucket.setdefault(str(int(layer)), {})[param] = coerced
+            self._param_epoch += 1
             return self.state()
 
     def clear_effect_overrides(self, assignment_index: int | None = None) -> dict[str, Any]:
@@ -482,7 +535,46 @@ class Engine:
                 self.live_param_overrides = {}
             else:
                 self.live_param_overrides.pop(int(assignment_index), None)
+            self._param_epoch += 1
             return self.state()
+
+    def clear_effect_param(self, assignment_index: int, layer: int, param: str) -> dict[str, Any]:
+        """Drop one live override, returning that parameter to its stored value."""
+        with self.lock:
+            bucket = self.live_param_overrides.get(int(assignment_index), {})
+            layer_bucket = bucket.get(str(int(layer)), {})
+            layer_bucket.pop(param, None)
+            if not layer_bucket:
+                bucket.pop(str(int(layer)), None)
+            if not bucket:
+                self.live_param_overrides.pop(int(assignment_index), None)
+            self._param_epoch += 1
+            return self.state()
+
+    def _overrides_for(self, scene: dict[str, Any], effects: dict[str, Any]) -> dict[int, Any] | None:
+        """Live overrides that still fit the scene as it is stored *now*.
+
+        The scene or its effects may have been edited since the override was set: an override whose
+        assignment, layer or parameter no longer exists is dropped instead of failing every frame.
+        """
+        if not self.live_param_overrides:
+            return None
+        assignments = scene.get("assignments", [])
+        for ai in list(self.live_param_overrides):
+            layers = []
+            if ai < len(assignments):
+                layers = (effects.get(assignments[ai]["effect_id"]) or {}).get("layers", [])
+            bucket = self.live_param_overrides[ai]
+            for li in list(bucket):
+                gen = fx.GENERATORS.get(layers[int(li)]["type"]) if int(li) < len(layers) else None
+                names = {spec["name"] for spec in gen.params} if gen is not None else set()
+                for name in [n for n in bucket[li] if n not in names]:
+                    del bucket[li][name]
+                if not bucket[li]:
+                    del bucket[li]
+            if not bucket:
+                del self.live_param_overrides[ai]
+        return self.live_param_overrides or None
 
     # ------------------------------------------------------------------ transitions
 
@@ -493,6 +585,8 @@ class Engine:
         for fid in set(from_c) | set(new_c):
             old = from_c.get(fid)
             new = new_c.get(fid)
+            if old is not None and new is not None and old.shape != new.shape:
+                old = None  # the fixture was resized mid-transition
             if new is None:
                 if old is None:
                     continue
@@ -562,67 +656,143 @@ class Engine:
             try:
                 out[did] = self.compositor.encode_device(dev, colors, gain)
             except Exception as exc:  # noqa: BLE001 - one bad device must not crash the loop
-                _LOGGER.warning("encoding failed for device %s: %s", did, exc)
-                self.last_loop_error = f"encoding {did}: {exc}"
+                self._note_error(f"encode {did}", f"encoding {did}: {exc}")
         return out
 
+    def _send_due(self, dev: dict[str, Any], now: float, target_fps: float) -> bool:
+        """Per-device ``max_fps`` limiter.
+
+        Due times advance by whole periods, so the average rate is exact even though ticks jitter.
+        Without a limit below the engine rate every tick is sent: the loop already paces them, and
+        comparing jittered timestamps against the period would randomly drop frames.
+        """
+        did = dev["id"]
+        max_fps = float(dev.get("max_fps", 0.0) or 0.0)
+        if max_fps <= 0.0 or max_fps >= target_fps:
+            self._next_due_at.pop(did, None)
+            return True
+        period = 1.0 / max_fps
+        due = self._next_due_at.get(did)
+        if due is None or due - now > period:  # first frame, or the limit was raised
+            self._next_due_at[did] = now + period
+            return True
+        if now < due - 0.25 / target_fps:
+            return False
+        self._next_due_at[did] = due + period if due + period > now else now + period
+        return True
+
     def _send_buffers(self, snapshot: dict[str, dict[str, Any]], bufs: dict[str, np.ndarray],
-                      now: float, *, basis: str) -> list[str]:
-        settings = self._settings()
-        target_fps = float(settings.get("target_fps", 30.0))
+                      now: float, settings: dict[str, Any], *, held: bool) -> None:
+        """Send this tick's frames. ``held`` (paused) sends only changes plus keepalives."""
+        target_fps = max(1.0, float(settings.get("target_fps", 30.0)))
         keepalive_hz = float(settings.get("keepalive_hz", 1.0))
-        sent: list[str] = []
         for did, buf in bufs.items():
             dev = snapshot["devices"].get(did)
             if dev is None or not dev.get("output_enabled", True):
                 continue
-            if basis == "keepalive":
-                rate = keepalive_hz
-                last = self._last_keepalive_at.get(did)
-                bag = self._last_keepalive_at
-            else:
-                rate = target_fps
-                max_fps = float(dev.get("max_fps", 0.0) or 0.0)
-                if max_fps > 0:
-                    rate = min(rate, max_fps)
+            if held:
+                prev = self._last_payload.get(did)
                 last = self._last_sent_at.get(did)
-                bag = self._last_sent_at
-            if rate <= 0:
+                changed = prev is None or not np.array_equal(prev, buf)
+                keepalive = keepalive_hz > 0 and (last is None or now - last >= 1.0 / keepalive_hz - 1e-9)
+                if not changed and not keepalive:
+                    continue
+            if not self._send_due(dev, now, target_fps):
+                self.stale_frames_skipped += 1
                 continue
-            if last is not None and (now - last) < (1.0 / rate) - 1e-9:
-                if basis == "normal":
-                    self.stale_frames_skipped += 1
-                continue
-            bag[did] = now
             if self.send_enabled:
                 try:
                     ok = self.transport.send(dev, buf)
                 except Exception as exc:  # noqa: BLE001 - isolate device failures from the loop
-                    self.last_loop_error = f"send {did}: {exc}"
-                    self.last_loop_error_at = time.time()
-                    _LOGGER.warning("send failed for device %s: %s", did, exc)
+                    self._note_error(f"send {did}", f"send {did}: {exc}")
                     continue
-                if ok:
-                    sent.append(did)
-            else:
-                sent.append(did)
-        return sent
+                if not ok:
+                    continue
+            self._last_sent_at[did] = now
+            self._last_payload[did] = buf
 
     # ------------------------------------------------------------------ audio
 
-    def _audio_for_tick(self, settings: dict[str, Any]) -> AudioSnapshot:
+    def _audio_for_tick(self) -> AudioSnapshot:
         """Apply changed audio settings, then take the single snapshot shared by this frame."""
         try:
             rev = self.store.revision
             if rev != self._audio_rev:
+                # Revision first, settings second: a change landing in between is applied again on the
+                # next tick. The other way round, old settings would be marked as current for good.
                 self._audio_rev = rev
-                self.audio.apply_settings(settings.get("audio"))
+                self.audio.apply_settings(self._settings().get("audio"))
             return self.audio.snapshot()
         except Exception as exc:  # noqa: BLE001 - audio problems must never stop the render loop
-            _LOGGER.warning("audio snapshot failed: %s", exc)
+            self._log_limited("audio", f"audio snapshot failed: {exc}")
             return SILENT
 
     # ------------------------------------------------------------------ tick / loop
+
+    def _render_frame(self, snapshot: dict[str, dict[str, Any]], settings: dict[str, Any],
+                      now: float, audio_snap: AudioSnapshot) -> None:
+        """Render and encode the active scene / live effect into last_linear / last_buffers."""
+        t = self._elapsed(now)
+        scene = snapshot["scenes"].get(self.active_scene_id) if self.active_scene_id else None
+        try:
+            if self.live_effect is not None:
+                source_gain = float(self.live_effect_brightness)
+                colors = self.compositor.render_live_effect(
+                    self.live_effect, self.live_effect_fixture_ids, t, audio_snap)
+            else:
+                assert scene is not None
+                source_gain = float(scene.get("master_brightness", 1.0))
+                colors = self.compositor.render_scene(
+                    scene, t, self._overrides_for(scene, snapshot["effects"]), audio_snap)
+            # Scene/live brightness is baked in before blending so a transition between scenes of
+            # different brightness fades smoothly instead of re-scaling the outgoing look.
+            if source_gain != 1.0:
+                colors = {fid: arr * source_gain for fid, arr in colors.items()}
+            if self.transition is not None:
+                p = self._transition_progress(now)
+                if p >= 1.0:
+                    self.transition = None
+                else:
+                    colors = self._blend_transition(self.transition["from"], colors, p, self.transition["type"])
+        except Exception as exc:  # noqa: BLE001 - rendering failure surfaces but loop survives
+            self._note_error("render", f"render: {exc}", exc_info=True)
+            # Hold the previous look: going dark (or releasing devices) on one bad frame is worse.
+            colors = self.last_linear or {}
+
+        gain = float(settings.get("master_brightness", 1.0))
+        self.last_linear = colors
+        self.last_gain = gain
+        self.last_buffers = self._encode_buffers(snapshot, colors, gain)
+        self.active_fixture_ids = sorted(colors)
+        fixtures, devices = snapshot["fixtures"], snapshot["devices"]
+        targets = {fixtures[fid]["device_id"] for fid in colors if fid in fixtures}
+        self.active_device_ids = sorted(d for d in targets
+                                        if d in devices and devices[d].get("output_enabled", True))
+        self.frames_rendered += 1
+
+    def _tick_tests(self, snapshot: dict[str, dict[str, Any]], now: float) -> None:
+        """Explicit bounded test playback (never affects the active scene)."""
+        for did in list(self.test_overrides):
+            ov = self.test_overrides[did]
+            dev = snapshot["devices"].get(did)
+            if now >= ov["until"] or dev is None or not dev.get("output_enabled", True):
+                del self.test_overrides[did]
+                continue
+            if did in self.active_device_ids:
+                continue
+            bpp = 3 if dev["channels"] == "RGB" else 4
+            if ov["buffer"].shape != (dev["pixel_count"], bpp):
+                del self.test_overrides[did]
+                continue
+            last = ov.get("last_sent")
+            if last is not None and (now - last) < 0.1 - 1e-9:
+                continue
+            ov["last_sent"] = now
+            if self.send_enabled:
+                try:
+                    self.transport.send(dev, ov["buffer"])
+                except Exception as exc:  # noqa: BLE001
+                    self._note_error(f"send {did}", f"test send {did}: {exc}")
 
     def tick(self, now: float | None = None) -> None:
         """Render and transmit one frame at monotonic time `now`."""
@@ -630,15 +800,15 @@ class Engine:
             now = float(self.clock() if now is None else now)
             perf0 = time.perf_counter()
             if self.send_enabled:
-                self.transport.sync()
-            snapshot = self.store.view()
-            settings = self.store.get_settings()
+                for did in self.transport.sync():
+                    self._last_payload.pop(did, None)
+            revision = self.store.revision  # before reading anything it versions
+            settings = self._settings()
             target_fps = max(1.0, float(settings.get("target_fps", 30.0)))
-            audio_snap = self._audio_for_tick(settings)
+            audio_snap = self._audio_for_tick()
 
-            if self._last_tick_at is not None and now > self._last_tick_at:
-                if (now - self._last_tick_at) > (1.5 / target_fps):
-                    self.overruns += 1
+            if self._last_tick_at is not None and (now - self._last_tick_at) > (1.5 / target_fps):
+                self.overruns += 1
             self._last_tick_at = now
             self.tick_count += 1
 
@@ -648,129 +818,53 @@ class Engine:
                 try:
                     self.check_schedules()
                 except Exception as exc:  # noqa: BLE001
-                    _LOGGER.warning("schedule check failed: %s", exc)
+                    self._note_error("schedule", f"schedule check: {exc}")
 
-            scene = snapshot["scenes"].get(self.active_scene_id) if self.active_scene_id else None
-            if self.active_scene_id and scene is None:
-                # Active scene was deleted; stop cleanly.
-                self._stop_locked(now)
+            # One view for the whole frame, taken after playback state settled for this tick.
+            snapshot = self.store.view()
+            if self.active_scene_id and self.active_scene_id not in snapshot["scenes"]:
+                self._stop_locked(now)  # the active scene was deleted; stop cleanly
 
-            live_running = self.live_effect is not None
-            render_scene = not live_running and bool(self.active_scene_id and scene is not None)
-            if self.playing and not self.paused and (live_running or render_scene):
-                t = self._elapsed(now)
-                prev_scene_buffers = dict(self.last_buffers)
-                if live_running:
-                    gain = float(settings.get("master_brightness", 1.0)) * float(self.live_effect_brightness)
+            if self.playing and (self.live_effect is not None or self.active_scene_id):
+                if self.paused:
+                    # Hold the frame, but keep honouring edits, brightness and live parameters.
+                    if self._held_audio is None:
+                        self._held_audio = audio_snap
+                    if self._held_key != (revision, self._param_epoch):
+                        self._render_frame(snapshot, settings, now, self._held_audio)
                 else:
-                    assert scene is not None
-                    gain = float(settings.get("master_brightness", 1.0)) * float(scene.get("master_brightness", 1.0))
-                try:
-                    if live_running:
-                        new_colors = self.compositor.render_live_effect(
-                            self.live_effect, self.live_effect_fixture_ids, t, audio_snap
-                        )
-                    else:
-                        new_colors = self.compositor.render_scene(
-                            scene, t, self.live_param_overrides or None, audio_snap
-                        )
-                except Exception as exc:  # noqa: BLE001 - rendering failure surfaces but loop survives
-                    self.last_loop_error = f"render: {exc}"
-                    self.last_loop_error_at = time.time()
-                    _LOGGER.exception("scene render failed")
-                    new_colors = {}
-                dropped_devices: set[str] = set()
-                if render_scene and self.transition is not None:
-                    tr = self.transition
-                    p = (now - tr["start"]) / max(tr["duration"], 1e-6)
-                    if p >= 1.0:
-                        colors = new_colors
-                        new_devs = {
-                            snapshot["fixtures"][fid]["device_id"] for fid in new_colors
-                            if fid in snapshot["fixtures"]
-                        }
-                        dropped_devices = set(tr.get("prev_devices", set())) - new_devs
-                        self.transition = None
-                    else:
-                        colors = self._blend_transition(tr["from"], new_colors, p, tr["type"])
-                else:
-                    colors = new_colors
-
-                self.last_linear = {fid: arr.copy() for fid, arr in colors.items()}
-                self.last_gain = gain
-                bufs = self._encode_buffers(snapshot, colors, gain)
-                self.last_buffers = bufs
-                self.active_fixture_ids = sorted(colors.keys())
-                self.active_device_ids = sorted(bufs.keys())
-                self.frames_rendered += 1
-                self._render_window.append((now, now))
-                while self._render_window and now - self._render_window[0][0] > 2.0:
-                    self._render_window.popleft()
-
-                if self.blackout:
-                    send_bufs = {did: np.zeros_like(b) for did, b in bufs.items()}
-                else:
-                    send_bufs = bufs
-                self._send_buffers(snapshot, send_bufs, now, basis="normal")
-                if dropped_devices:
-                    for did in dropped_devices:
-                        dev = snapshot["devices"].get(did)
-                        if dev is None or not dev.get("output_enabled", True):
-                            continue
-                        try:
-                            self._release_device(dev, prev_scene_buffers.get(did), now)
-                        except Exception as exc:  # noqa: BLE001
-                            _LOGGER.warning("release failed for %s: %s", did, exc)
-
-            elif (self.active_scene_id or live_running) and self.paused and self.last_buffers:
-                # Hold the last frame: optional keepalive so receivers do not time out.
+                    self._render_frame(snapshot, settings, now, audio_snap)
+                    self._render_window.append(now)
+                self._held_key = (revision, self._param_epoch)
                 bufs = self.last_buffers
                 if self.blackout:
                     bufs = {did: np.zeros_like(b) for did, b in bufs.items()}
-                self._send_buffers(snapshot, bufs, now, basis="keepalive")
+                self._send_buffers(snapshot, bufs, now, settings, held=self.paused)
+            while self._render_window and now - self._render_window[0] > 2.0:
+                self._render_window.popleft()
 
-            # Explicit bounded test playback (never affects the active scene)
-            for did in list(self.test_overrides):
-                ov = self.test_overrides[did]
-                dev = snapshot["devices"].get(did)
-                if now >= ov["until"] or dev is None or not dev.get("output_enabled", True):
-                    del self.test_overrides[did]
-                    continue
-                if did in self.active_device_ids and (self.active_scene_id or live_running):
-                    continue
-                buf = ov["buffer"]
-                bpp = 3 if dev["channels"] == "RGB" else 4
-                if buf.shape != (dev["pixel_count"], bpp):
-                    del self.test_overrides[did]
-                    continue
-                last = ov.get("last_sent")
-                if last is not None and (now - last) < 0.1 - 1e-9:
-                    continue
-                ov["last_sent"] = now
-                if self.send_enabled:
-                    self.transport.send(dev, buf)
+            self._tick_tests(snapshot, now)
+            if self.send_enabled:
+                self._release_unowned()
 
-            frame_ms = (time.perf_counter() - perf0) * 1000.0
-            self._frame_ms.append(frame_ms)
+            self._frame_ms.append((time.perf_counter() - perf0) * 1000.0)
 
     async def _loop(self) -> None:
         next_t = self.clock()
+        interval = 1.0 / 30.0
         while True:
-            settings = self.store.get_settings()
-            interval = 1.0 / max(1.0, float(settings.get("target_fps", 30.0)))
-            next_t += interval
             try:
+                interval = 1.0 / max(1.0, float(self._settings().get("target_fps", 30.0)))
                 self.tick()
             except Exception as exc:  # noqa: BLE001 - loop must survive
-                self.last_loop_error = f"{type(exc).__name__}: {exc}"
-                self.last_loop_error_at = time.time()
-                _LOGGER.exception("engine loop error")
+                self._note_error("loop", f"{type(exc).__name__}: {exc}", exc_info=True)
+            next_t += interval
             delay = next_t - self.clock()
             if delay < 0:
+                # Overrun: skip the missed frames, and still give API/WebSocket tasks a turn.
                 next_t = self.clock()
-                await asyncio.sleep(0)
-            else:
-                await asyncio.sleep(delay)
+                delay = 0.001
+            await asyncio.sleep(delay)
 
     def start_loop(self) -> None:
         """Start the background loop in the running event loop and honor opt-in autoplay."""
@@ -799,13 +893,18 @@ class Engine:
                 await task
             except (asyncio.CancelledError, Exception):  # noqa: BLE001
                 pass
+        # Each step runs even if an earlier one fails: outputs, audio and sockets must all go away.
         with self.lock:
-            self._stop_locked(self.clock())
-        try:
-            self.audio.close()
-        except Exception:  # noqa: BLE001
-            pass
-        self.transport.close()
+            try:
+                self._stop_locked(self.clock())
+            except Exception as exc:  # noqa: BLE001
+                _LOGGER.warning("stopping playback failed: %s", exc)
+            try:
+                self.audio.close()
+            except Exception as exc:  # noqa: BLE001
+                _LOGGER.warning("closing audio failed: %s", exc)
+            self._audio_rev = -1
+            self.transport.close()
 
     @property
     def loop_running(self) -> bool:
@@ -814,9 +913,9 @@ class Engine:
     # ------------------------------------------------------------------ introspection
 
     def _measured_fps(self, now: float) -> float:
-        if len(self._render_window) < 2:
+        if len(self._render_window) < 2 or now - self._render_window[-1] > 2.0:
             return 0.0
-        span = self._render_window[-1][0] - self._render_window[0][0]
+        span = self._render_window[-1] - self._render_window[0]
         if span <= 1e-6:
             return 0.0
         return (len(self._render_window) - 1) / span
@@ -825,34 +924,28 @@ class Engine:
         with self.lock:
             now = self.clock()
             settings = self._settings()
-            snap = self.store.view()
-            scene = snap["scenes"].get(self.active_scene_id) if self.active_scene_id else None
             elapsed = self._elapsed(now) if self.playing else 0.0
             master = float(settings.get("master_brightness", 1.0))
-            if self.live_effect is not None:
-                gain = master * self.live_effect_brightness
-            else:
-                gain = master * (float(scene.get("master_brightness", 1.0)) if scene else 1.0)
             live = None
             if self.live_effect is not None:
                 live = {
                     "name": self.live_effect.get("name") or self.live_effect.get("id") or "Live effect",
                     "brightness": self.live_effect_brightness,
-                    "fixture_ids": self.live_effect_fixture_ids,
+                    "fixture_ids": None if self.live_effect_fixture_ids is None else list(self.live_effect_fixture_ids),
                     "fixture_count": len(self.live_effect_fixture_ids) if self.live_effect_fixture_ids is not None else None,
                     "target": self.live_effect_meta,
                 }
             preview: dict[str, list[int]] = {}
             if self.last_linear:
                 try:
-                    preview = self.compositor.preview_colors(self.last_linear, gain)
+                    preview = self.compositor.preview_colors(self.last_linear, master)
                 except Exception:  # noqa: BLE001
                     preview = {}
             transition = None
             if self.transition is not None:
                 tr = self.transition
-                p = min(max((now - tr["start"]) / max(tr["duration"], 1e-6), 0.0), 1.0)
-                transition = {"type": tr["type"], "progress": p, "scene_id": tr["scene_id"]}
+                transition = {"type": tr["type"], "progress": self._transition_progress(now),
+                              "scene_id": tr["scene_id"]}
             test = {
                 did: {
                     "mode": ov["mode"],
@@ -880,7 +973,8 @@ class Engine:
                 "active_devices": list(self.active_device_ids),
                 "preview": preview,
                 "test_overrides": test,
-                "live_overrides": self.live_param_overrides,
+                # Copied: the caller serialises this after the lock is released.
+                "live_overrides": copy.deepcopy(self.live_param_overrides),
                 "loop_running": self.loop_running,
                 "uptime_s": max(0.0, now - self.started_at),
                 "last_loop_error": self.last_loop_error,

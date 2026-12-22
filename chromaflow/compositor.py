@@ -45,6 +45,7 @@ class AssignmentTargets:
     assignment_index: int
     effect: dict[str, Any]
     targets: list[FixtureTarget] = field(default_factory=list)
+    coords: np.ndarray | None = None  # all targets' coords concatenated (shared cache, read-only)
 
 
 class Compositor:
@@ -53,8 +54,8 @@ class Compositor:
         # Supplies the current audio snapshot when a caller does not pass one explicitly
         # (previews, ad-hoc renders). ``None`` means "no audio": effects see deterministic silence.
         self.audio_provider = audio_provider
-        self._cache: dict[tuple, Any] = {}
-        self._cache_revision = -1
+        # key -> (dependency documents, value); see _memo
+        self._cache: dict[tuple, tuple[tuple, Any]] = {}
 
     def current_audio(self, audio: AudioSnapshot | None = None) -> AudioSnapshot:
         """Explicit snapshot wins; otherwise ask the provider; otherwise deterministic silence."""
@@ -69,66 +70,51 @@ class Compositor:
 
     # ------------------------------------------------------------------ geometry helpers
 
-    def _sync_cache(self) -> None:
-        rev = self.store.revision
-        if rev != self._cache_revision:
-            self._cache.clear()
-            self._cache_revision = rev
+    def _memo(self, key: tuple, deps: tuple, build: Callable[[], Any]) -> Any:
+        """Cache ``build()`` for as long as every document in ``deps`` is the same object.
 
-    def geometry_map(self) -> dict[str, dict[str, Any]]:
-        return {p["fixture_id"]: p for p in self.store.list_entities("placements")}
+        Stored documents are replaced on edit and never mutated, so object identity is an exact
+        validity check. (Keying on the store revision was not: a render or preview holding the
+        previous view could store old geometry under the new revision, and it stuck.)
+        """
+        hit = self._cache.get(key)
+        if hit is not None and len(hit[0]) == len(deps) and all(a is b for a, b in zip(hit[0], deps, strict=True)):
+            return hit[1]
+        value = build()
+        if len(self._cache) >= 4096:  # entries of deleted entities; rebuilding is cheap
+            self._cache.clear()
+        self._cache[key] = (deps, value)
+        return value
+
+    def geometry_map(self, snapshot: dict[str, dict[str, Any]] | None = None) -> dict[str, dict[str, Any]]:
+        """fixture_id -> placement (read-only documents)."""
+        snap = snapshot if snapshot is not None else self.store.view()
+        return {p["fixture_id"]: p for p in snap["placements"].values()}
 
     def fixture_world_points(self, fixture: dict[str, Any], placement: dict[str, Any] | None,
                              space: dict[str, Any] | None) -> np.ndarray:
         """World points ordered by wire index (fixture.reverse already applied)."""
-        self._sync_cache()
-        key = ("pts", fixture["id"], fixture["pixel_count"], fixture["reverse"],
-               placement["id"] if placement else None,
-               space["id"] if space else None, space.get("width") if space else 0)
-        cached = self._cache.get(key)
-        if cached is not None:
-            return cached
-        if placement is not None and space is not None:
-            pts = geo.placement_world_points(placement, fixture["pixel_count"], space,
-                                             reverse_wire=fixture["reverse"])
-        else:
+        def build() -> np.ndarray:
+            if placement is not None and space is not None:
+                return geo.placement_world_points(placement, fixture["pixel_count"], space,
+                                                  reverse_wire=fixture["reverse"])
             pts = geo.unplaced_world_points(fixture["pixel_count"])
             if fixture["reverse"] and len(pts) > 1:
                 pts = pts[::-1].copy()
-        self._cache[key] = pts
-        return pts
+            return pts
+
+        return self._memo(("pts", fixture["id"]), (fixture, placement, space), build)
 
     def coverage_points(self, placement: dict[str, Any], space: dict[str, Any]) -> np.ndarray:
-        self._sync_cache()
-        key = ("cov", placement["id"], space["id"], tuple(placement.get("coverage", {}).get("center", [])),
-               tuple(placement.get("coverage", {}).get("size", [])))
-        cached = self._cache.get(key)
-        if cached is None:
-            cached = geo.coverage_sample_points(placement, space)
-            self._cache[key] = cached
-        return cached
+        return self._memo(("cov", placement["id"]), (placement, space),
+                          lambda: geo.coverage_sample_points(placement, space))
 
     def coverage_center(self, placement: dict[str, Any], space: dict[str, Any]) -> np.ndarray:
-        self._sync_cache()
-        key = ("covc", placement["id"], space["id"],
-               tuple(placement.get("coverage", {}).get("center", [])))
-        cached = self._cache.get(key)
-        if cached is None:
-            cached = geo.coverage_center_world(placement, space)
-            self._cache[key] = cached
-        return cached
+        return self._memo(("covc", placement["id"]), (placement, space),
+                          lambda: geo.coverage_center_world(placement, space))
 
     def space_bounds(self, space: dict[str, Any]) -> tuple[np.ndarray, np.ndarray]:
-        self._sync_cache()
-        key = ("sbounds", space["id"], space["width"], space["height"], space["depth"],
-               tuple(space.get("origin", [0, 0, 0])), space.get("yaw", 0.0),
-               space.get("shape", "box"), tuple(tuple(p) for p in (space.get("footprint") or [])))
-        cached = self._cache.get(key)
-        if cached is None:
-            lo, hi = geo.space_world_bounds(space)
-            cached = (lo, hi)
-            self._cache[key] = cached
-        return cached
+        return self._memo(("sbounds", space["id"]), (space,), lambda: geo.space_world_bounds(space))
 
     def world_bounds(self, spaces: dict[str, dict[str, Any]]) -> tuple[np.ndarray, np.ndarray] | None:
         """Union world bounds across all rooms for world-coordinate effects."""
@@ -171,10 +157,23 @@ class Compositor:
             raise CompositorError(f"missing group {assignment['group_id']}")
         if effect is None:
             raise CompositorError(f"missing effect {assignment['effect_id']}")
-        result = AssignmentTargets(assignment_index=assignment_index, effect=effect)
         mode = effect.get("coordinate_mode", "group")
+        ids = self.group_fixture_ids(group)
+        used_places = [placements.get(fid) for fid in ids]
+        # Everything the coordinates depend on (world mode uses the bounds of every room).
+        deps = (group, *(fixtures.get(fid) for fid in ids), *used_places, *spaces.values())
+        targets, coords = self._memo(
+            ("asg", group["id"], mode), deps,
+            lambda: self._build_targets(group, ids, mode, fixtures, placements, spaces))
+        return AssignmentTargets(assignment_index=assignment_index, effect=effect, targets=targets,
+                                 coords=coords)
 
-        for fid in self.group_fixture_ids(group):
+    def _build_targets(self, group: dict[str, Any], ids: list[str], mode: str,
+                       fixtures: dict[str, dict[str, Any]], placements: dict[str, dict[str, Any]],
+                       spaces: dict[str, dict[str, Any]]) -> tuple[list[FixtureTarget], np.ndarray | None]:
+        """Select pixels and compute normalised coordinates for one group in one coordinate mode."""
+        targets: list[FixtureTarget] = []
+        for fid in ids:
             fixture = fixtures.get(fid)
             if fixture is None:
                 raise CompositorError(f"group {group['id']} references missing fixture {fid}")
@@ -203,18 +202,18 @@ class Compositor:
                 mode_fixture = "per_pixel"
                 wire_indices = selected
 
-            result.targets.append(FixtureTarget(
+            targets.append(FixtureTarget(
                 fixture_id=fid,
                 wire_indices=np.asarray(wire_indices, dtype=int),
                 eval_world=np.asarray(eval_world, dtype=float),
                 mode=mode_fixture,
             ))
 
-        if not result.targets:
-            return result
+        if not targets:
+            return targets, None
 
         if mode == "fixture":
-            for t in result.targets:
+            for t in targets:
                 fixture = fixtures[t.fixture_id]
                 placement = placements.get(t.fixture_id)
                 space = spaces.get(placement["space_id"]) if placement else None
@@ -228,7 +227,7 @@ class Compositor:
             # World mode normalizes across the installation's world range: all
             # rooms combined, so effects flow continuously from room to room.
             world = self.world_bounds(spaces)
-            for t in result.targets:
+            for t in targets:
                 placement = placements.get(t.fixture_id)
                 space = spaces.get(placement["space_id"]) if placement else None
                 if world is not None and space is not None:
@@ -243,10 +242,12 @@ class Compositor:
                         bounds = geo.points_bounds([full])
                 t.coords, _ = geo.normalize_coords(t.eval_world, bounds)
         else:  # group
-            all_points = geo.points_bounds([t.eval_world for t in result.targets])
-            for t in result.targets:
+            all_points = geo.points_bounds([t.eval_world for t in targets])
+            for t in targets:
                 t.coords, _ = geo.normalize_coords(t.eval_world, all_points)
-        return result
+        coords = np.concatenate([t.coords for t in targets if t.coords is not None], axis=0)
+        coords.setflags(write=False)
+        return targets, coords
 
     # ------------------------------------------------------------------ render
 
@@ -256,10 +257,9 @@ class Compositor:
                                   ) -> dict[str, tuple[np.ndarray, np.ndarray]]:
         """Evaluate an assignment's effect and return linear colors per fixture."""
         out: dict[str, tuple[np.ndarray, np.ndarray]] = {}
-        if not target.targets:
+        if not target.targets or target.coords is None:
             return out
-        coords = np.concatenate([t.coords for t in target.targets if t.coords is not None], axis=0)
-        colors = fx.render_effect(target.effect, coords, t, overrides, audio=self.current_audio(audio))
+        colors = fx.render_effect(target.effect, target.coords, t, overrides, audio=self.current_audio(audio))
         offset = 0
         for tgt in target.targets:
             k = len(tgt.coords)
@@ -278,11 +278,12 @@ class Compositor:
                      ) -> dict[str, np.ndarray]:
         """Render a full scene at time t. Returns fixture_id -> linear colors (N,3).
 
-        Only fixtures targeted by at least one assignment are included.
+        Only fixtures targeted by at least one assignment are included. Each assignment's stored
+        ``overrides`` apply first; ``overrides_by_assignment`` (live, runtime) win over them.
         """
         snap = self.store.view()
         fixtures = snap["fixtures"]
-        placements = self.geometry_map()
+        placements = self.geometry_map(snap)
         spaces = snap["spaces"]
         groups = snap["groups"]
         effects = snap["effects"]
@@ -298,9 +299,9 @@ class Compositor:
                                           groups, effects)
             if not built.targets:
                 continue
-            overrides = None
-            if overrides_by_assignment and original_index in overrides_by_assignment:
-                overrides = overrides_by_assignment[original_index]
+            overrides = {k: dict(v) for k, v in (assignment.get("overrides") or {}).items()}
+            for layer_key, values in (overrides_by_assignment or {}).get(original_index, {}).items():
+                overrides.setdefault(layer_key, {}).update(values)
             rendered = self.render_effect_for_targets(built, t, overrides, audio)
             brightness = float(assignment.get("brightness", 1.0))
             for fid, (wire_idx, cols) in rendered.items():
@@ -317,7 +318,7 @@ class Compositor:
         """Render an ad-hoc effect for a set of fixtures (or all placed fixtures) live."""
         snap = self.store.view()
         fixtures = snap["fixtures"]
-        placements = self.geometry_map()
+        placements = self.geometry_map(snap)
         spaces = snap["spaces"]
         if fixture_ids is None:
             placed = {pl["fixture_id"] for pl in placements.values()}
@@ -326,7 +327,9 @@ class Compositor:
             ids = [fid for fid in fixture_ids if fid in fixtures]
         if not ids:
             return {}
-        group = {"id": "__live__", "members": [{"fixture_id": fid} for fid in ids]}
+        # The same group object while the target is unchanged keeps its coordinates cached.
+        group = self._memo(("live", tuple(ids)), (), lambda: {
+            "id": "__live__", "members": [{"fixture_id": fid} for fid in ids]})
         built = self.build_assignment(
             {"group_id": "__live__", "effect_id": "__live_effect__", "priority": 0, "brightness": 1.0},
             0, fixtures, placements, spaces, {"__live__": group}, {"__live_effect__": effect},
@@ -455,7 +458,7 @@ class Compositor:
         audio = self.current_audio(audio)
         snap = self.store.view()
         fixtures = snap["fixtures"]
-        placements = self.geometry_map()
+        placements = self.geometry_map(snap)
         spaces = snap["spaces"]
         colors_by_fixture: dict[str, np.ndarray] = {}
         for group in groups:

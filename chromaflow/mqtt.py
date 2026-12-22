@@ -45,7 +45,8 @@ class MqttBridge:
         self.commands_handled = 0
         self._signature: tuple | None = None
         self._loop: asyncio.AbstractEventLoop | None = None
-        self._lock = threading.Lock()
+        self._lock = threading.Lock()  # serialises start/stop; paho callbacks never take it
+        self._prefix = "chromaflow"  # prefix the running client was started with
         self._last_fingerprint: str | None = None
 
     # ------------------------------------------------------------------ lifecycle
@@ -57,6 +58,15 @@ class MqttBridge:
         )
 
     def sync(self, loop: asyncio.AbstractEventLoop | None = None) -> None:
+        """(Re)start or stop the client to match the settings.
+
+        May block for a few seconds while a client that is stuck connecting shuts down, so callers
+        on the event loop must run it in a worker thread.
+        """
+        with self._lock:
+            self._sync_locked(loop)
+
+    def _sync_locked(self, loop: asyncio.AbstractEventLoop | None) -> None:
         cfg = self.store.get_settings().get("mqtt", {})
         sig = self._signature_of(cfg)
         if sig == self._signature:
@@ -83,15 +93,15 @@ class MqttBridge:
                 client = mqtt.Client(client_id=cfg.get("client_id") or "chromaflow", clean_session=True)
             if cfg.get("username"):
                 client.username_pw_set(cfg["username"], cfg.get("password") or None)
-            prefix = cfg.get("topic_prefix", "chromaflow").strip("/")
+            prefix = self._prefix = cfg.get("topic_prefix", "chromaflow").strip("/")
             client.will_set(f"{prefix}/availability", "offline", retain=True)
             client.on_connect = self._on_connect
             client.on_disconnect = self._on_disconnect
             client.on_message = self._on_message
+            self.last_error = None  # before the network thread can report a refused connection
             client.connect_async(cfg.get("host", "127.0.0.1"), int(cfg.get("port", 1883)), keepalive=30)
             client.loop_start()
             self.client = client
-            self.last_error = None
         except Exception as exc:  # noqa: BLE001
             self.last_error = str(exc)
             self.client = None
@@ -106,22 +116,32 @@ class MqttBridge:
             return
         try:
             if connected:
-                prefix = (self.store.get_settings().get("mqtt") or {}).get("topic_prefix", "chromaflow").strip("/")
-                client.publish(f"{prefix}/availability", "offline", retain=True)
-            client.disconnect()
-            client.loop_stop()
+                # The old prefix: settings may already name a new one.
+                info = client.publish(f"{self._prefix}/availability", "offline", retain=True)
+                info.wait_for_publish(timeout=1.0)
         except Exception:  # noqa: BLE001
             pass
+        try:
+            client.disconnect()
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            client.loop_stop()
+        except Exception as exc:  # noqa: BLE001
+            _LOGGER.warning("MQTT network thread did not stop cleanly: %s", exc)
 
     def close(self) -> None:
-        self._teardown()
-        self._signature = None
+        with self._lock:
+            self._teardown()
+            self._signature = None
 
     # ------------------------------------------------------------------ paho callbacks
 
     def _on_connect(self, client, userdata, flags, reason_code, properties=None) -> None:  # noqa: N802
+        if client is not self.client and self.client is not None:
+            return  # a replaced client connecting late
         try:
-            prefix = (self.store.get_settings().get("mqtt") or {}).get("topic_prefix", "chromaflow").strip("/")
+            prefix = self._prefix
             if getattr(reason_code, "is_failure", False) if hasattr(reason_code, "is_failure") else (reason_code != 0):
                 self.last_error = f"connect refused: {reason_code}"
                 self.connected = False
@@ -149,7 +169,7 @@ class MqttBridge:
 
     def _on_message(self, client, userdata, msg) -> None:  # noqa: N802
         try:
-            prefix = (self.store.get_settings().get("mqtt") or {}).get("topic_prefix", "chromaflow").strip("/")
+            prefix = self._prefix
             topic = msg.topic
             payload = msg.payload.decode("utf-8", errors="replace").strip()
             if not topic.startswith(prefix + "/"):
@@ -229,16 +249,7 @@ class MqttBridge:
         param = str(data["param"])
         value = data.get("value")
         if value is None:
-            with self.engine.lock:
-                bucket = self.engine.live_param_overrides.get(assignment)
-                if bucket:
-                    layer_bucket = bucket.get(str(layer))
-                    if layer_bucket:
-                        layer_bucket.pop(param, None)
-                        if not layer_bucket:
-                            bucket.pop(str(layer), None)
-                    if not bucket:
-                        self.engine.live_param_overrides.pop(assignment, None)
+            self.engine.clear_effect_param(assignment, layer, param)
             return
         self.engine.set_effect_param(assignment, layer, param, value)
 
@@ -263,8 +274,7 @@ class MqttBridge:
             if not force and fingerprint == self._last_fingerprint and now - self.last_publish_at < 5.0:
                 return
             self._last_fingerprint = fingerprint
-            prefix = cfg.get("topic_prefix", "chromaflow").strip("/")
-            client.publish(f"{prefix}/state", json.dumps(state, default=str), retain=True)
+            client.publish(f"{self._prefix}/state", json.dumps(state, default=str), retain=True)
             self.published_count += 1
             self.last_publish_at = now
         except Exception as exc:  # noqa: BLE001

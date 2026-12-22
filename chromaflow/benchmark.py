@@ -3,11 +3,15 @@
 Measures the full render path (effect evaluation, compositing, device encoding)
 at a target cadence without emitting network packets. Useful for checking the
 30 FPS @ 10,000 samples target on a given host.
+
+``run_effects_benchmark`` times every generator and built-in preset on its own at
+several pixel counts (``chromaflow benchmark --effects``).
 """
 
 from __future__ import annotations
 
 import json
+import shutil
 import tempfile
 import time
 from pathlib import Path
@@ -16,6 +20,7 @@ from typing import Any
 import numpy as np
 
 from . import effects as fx
+from .audio import AudioAnalysis, AudioSnapshot, synth_block
 from .engine import Engine
 from .storage import Store
 
@@ -138,6 +143,79 @@ def run_benchmark(samples: int = 10000, devices: int = 10, seconds: float = 5.0,
         return result
     finally:
         store.close()
+        shutil.rmtree(store.db_path.parent, ignore_errors=True)
+
+
+# --------------------------------------------------------------------------- per-effect timing
+
+EFFECT_SIZES = (1000, 5000, 20000)
+
+
+def benchmark_audio() -> AudioSnapshot:
+    """A snapshot right after a beat of the synthetic music: every audio code path is active."""
+    core = AudioAnalysis()
+    snap = core.snapshot
+    block = 980
+    for i in range(400):
+        snap = core.process(synth_block("music", i * block, block))
+        if i > 200 and snap.beat:
+            break
+    return snap
+
+
+def worst_case_params(gen_type: str) -> dict[str, Any]:
+    """Every integer parameter (counts, octaves, trail samples...) and rate/lifetime at its maximum."""
+    slow = {"rate", "fade", "rise", "decay", "life"}
+    return {s["name"]: s["max"] for s in fx.GENERATORS[gen_type].params
+            if s["name"] != "seed" and (s["type"] == "int" or (s["type"] == "number" and s["name"] in slow))}
+
+
+def _best_cpu_ms(effect: dict[str, Any], coords: np.ndarray, audio: AudioSnapshot, repeats: int) -> float:
+    best = float("inf")
+    for i in range(repeats + 1):  # the first run only warms caches
+        t0 = time.process_time()
+        fx.render_effect(effect, coords, 12.3 + i / 30.0, audio=audio)
+        if i:
+            best = min(best, time.process_time() - t0)
+    return best * 1000.0
+
+
+def run_effects_benchmark(sizes: tuple[int, ...] = EFFECT_SIZES, repeats: int = 5) -> dict[str, Any]:
+    """CPU milliseconds per frame for each generator (default and worst-case params) and preset.
+
+    CPU time and best-of-N are used so results stay comparable on a busy host; wall time on an idle
+    one is about the same because rendering is single threaded.
+    """
+    audio = benchmark_audio()
+    rng = np.random.default_rng(1)
+    clouds = [rng.random((n, 3)) for n in sizes]
+
+    def single(gen_type: str, params: dict[str, Any]) -> dict[str, Any]:
+        return {"loop_duration": 10.0, "layers": [{"type": gen_type, "params": params}]}
+
+    def row(effect: dict[str, Any]) -> list[float]:
+        return [round(_best_cpu_ms(effect, c, audio, repeats), 2) for c in clouds]
+
+    return {
+        "sizes": list(sizes),
+        "generators": {g: row(single(g, {})) for g in fx.GENERATORS},
+        "generators_worst_case": {g: row(single(g, worst_case_params(g))) for g in fx.GENERATORS},
+        "presets": {e["id"]: row(e) for e in fx.preset_effects()},
+        "host": {"python": __import__("sys").version.split()[0], "numpy": np.__version__},
+    }
+
+
+def format_effects_benchmark(result: dict[str, Any]) -> str:
+    """Markdown tables, slowest first."""
+    head = " | ".join(f"{n // 1000}k px" if n >= 1000 else f"{n} px" for n in result["sizes"])
+    out = []
+    for key, title in (("generators", "Generator"), ("generators_worst_case", "Generator (worst case)"),
+                       ("presets", "Preset")):
+        out += [f"| {title} | {head} |", "| --- |" + " ---: |" * len(result["sizes"])]
+        for name, ms in sorted(result[key].items(), key=lambda kv: -kv[1][-1]):
+            out.append(f"| `{name}` | " + " | ".join(f"{v:.1f}" for v in ms) + " |")
+        out.append("")
+    return "\n".join(out)
 
 
 def main() -> None:

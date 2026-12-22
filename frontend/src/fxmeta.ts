@@ -23,6 +23,8 @@ const GENERATOR_FAMILY: Record<string, Family> = {
   // kinetic generators
   melt: "Motion", twirl: "Motion", scroll: "Motion", wobble: "Atmospheric", bounce: "Motion", crawler: "Motion",
   fade: "Atmospheric", pulse: "Motion", strobe: "Party", glitch: "Party",
+  // further spatial generators
+  concentric: "Motion", smoke: "Atmospheric", soap: "Atmospheric", lava_lamp: "Atmospheric", searchlights: "Party",
 };
 
 /** True for a generator that reacts to audio by default (catalog flag, with a fallback while the catalog loads). */

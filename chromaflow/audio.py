@@ -566,6 +566,7 @@ class _FileSource:
 
     def _decode(self, raw: bytes) -> np.ndarray:
         w = self._width
+        raw = raw[: len(raw) - len(raw) % (w * self._channels)]  # truncated file: drop the partial frame
         if w == 1:
             a = (np.frombuffer(raw, dtype=np.uint8).astype(np.float32) - 128.0) / 128.0
         elif w == 2:
@@ -581,19 +582,23 @@ class _FileSource:
     def read(self, n: int) -> np.ndarray:
         if self.ended:
             return np.zeros((n, 2), dtype=np.float32)
-        raw = self._wav.readframes(n)
-        blk = self._decode(raw) if raw else np.zeros((0, min(2, self._channels)), dtype=np.float32)
-        if len(blk) < n:
-            if self.loop:
+        parts: list[np.ndarray] = []
+        got = 0
+        rewound = False
+        while got < n:
+            part = self._decode(self._wav.readframes(n - got))
+            if len(part):
+                parts.append(part)
+                got += len(part)
+                rewound = False
+            elif self.loop and not rewound:  # a second empty read after rewinding means no data at all
                 self._wav.rewind()
-                more = self._wav.readframes(n - len(blk))
-                if more:
-                    blk = np.concatenate([blk, self._decode(more)], axis=0)
-            if len(blk) < n:
-                if not self.loop:
-                    self.ended = True
-                blk = np.concatenate([blk, np.zeros((n - len(blk), blk.shape[1] if blk.ndim == 2 else 2),
-                                                    dtype=np.float32)], axis=0)
+                rewound = True
+            else:
+                self.ended = True
+                parts.append(np.zeros((n - got, min(2, self._channels)), dtype=np.float32))
+                got = n
+        blk = np.concatenate(parts, axis=0)
         return blk
 
     def close(self) -> None:
@@ -626,6 +631,8 @@ class AudioAnalyzer:
     """
 
     STALE_AFTER_S = 1.5
+    ENDED_TAIL_S = 3.0  # keep feeding silence this long after a file ends so meters decay
+    RECONNECT_S = (1.0, 30.0)  # first / longest wait between attempts to reopen a lost device
 
     def __init__(self, *, clock: Callable[[], float] | None = None,
                  sounddevice_loader: Callable[[], Any] | None = None, threaded: bool = True):
@@ -650,6 +657,7 @@ class AudioAnalyzer:
         self._sample_rate: int | None = None
         self._thread: threading.Thread | None = None
         self._stop = threading.Event()
+        self._retired: list[threading.Thread] = []  # stopped workers that may still be winding down
 
     # ------------------------------------------------------------------ settings / lifecycle
 
@@ -657,7 +665,9 @@ class AudioAnalyzer:
         """Apply (possibly changed) audio settings. Never raises; problems land in ``last_error``.
 
         An errored source is only restarted when ``retry`` is true (an explicit user action); the
-        engine's passive re-application on every store revision must not spam failing opens.
+        engine's passive re-application on every store revision must not spam failing opens. The same
+        goes for a file that has played to its end. Never blocks on audio I/O (the engine calls this
+        from the render loop): a replaced worker winds down in the background.
         """
         from .models import AudioSettings  # local import keeps this module model-light
 
@@ -668,13 +678,17 @@ class AudioAnalyzer:
                 self._last_error = f"invalid audio settings: {exc}"
             return
         with self._ctl:
+            with self._lock:
+                if self._state != "error":
+                    self._last_error = None  # an earlier "invalid settings" report is resolved
             self._persisted = cfg
             self._reconcile(retry=retry)
 
     def _effective(self) -> dict[str, Any]:
         eff = dict(self._persisted)
-        if self._override is not None:
-            eff.update(self._override["cfg"])
+        override = self._override  # may be cleared by another thread
+        if override is not None:
+            eff.update(override["cfg"])
             eff["enabled"] = True
             eff["source"] = "synthetic"
         return eff
@@ -697,9 +711,9 @@ class AudioAnalyzer:
             if self._core is not None:
                 self._core.configure(eff)
         alive = self._thread is not None and self._thread.is_alive()
-        errored = self._state == "error"
-        healthy = alive or (not self._threaded and not errored)
-        if sig == self._sig and (healthy or not eff.get("enabled") or (errored and not retry)):
+        stopped = self._state in ("error", "ended")  # needs an explicit retry to start again
+        healthy = stopped or alive or not self._threaded
+        if sig == self._sig and (not eff.get("enabled") or (healthy and not (stopped and retry))):
             return
         self._teardown()
         self._sig = sig
@@ -707,38 +721,47 @@ class AudioAnalyzer:
             return
         self._launch(eff)
 
-    def _teardown(self) -> None:
-        """Stop the worker (joined outside the data lock) and publish silence."""
+    def _teardown(self, wait: bool = False) -> None:
+        """Stop the worker and publish silence. ``wait`` joins it; otherwise it is retired.
+
+        Bumping the generation first makes anything a retiring worker still produces a no-op. The
+        next worker joins the retired ones before opening its source, so two captures never overlap.
+        """
         thread, self._thread = self._thread, None
         self._stop.set()
-        if thread is not None and thread.is_alive() and thread is not threading.current_thread():
-            thread.join(timeout=1.0)
-            if thread.is_alive():  # pragma: no cover - a stuck driver; the thread is a daemon
-                _LOGGER.warning("audio worker did not stop within 1 s; abandoning it")
         with self._lock:
             self._gen += 1
             src, self._source = self._source, None
             self._core = None
             self._snapshot = SILENT
             self._published_at = 0.0
+            self._publish_times.clear()
             self._state = "disabled"
             self._last_error = None
             self._source_info = {}
             self._sample_rate = None
-        if src is not None:
-            try:
-                src.close()
-            except Exception:  # noqa: BLE001
-                pass
+        if thread is not None:
+            self._retired.append(thread)  # the worker closes its own source
+        elif src is not None:
+            src.close()
+        if wait:
+            for t in self._retired:
+                if t is not threading.current_thread():
+                    t.join(timeout=2.0)
+                    if t.is_alive():  # pragma: no cover - a stuck driver; the thread is a daemon
+                        _LOGGER.warning("audio worker did not stop within 2 s; abandoning it")
+        self._retired = [t for t in self._retired if t.is_alive()]
 
     def _fail(self, gen: int, message: str) -> None:
         with self._lock:
             if gen != self._gen:
                 return
+            repeated = self._state == "error" and self._last_error == message
             self._state = "error"
             self._last_error = message
             self._snapshot = SILENT
-        _LOGGER.warning("audio input unavailable: %s", message)
+        if not repeated:
+            _LOGGER.warning("audio input unavailable: %s", message)
 
     def _launch(self, eff: dict[str, Any]) -> None:
         with self._lock:
@@ -771,9 +794,8 @@ class AudioAnalyzer:
             return
         if not self._threaded:
             return
-        target = self._run_device if source is None else self._run_pull
-        t = threading.Thread(target=target, args=(gen, eff, self._stop), name="chromaflow-audio",
-                             daemon=True)
+        t = threading.Thread(target=self._run, args=(gen, eff, self._stop, source, list(self._retired)),
+                             name="chromaflow-audio", daemon=True)
         self._thread = t
         t.start()
 
@@ -781,44 +803,80 @@ class AudioAnalyzer:
         """Stop everything and publish silence. Safe to call repeatedly."""
         with self._ctl:
             self._override = None
-            self._teardown()
+            self._teardown(wait=True)
             self._sig = None
-            with self._lock:
-                self._state = "disabled"
 
     stop = close
 
     # ------------------------------------------------------------------ workers
 
-    def _run_pull(self, gen: int, eff: dict[str, Any], stop: threading.Event) -> None:
-        source = self._source
-        if source is None:
-            return
+    def _run(self, gen: int, eff: dict[str, Any], stop: threading.Event, source: Any,
+             predecessors: list[threading.Thread]) -> None:
+        try:
+            for t in predecessors:  # an exclusive capture device must be closed before it is reopened
+                t.join(timeout=5.0)
+            if stop.is_set():
+                return
+            if source is None:
+                self._run_device(gen, eff, stop)
+            else:
+                self._run_pull(gen, source, stop)
+        except Exception as exc:  # noqa: BLE001
+            self._fail(gen, f"audio source error: {exc}")
+        finally:
+            if source is not None:
+                source.close()
+
+    def _run_pull(self, gen: int, source: Any, stop: threading.Event) -> None:
         sr = source.sample_rate
         block = int(min(2048, max(128, sr / BLOCK_HZ)))
         due = time.monotonic()
-        try:
-            while not stop.is_set():
-                data = source.read(block)
-                self._feed(gen, data)
-                if getattr(source, "ended", False):
+        ended_at: float | None = None
+        while not stop.is_set():
+            self._feed(gen, source.read(block))
+            now = time.monotonic()
+            if getattr(source, "ended", False):
+                if ended_at is None:
+                    ended_at = now
                     with self._lock:
                         if gen == self._gen:
                             self._state = "ended"
-                due += block / sr
-                wait = due - time.monotonic()
-                if wait < -0.25:
-                    due = time.monotonic()
-                    wait = 0.0
-                if wait > 0.0:
-                    stop.wait(wait)
-        except Exception as exc:  # noqa: BLE001
-            self._fail(gen, f"audio source error: {exc}")
+                elif now - ended_at > self.ENDED_TAIL_S:
+                    return  # nothing left to play: do not analyse silence forever
+            due += block / sr
+            wait = due - now
+            if wait < -0.25:
+                due = now
+            elif wait > 0.0:
+                stop.wait(wait)
 
     def _run_device(self, gen: int, eff: dict[str, Any], stop: threading.Event) -> None:
+        """Capture until stopped; reopen with backoff when a device that worked goes away."""
+        first, longest = self.RECONNECT_S
+        delay = first
+        had_audio = False
+        while not stop.is_set():
+            opened_before = self._frames
+            try:
+                self._capture(gen, eff, stop)
+                return
+            except AudioUnavailable as exc:
+                self._fail(gen, str(exc))
+            except Exception as exc:  # noqa: BLE001 - PortAudioError etc.
+                self._fail(gen, f"audio capture failed: {exc}")
+            if self._frames > opened_before:
+                had_audio, delay = True, first
+            elif not had_audio:
+                return  # never delivered audio: a setup problem, wait for an explicit retry
+            stop.wait(delay)
+            delay = min(delay * 2.0, longest)
+
+    def _capture(self, gen: int, eff: dict[str, Any], stop: threading.Event) -> None:
         stream = None
         try:
             sd = self._load_sd()
+            devices = sd.query_devices()
+            inputs =            sd = self._load_sd()
             devices = sd.query_devices()
             inputs = [d for d in devices if d.get("max_input_channels", 0) > 0]
             if not inputs:
@@ -859,12 +917,10 @@ class AudioAnalyzer:
             with self._lock:
                 if gen == self._gen:
                     self._state = "running"
+                    self._last_error = None
             while not stop.wait(0.25):
-                pass
-        except AudioUnavailable as exc:
-            self._fail(gen, str(exc))
-        except Exception as exc:  # noqa: BLE001 - PortAudioError etc.
-            self._fail(gen, f"audio capture failed: {exc}")
+                if getattr(stream, "active", True) is False:
+                    raise AudioUnavailable("audio capture stopped; the device may have been disconnected")
         finally:
             if stream is not None:
                 try:
@@ -941,7 +997,9 @@ class AudioAnalyzer:
     def _check_override(self) -> None:
         ov = self._override
         if ov is not None and self._clock() >= ov["until"]:
-            self.stop_synthetic_test()
+            with self._ctl:
+                if self._override is ov:  # not replaced by a new test meanwhile
+                    self.stop_synthetic_test()
 
     # ------------------------------------------------------------------ introspection
 

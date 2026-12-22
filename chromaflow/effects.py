@@ -13,8 +13,10 @@ t): identical inputs always produce identical colors.
 from __future__ import annotations
 
 import math
+from bisect import bisect_right
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from functools import lru_cache
 from typing import Any
 
 import numpy as np
@@ -53,11 +55,18 @@ def rgb_to_hex(rgb_srgb: np.ndarray) -> str:
     return f"#{v[0]:02x}{v[1]:02x}{v[2]:02x}"
 
 
-def _stops(palette: list[dict[str, Any]]) -> tuple[np.ndarray, np.ndarray]:
-    stops = sorted(palette, key=lambda s: s["pos"])
-    pos = np.array([float(s["pos"]) for s in stops], dtype=float)
-    cols = np.array([hex_to_linear(s["color"]) for s in stops], dtype=float)
+@lru_cache(maxsize=512)
+def _stops_cached(key: tuple[tuple[float, str], ...]) -> tuple[np.ndarray, np.ndarray]:
+    stops = sorted(key, key=lambda s: s[0])
+    pos = np.array([s[0] for s in stops], dtype=float)
+    cols = np.array([hex_to_linear(s[1]) for s in stops], dtype=float)
+    pos.setflags(write=False)
+    cols.setflags(write=False)
     return pos, cols
+
+
+def _stops(palette: list[dict[str, Any]]) -> tuple[np.ndarray, np.ndarray]:
+    return _stops_cached(tuple((float(s["pos"]), s["color"]) for s in palette))
 
 
 def sample_palette(palette: list[dict[str, Any]], pos: np.ndarray | float) -> np.ndarray:
@@ -71,6 +80,33 @@ def sample_palette(palette: list[dict[str, Any]], pos: np.ndarray | float) -> np
         out = np.tile(stops_col[0], (len(flat), 1))
     else:
         out = np.stack([np.interp(flat, stops_pos, stops_col[:, c]) for c in range(3)], axis=1)
+    return out.reshape(pos.shape + (3,))
+
+
+# Fraction of the cycle used to blend a palette's last color back into its first.
+_CYCLE_SEAM = 0.1
+
+
+@lru_cache(maxsize=512)
+def _cyclic_stops_cached(key: tuple[tuple[float, str], ...]) -> tuple[np.ndarray, np.ndarray]:
+    pos, cols = _stops_cached(key)
+    if np.allclose(cols[0], cols[-1]):
+        return pos, cols
+    return np.append(pos * (1.0 - _CYCLE_SEAM), 1.0), np.vstack([cols, cols[:1]])
+
+
+def sample_palette_cyclic(palette: list[dict[str, Any]], pos: np.ndarray | float) -> np.ndarray:
+    """Sample a palette as a closed loop (any real ``pos``, period 1). Returns (N,3) linear RGB.
+
+    Palettes that already end on their first color are unchanged. Others blend back over the last
+    ``_CYCLE_SEAM`` of the cycle; otherwise a slowly cycling room would flash at every wrap.
+    """
+    if not palette:
+        raise ValidationError("palette must contain at least one color stop")
+    pos = np.asarray(pos, dtype=float) % 1.0
+    stops_pos, stops_col = _cyclic_stops_cached(tuple((float(s["pos"]), s["color"]) for s in palette))
+    flat = pos.ravel()
+    out = np.stack([np.interp(flat, stops_pos, stops_col[:, c]) for c in range(3)], axis=1)
     return out.reshape(pos.shape + (3,))
 
 
@@ -129,6 +165,8 @@ PALETTES: dict[str, dict[str, Any]] = {
                                                    (1.0, "#b04dff")])},
     "gold": {"name": "Gold", "stops": _p([(0.0, "#1a0e00"), (0.4, "#a86b00"), (0.75, "#ffc83d"),
                                           (1.0, "#fff6d6")])},
+    "smoke": {"name": "Smoke", "stops": _p([(0.0, "#05060a"), (0.35, "#3a4252"), (0.7, "#97a3b8"),
+                                            (1.0, "#f4f1ea")])},
 }
 
 
@@ -178,24 +216,32 @@ def direction_vector(params: dict[str, Any]) -> np.ndarray:
 # --------------------------------------------------------------------------- noise
 
 
-def _hash_u32(n: np.ndarray) -> np.ndarray:
-    n = n.astype(np.uint64) & np.uint64(0xFFFFFFFF)
-    n = (n ^ (n >> np.uint64(16))) * np.uint64(0x45D9F3B)
-    n = n & np.uint64(0xFFFFFFFF)
-    n = (n ^ (n >> np.uint64(16))) * np.uint64(0x45D9F3B)
-    n = n & np.uint64(0xFFFFFFFF)
-    n = n ^ (n >> np.uint64(16))
-    return (n & np.uint64(0xFFFFFFFF)).astype(float) / 4294967295.0
+_U = np.uint32
+_HK = (_U(374761393), _U(668265263), _U(1274126177))  # per-axis lattice multipliers
+_HM = _U(0x45D9F3B)
+
+
+def _low32(v: np.ndarray) -> np.ndarray:
+    """Low 32 bits of integer-valued coordinates (negative values wrap)."""
+    return v.astype(np.int64).astype(_U)
+
+
+def _mix_u32(n: np.ndarray) -> np.ndarray:
+    """Finalise 32-bit hashes to floats in 0..1. Overwrites ``n``; uint32 math wraps by design."""
+    n ^= n >> _U(16)
+    n *= _HM
+    n ^= n >> _U(16)
+    n *= _HM
+    n ^= n >> _U(16)
+    return n / 4294967295.0
+
+
+def _seed_u32(seed: int) -> np.uint32:
+    return _U((int(seed) * 2246822519) & 0xFFFFFFFF)
 
 
 def _lattice_hash(ix: np.ndarray, iy: np.ndarray, iz: np.ndarray, seed: int) -> np.ndarray:
-    n = (
-        ix.astype(np.int64) * 374761393
-        + iy.astype(np.int64) * 668265263
-        + iz.astype(np.int64) * 1274126177
-        + int(seed) * 2246822519
-    ).astype(np.uint64)
-    return _hash_u32(n)
+    return _mix_u32(_low32(ix) * _HK[0] + _low32(iy) * _HK[1] + _low32(iz) * _HK[2] + _seed_u32(seed))
 
 
 def value_noise(points: np.ndarray, seed: int = 1) -> np.ndarray:
@@ -204,26 +250,33 @@ def value_noise(points: np.ndarray, seed: int = 1) -> np.ndarray:
     if len(pts) == 0:
         return np.zeros(0, dtype=float)
     f = np.floor(pts)
-    i = f.astype(np.int64)
     frac = pts - f
     u = frac * frac * (3.0 - 2.0 * frac)
-    ix, iy, iz = i[:, 0], i[:, 1], i[:, 2]
     ux, uy, uz = u[:, 0], u[:, 1], u[:, 2]
-
-    def corner(dx: int, dy: int, dz: int) -> np.ndarray:
-        return _lattice_hash(ix + dx, iy + dy, iz + dz, seed)
-
-    c000, c100 = corner(0, 0, 0), corner(1, 0, 0)
-    c010, c110 = corner(0, 1, 0), corner(1, 1, 0)
-    c001, c101 = corner(0, 0, 1), corner(1, 0, 1)
-    c011, c111 = corner(0, 1, 1), corner(1, 1, 1)
-    x00 = c000 + (c100 - c000) * ux
-    x10 = c010 + (c110 - c010) * ux
-    x01 = c001 + (c101 - c001) * ux
-    x11 = c011 + (c111 - c011) * ux
-    y0 = x00 + (x10 - x00) * uy
-    y1 = x01 + (x11 - x01) * uy
-    return y0 + (y1 - y0) * uz
+    # The 8 corners share their per-axis hash terms: moving one cell adds that axis' multiplier.
+    ix, iy, iz = _low32(f[:, 0]), _low32(f[:, 1]), _low32(f[:, 2])
+    hx0 = ix * _HK[0] + _seed_u32(seed)
+    hx1 = hx0 + _HK[0]
+    hy0 = iy * _HK[1]
+    hz0 = iz * _HK[2]
+    planes = []
+    for hz in (hz0, hz0 + _HK[2]):
+        rows = []
+        for hy in (hy0 + hz, hy0 + _HK[1] + hz):
+            a = _mix_u32(hx0 + hy)
+            b = _mix_u32(hx1 + hy)
+            b -= a
+            b *= ux
+            b += a
+            rows.append(b)
+        rows[1] -= rows[0]
+        rows[1] *= uy
+        rows[1] += rows[0]
+        planes.append(rows[1])
+    planes[1] -= planes[0]
+    planes[1] *= uz
+    planes[1] += planes[0]
+    return planes[1]
 
 
 def fbm(points: np.ndarray, seed: int, octaves: int = 3, scale: float = 1.0,
@@ -292,6 +345,16 @@ class Ctx:
     # Immutable audio analysis shared by every layer of a frame. Defaults to deterministic
     # silence (zero levels, no beat) so non-audio callers and tests need not supply it.
     audio: AudioSnapshot = SILENT
+    # Instantaneous values of keyframed rate parameters (``p`` holds their running average, see
+    # Generator.rates). Only event generators that convert phase back to seconds need these.
+    now: dict[str, float] = field(default_factory=dict)
+
+
+# Parameters that multiply time (rates) or divide it (periods). Animating one of these must advance
+# the motion by its integral: evaluating speed(t) * t directly makes the pattern lurch by speed'(t) * t,
+# i.e. ever more violently the longer the engine has been running.
+_RATE_NAMES = frozenset({"speed", "hue_speed", "rotation", "rate", "drift", "fall", "base_speed"})
+_PERIOD_NAMES = frozenset({"period", "cycle_seconds", "palette_cycle_seconds", "fade_seconds"})
 
 
 @dataclass
@@ -304,6 +367,12 @@ class Generator:
     palette_default: str | None = None
     keyframe_params: tuple[str, ...] = ()
     audio: bool = False  # reacts to the audio snapshot (shown with an AUDIO badge in the GUI)
+    # Parameters integrated over time when keyframed; None = every parameter in _RATE_NAMES.
+    rates: tuple[str, ...] | None = None
+
+    def __post_init__(self) -> None:
+        if self.rates is None:
+            self.rates = tuple(s["name"] for s in self.params if s["name"] in _RATE_NAMES)
 
 
 # --------------------------------------------------------------------------- generators
@@ -328,8 +397,7 @@ def _g_palette_cycle(ctx: Ctx) -> np.ndarray:
         s = (x + y + z) / 3.0
     else:
         s = np.zeros(len(ctx.coords))
-    pos = (ctx.t / p["cycle_seconds"] + p["offset"] + s * p["span"]) % 1.0
-    return sample_palette(ctx.palette, pos)
+    return sample_palette_cyclic(ctx.palette, ctx.t / p["cycle_seconds"] + p["offset"] + s * p["span"])
 
 
 def _hsv_to_rgb(h: np.ndarray, s: np.ndarray, v: np.ndarray) -> np.ndarray:
@@ -393,13 +461,18 @@ def _dir_projection(coords: np.ndarray, params: dict[str, Any]) -> tuple[np.ndar
     return s, float(s.min()), max(float(s.max() - s.min()), 1e-6)
 
 
-def _spatial_palette_pos(s: np.ndarray, s_min: float, span: float, p: dict[str, Any],
-                         t: float) -> np.ndarray:
-    pos = (s - s_min) / span * p["palette_span"] + p["palette_offset"]
-    cyc = p.get("palette_cycle_seconds", 0.0)
+def _palette_travel(ctx: Ctx, pos: np.ndarray) -> np.ndarray:
+    """Palette color for a spatial position, optionally cycling over time (palette_cycle_seconds)."""
+    cyc = ctx.p.get("palette_cycle_seconds", 0.0)
     if cyc and cyc > 0:
-        pos = pos + t / cyc
-    return pos % 1.0
+        return sample_palette_cyclic(ctx.palette, pos + ctx.t / cyc)
+    # Static: only positions beyond the palette wrap, so a full span ends on the last color
+    # instead of showing the first one on the final pixel.
+    return sample_palette(ctx.palette, np.where((pos < 0.0) | (pos > 1.0), pos % 1.0, pos))
+
+
+def _spatial_palette(ctx: Ctx, s: np.ndarray, s_min: float, span: float) -> np.ndarray:
+    return _palette_travel(ctx, (s - s_min) / span * ctx.p["palette_span"] + ctx.p["palette_offset"])
 
 
 def _g_wave(ctx: Ctx) -> np.ndarray:
@@ -411,9 +484,7 @@ def _g_wave(ctx: Ctx) -> np.ndarray:
     phase_pos = (s - s_min) / p["wavelength"] - p["speed"] * ctx.t + p["phase"]
     wave = (0.5 + 0.5 * np.cos(2.0 * math.pi * phase_pos)) ** p["sharpness"]
     b = np.clip(p["base"] + p["amplitude"] * wave, 0.0, 1.0)
-    pos = _spatial_palette_pos(s, s_min, span, p, ctx.t)
-    col = sample_palette(ctx.palette, pos)
-    return col * b[:, None]
+    return _spatial_palette(ctx, s, s_min, span) * b[:, None]
 
 
 def _g_wipe(ctx: Ctx) -> np.ndarray:
@@ -423,13 +494,13 @@ def _g_wipe(ctx: Ctx) -> np.ndarray:
         return np.zeros((0, 3))
     s, s_min, span = _dir_projection(ctx.coords, p)
     q = (s - s_min) / span
-    progress = (p["speed"] * ctx.t + p["phase"]) % 1.0
     width = max(p["width"], 1e-3)
+    # Travel one edge width past the end so the fill completes before the next sweep starts.
+    progress = ((p["speed"] * ctx.t + p["phase"]) % 1.0) * (1.0 + width)
     raw = np.clip((progress - q) / width, 0.0, 1.0)
     intensity = raw * raw * (3.0 - 2.0 * raw)
     b = np.clip(p["base"] + p["amplitude"] * intensity, 0.0, 1.0)
-    pos = _spatial_palette_pos(s, s_min, span, p, ctx.t)
-    return sample_palette(ctx.palette, pos) * b[:, None]
+    return _spatial_palette(ctx, s, s_min, span) * b[:, None]
 
 
 def _g_chase(ctx: Ctx) -> np.ndarray:
@@ -444,8 +515,7 @@ def _g_chase(ctx: Ctx) -> np.ndarray:
     duty = max(p["duty"], 0.02)
     pulse = np.where(cell_pos < duty, 0.5 - 0.5 * np.cos(2.0 * math.pi * cell_pos / duty), 0.0)
     b = np.clip(p["base"] + p["amplitude"] * pulse, 0.0, 1.0)
-    pos = _spatial_palette_pos(s, s_min, span, p, ctx.t)
-    return sample_palette(ctx.palette, pos) * b[:, None]
+    return _spatial_palette(ctx, s, s_min, span) * b[:, None]
 
 
 def _g_radial_pulse(ctx: Ctx) -> np.ndarray:
@@ -460,11 +530,7 @@ def _g_radial_pulse(ctx: Ctx) -> np.ndarray:
     phase_pos = (dist - d_min) / p["wavelength"] - p["speed"] * ctx.t + p["phase"]
     ring = (0.5 + 0.5 * np.cos(2.0 * math.pi * phase_pos)) ** p["sharpness"]
     b = np.clip(p["base"] + p["amplitude"] * ring, 0.0, 1.0)
-    pos = (dist - d_min) / span * p["palette_span"] + p["palette_offset"]
-    cyc = p.get("palette_cycle_seconds", 0.0)
-    if cyc and cyc > 0:
-        pos = pos + ctx.t / cyc
-    return sample_palette(ctx.palette, pos % 1.0) * b[:, None]
+    return _spatial_palette(ctx, dist, d_min, span) * b[:, None]
 
 
 def _g_breathe(ctx: Ctx) -> np.ndarray:
@@ -485,11 +551,7 @@ def _g_breathe(ctx: Ctx) -> np.ndarray:
         q = ctx.coords.sum(axis=1) / 3.0
     else:
         q = np.zeros(n)
-    pos = (p["palette_offset"] + q * p["palette_span"]) % 1.0
-    cyc = p.get("palette_cycle_seconds", 0.0)
-    if cyc and cyc > 0:
-        pos = (pos + ctx.t / cyc) % 1.0
-    return sample_palette(ctx.palette, pos) * np.full(n, level)[:, None]
+    return _palette_travel(ctx, p["palette_offset"] + q * p["palette_span"]) * level
 
 
 def _g_plasma(ctx: Ctx) -> np.ndarray:
@@ -566,15 +628,15 @@ def _g_lightning(ctx: Ctx) -> np.ndarray:
         return np.zeros((0, 3))
     x, y, z = ctx.coords.T
     rate = p["rate"]
+    rate_now = ctx.now.get("rate", rate)
     decay = p["decay"]
     seed = int(p["seed"])
     radius = max(p["radius"], 1e-3)
     brightness = np.full(n, p["base"], dtype=float)
     k = int(math.floor(ctx.t * rate))
-    lookback = int(math.ceil(decay * 6.0 * rate)) + 2
+    lookback = int(math.ceil(decay * 6.0 * rate_now)) + 2
     for j in range(k - lookback, k + 1):
-        start = (j + _hash01(seed, j, 1)) / rate
-        dt = ctx.t - start
+        dt = (ctx.t * rate - (j + _hash01(seed, j, 1))) / rate_now
         if dt < 0 or dt > decay * 6.0:
             continue
         amp = 0.45 + 0.55 * _hash01(seed, j, 2)
@@ -612,8 +674,7 @@ def _g_rotate(ctx: Ctx) -> np.ndarray:
     beam = np.clip((beam - (1.0 - p["width"])) / max(p["width"], 1e-3), 0.0, 1.0)
     beam = beam * beam * (3.0 - 2.0 * beam)
     b = np.clip(p["base"] + p["amplitude"] * beam, 0.0, 1.0)
-    pos = (ang * p["palette_span"] + p["palette_offset"]) % 1.0
-    return sample_palette(ctx.palette, pos) * b[:, None]
+    return sample_palette_cyclic(ctx.palette, ang * p["palette_span"] + p["palette_offset"]) * b[:, None]
 
 
 def _g_noise(ctx: Ctx) -> np.ndarray:
@@ -695,6 +756,37 @@ def _scaled(col: np.ndarray, b: np.ndarray) -> np.ndarray:
     return col * b[:, None]
 
 
+def _lanes(c: np.ndarray, count: float) -> np.ndarray:
+    """Coordinate in lane units (``count`` lanes across 0..1).
+
+    An axis without extent is snapped to the middle of its lane. Flat panels and strips normalise
+    their missing axes to exactly 0.5, which for an even lane count is the dark gap between two
+    lanes: without this, rain or meteors on a wall panel are nearly or completely black.
+    """
+    scaled = c * count
+    if len(c) and float(np.ptp(c)) < 1e-9:
+        return np.full(len(c), math.floor(float(scaled[0])) + 0.5)
+    return scaled
+
+
+def splat(coords: np.ndarray, centers: np.ndarray, sigma: float, colors: np.ndarray) -> np.ndarray:
+    """Sum of gaussian blobs: (N,D) points, (K,D) centers, (K,3) colors -> (N,3)."""
+    # |a-b|^2 expanded into matrix products, in cache-sized blocks: large (N,K) temporaries cost more in
+    # page faults and BLAS thread hand-offs than the arithmetic itself.
+    k2 = np.einsum("ij,ij->i", centers, centers)
+    twice = -2.0 * centers.T
+    out = np.empty((len(coords), 3))
+    for i in range(0, len(coords), 512):
+        block = coords[i:i + 512]
+        d2 = block @ twice
+        d2 += np.einsum("ij,ij->i", block, block)[:, None]
+        d2 += k2
+        np.maximum(d2, 0.0, out=d2)  # rounding can dip just below zero
+        d2 *= -0.5 / (sigma * sigma)
+        out[i:i + 512] = np.exp(d2, out=d2) @ colors
+    return out
+
+
 def _streak_field(coords: np.ndarray, d: np.ndarray, t: float, lanes: int, speed: float,
                   tail: float, density: float, jitter: float, seed: int) -> dict[str, np.ndarray]:
     """Seeded streaks travelling along ``d`` in a lattice of lanes.
@@ -708,19 +800,25 @@ def _streak_field(coords: np.ndarray, d: np.ndarray, t: float, lanes: int, speed
     hi = float(np.maximum(d, 0.0).sum())
     sn = (coords @ d - lo) / max(hi - lo, 1e-6)
     e1, e2 = _perp_basis(d)
-    ca = (coords @ e1) * lanes
-    cb = (coords @ e2) * lanes
+    ca = _lanes(coords @ e1, lanes)
+    cb = _lanes(coords @ e2, lanes)
     ia, ib = np.floor(ca), np.floor(cb)
     zero = np.zeros(n)
     h_phase = _lattice_hash(ia, ib, zero, seed)
     h_speed = _lattice_hash(ia, ib, zero, seed + 57)
     h_on = _lattice_hash(ia, ib, zero, seed + 31)
+    threshold = density
+    if density > 0.0 and (np.ptp(ia) == 0 or np.ptp(ib) == 0):
+        # A panel or strip only crosses one row of lanes: too few for "hash < density" to be a fair
+        # draw (an unlucky seed leaves them all dark), so light exactly that share of them.
+        present = np.unique(h_on)
+        threshold = float(present[math.ceil(density * len(present)) - 1]) + 1e-12
     cyc = (t * speed * (1.0 + jitter * (2.0 * h_speed - 1.0)) + h_phase) % 1.0
     head = cyc * (1.0 + tail)
     behind = head - sn
     fa, fb = ca - ia - 0.5, cb - ib - 0.5
     return {"sn": sn, "behind": behind, "hash": h_phase, "r2": fa * fa + fb * fb,
-            "on": h_on < density, "head": head}
+            "on": h_on < threshold, "head": head}
 
 
 # --------------------------------------------------------------------------- generators (v2)
@@ -761,14 +859,14 @@ def _g_fireworks(ctx: Ctx) -> np.ndarray:
         return np.zeros((0, 3))
     x, y, z = ctx.coords.T
     rate, seed = p["rate"], int(p["seed"])
+    rate_now = ctx.now.get("rate", rate)
     rise, fade, radius = p["rise"], p["fade"], p["radius"]
     life = rise + fade * 4.0
     sparks = int(p["sparks"])
     k = int(math.floor(ctx.t * rate))
     out = np.zeros((n, 3))
-    for j in range(k - int(math.ceil(life * rate)) - 2, k + 1):
-        start = (j + 0.8 * _hash01(seed, j, 1)) / rate
-        dt = ctx.t - start
+    for j in range(k - int(math.ceil(life * rate_now)) - 2, k + 1):
+        dt = (ctx.t * rate - (j + 0.8 * _hash01(seed, j, 1))) / rate_now
         if dt < 0.0 or dt > life:
             continue
         hx = 0.15 + 0.7 * _hash01(seed, j, 3)
@@ -782,7 +880,7 @@ def _g_fireworks(ctx: Ctx) -> np.ndarray:
             ry = hy * frac ** 1.6
             lat2 = (x - hx) ** 2 + (z - hz) ** 2
             head = np.exp(-(lat2 + (y - ry) ** 2) / (2.0 * 0.035 ** 2))
-            trail = (y <= ry) * np.exp(-(ry - y) / 0.12) * np.exp(-lat2 / (2.0 * 0.025 ** 2))
+            trail = (y <= ry) * np.exp(-np.maximum(ry - y, 0.0) / 0.12) * np.exp(-lat2 / (2.0 * 0.025 ** 2))
             glow = np.clip(head + 0.45 * trail, 0.0, 1.0) * (0.5 + 0.5 * frac)
             warm = 0.5 * c1 + 0.5 * np.array([1.0, 0.75, 0.4])
             out += _scaled(np.tile(warm, (n, 1)), glow)
@@ -910,7 +1008,7 @@ def _g_matrix_rain(ctx: Ctx) -> np.ndarray:
     cols, rows = int(p["columns"]), int(p["rows"])
     x, y, z = ctx.coords.T
     q = y if p["reverse"] else 1.0 - y
-    cx, cz = x * cols, z * cols
+    cx, cz = _lanes(x, cols), _lanes(z, cols)
     ix, iz = np.floor(cx), np.floor(cz)
     h1 = _lattice_hash(ix, iz, np.zeros(n), seed)
     h2 = _lattice_hash(ix, iz, np.zeros(n), seed + 11)
@@ -969,7 +1067,7 @@ def _g_embers(ctx: Ctx) -> np.ndarray:
     for layer, (dens_mul, spd_mul) in enumerate(((1.0, 1.0), (0.55, 0.65))):
         dens = p["density"] * dens_mul
         s0 = seed + layer * 101
-        q = np.stack([x, y - ctx.t * p["speed"] * spd_mul, z], axis=1) * dens
+        q = np.stack([_lanes(x, dens), (y - ctx.t * p["speed"] * spd_mul) * dens, _lanes(z, dens)], axis=1)
         cell = np.floor(q)
         frac = q - cell
         ix, iy, iz = cell[:, 0], cell[:, 1], cell[:, 2]
@@ -1060,7 +1158,7 @@ def _g_confetti(ctx: Ctx) -> np.ndarray:
     dens = p["density"]
     x, y, z = ctx.coords.T
     flutter = p["flutter"] * 0.05 * np.sin(_TWO_PI * (0.6 * ctx.t + y * 2.5 + z))
-    q = np.stack([x + flutter, y + p["fall"] * ctx.t, z], axis=1) * dens
+    q = np.stack([_lanes(x + flutter, dens), (y + p["fall"] * ctx.t) * dens, _lanes(z, dens)], axis=1)
     cell = np.floor(q)
     frac = q - cell
     ix, iy, iz = cell[:, 0], cell[:, 1], cell[:, 2]
@@ -1486,7 +1584,7 @@ _register(Generator(
         P_bool("reverse", "Rise instead of fall", False),
         P_int("seed", "Seed", 1, 0, 9999),
     ],
-    _g_matrix_rain, palette_default="matrix",
+    _g_matrix_rain, palette_default="matrix", rates=("speed", "flicker"),
     keyframe_params=("speed", "tail", "flicker", "head_glow"),
 ))
 _register(Generator(
@@ -1615,16 +1713,13 @@ _register(Generator(
         P_number("twist", "Twist", 0.15, -2.0, 2.0, 0.01),
         P_number("glow", "Line glow", 0.25, 0.03, 1.0, 0.01),
     ],
-    _g_tunnel, palette_default="neon",
+    _g_tunnel, palette_default="neon", rates=("speed", "twist"),
     keyframe_params=("rings", "speed", "twist", "glow"),
 ))
 
-# Fix palette defaults referencing non-existent names.
-GENERATORS["radial_pulse"].palette_default = "aurora"
-
-# Audio-reactive and kinetic generator families register themselves into GENERATORS. They are
+# Audio-reactive, kinetic and further spatial generator families register themselves into GENERATORS. They are
 # imported here (after the shared helpers and the registry exist) to avoid a circular import.
-from . import effects_audio, effects_kinetic  # noqa: E402,F401
+from . import effects_audio, effects_kinetic, effects_spatial  # noqa: E402,F401
 
 BLEND_MODES = [
     {"value": "normal", "label": "Normal (replace)"},
@@ -1644,12 +1739,18 @@ BLEND_MODE_NAMES = frozenset(m["value"] for m in BLEND_MODES)
 # --------------------------------------------------------------------------- validation
 
 
+VEC3_LIMIT = 1.0e4
+
+
 def _coerce_param(spec: dict[str, Any], value: Any, name: str) -> Any:
     t = spec["type"]
     if t in ("number", "int"):
         if isinstance(value, bool) or not isinstance(value, (int, float)):
             raise ValidationError(f"parameter {name} must be a number")
-        v = float(value)
+        try:
+            v = float(value)
+        except OverflowError as exc:  # JSON integers are unbounded
+            raise ValidationError(f"parameter {name} must be finite") from exc
         if not math.isfinite(v):
             raise ValidationError(f"parameter {name} must be finite")
         if v < spec["min"] - 1e-9 or v > spec["max"] + 1e-9:
@@ -1677,9 +1778,12 @@ def _coerce_param(spec: dict[str, Any], value: Any, name: str) -> Any:
             raise ValidationError(f"parameter {name} must be [x, y, z]")
         out = []
         for c in value:
-            if isinstance(c, bool) or not isinstance(c, (int, float)) or not math.isfinite(float(c)):
+            if isinstance(c, bool) or not isinstance(c, (int, float)):
                 raise ValidationError(f"parameter {name} must contain finite numbers")
-            out.append(float(c))
+            if isinstance(c, float) and not math.isfinite(c):
+                raise ValidationError(f"parameter {name} must contain finite numbers")
+            # Points live around the 0..1 volume; clamping keeps squared distances finite.
+            out.append(float(max(-VEC3_LIMIT, min(VEC3_LIMIT, c))))
         return out
     if t == "palette":
         if not isinstance(value, str):
@@ -1775,28 +1879,24 @@ def generator_catalog() -> list[dict[str, Any]]:
 # --------------------------------------------------------------------------- keyframes & render
 
 
-def eval_keyframes(kfs: list[dict[str, Any]], t: float, loop_duration: float) -> float:
-    """Evaluate keyframes cyclically in [0, loop_duration) with smooth wraparound."""
+def _sorted_keyframes(kfs: list[dict[str, Any]]) -> list[dict[str, Any]]:
     if not kfs:
         raise ValidationError("empty keyframe list")
+    return sorted(kfs, key=lambda k: k["t"])
+
+
+def eval_keyframes(kfs: list[dict[str, Any]], t: float, loop_duration: float) -> float:
+    """Evaluate keyframes cyclically in [0, loop_duration) with smooth wraparound.
+
+    A keyframe takes effect exactly at its own time; of several at one time the last wins.
+    """
+    ks = _sorted_keyframes(kfs)
     loop = max(float(loop_duration), 1e-6)
     tt = float(t) % loop
-    ks = sorted(kfs, key=lambda k: k["t"])
-    if len(ks) == 1:
-        return float(ks[0]["value"])
-    if tt <= ks[0]["t"]:
-        prev, nxt = ks[-1], ks[0]
-        prev_t, next_t = prev["t"] - loop, nxt["t"]
-    elif tt >= ks[-1]["t"]:
-        prev, nxt = ks[-1], ks[0]
-        prev_t, next_t = prev["t"], nxt["t"] + loop
-    else:
-        prev, nxt = ks[0], ks[-1]
-        for i in range(len(ks) - 1):
-            if ks[i]["t"] <= tt <= ks[i + 1]["t"]:
-                prev, nxt = ks[i], ks[i + 1]
-                break
-        prev_t, next_t = prev["t"], nxt["t"]
+    i = bisect_right([k["t"] for k in ks], tt) - 1  # -1: before the first one, i.e. wrapping
+    prev, nxt = ks[i], ks[(i + 1) % len(ks)]
+    prev_t = prev["t"] - loop if i < 0 else prev["t"]
+    next_t = nxt["t"] + loop if i == len(ks) - 1 else nxt["t"]
     span = next_t - prev_t
     u = 0.0 if span <= 1e-9 else (tt - prev_t) / span
     easing = prev.get("easing", "linear")
@@ -1805,6 +1905,66 @@ def eval_keyframes(kfs: list[dict[str, Any]], t: float, loop_duration: float) ->
     elif easing == "ease_in_out":
         u = u * u * (3.0 - 2.0 * u)
     return float(prev["value"] + (nxt["value"] - prev["value"]) * u)
+
+
+_GAUSS_X, _GAUSS_W = np.polynomial.legendre.leggauss(12)
+
+
+def _integrate(f: Callable[[float], float], bounds: list[float]) -> float:
+    """Gauss-Legendre per smooth piece: exact for the eased polynomials, ample for reciprocals."""
+    total = 0.0
+    for a, b in zip(bounds[:-1], bounds[1:], strict=True):
+        half = 0.5 * (b - a)
+        if half > 0.0:
+            total += half * sum(w * f(a + half * (1.0 + x)) for x, w in zip(_GAUSS_X, _GAUSS_W, strict=True))
+    return total
+
+
+@lru_cache(maxsize=512)
+def _loop_integral(key: tuple[tuple[float, float, str], ...], loop: float, reciprocal: bool) -> float:
+    return integrate_keyframes([{"t": t, "value": v, "easing": e} for t, v, e in key], loop, loop,
+                               reciprocal=reciprocal, _whole=True)
+
+
+def integrate_keyframes(kfs: list[dict[str, Any]], t: float, loop_duration: float, *,
+                        reciprocal: bool = False, _whole: bool = False) -> float:
+    """Integral over [0, t] of the looping keyframed value, or of 1/value (0 where value is 0)."""
+    ks = _sorted_keyframes(kfs)
+    loop = max(float(loop_duration), 1e-6)
+
+    def f(x: float) -> float:
+        v = eval_keyframes(ks, x, loop)
+        if reciprocal:
+            return 1.0 / v if v > 1e-9 else 0.0
+        return v
+
+    if _whole:
+        cycles, rest = 0.0, loop
+    else:
+        cycles, rest = divmod(float(t), loop)
+    inner = [k["t"] for k in ks if 0.0 < k["t"] < rest]
+    total = _integrate(f, [0.0, *inner, rest])
+    if cycles:
+        key = tuple((float(k["t"]), float(k["value"]), k.get("easing", "linear")) for k in ks)
+        total += cycles * _loop_integral(key, loop, reciprocal)
+    return total
+
+
+def _keyframed_param(gen: Generator, name: str, kfs: list[dict[str, Any]], t: float,
+                     loop: float) -> tuple[float, float]:
+    """(value for ``p``, instantaneous value) of a keyframed parameter at time ``t``.
+
+    For rates and periods the first is the running average, chosen so the generator's own
+    ``t * rate`` / ``t / period`` equals the true accumulated phase.
+    """
+    value = eval_keyframes(kfs, t, loop)
+    if abs(t) > 1e-6:
+        if name in gen.rates:
+            return integrate_keyframes(kfs, t, loop) / t, value
+        if name in _PERIOD_NAMES:
+            phase = integrate_keyframes(kfs, t, loop, reciprocal=True)
+            return (t / phase if abs(phase) > 1e-9 else 0.0), value
+    return value, value
 
 
 def _blend(acc: np.ndarray, layer: np.ndarray, mode: str, opacity: float) -> np.ndarray:
@@ -1837,13 +1997,50 @@ def _blend(acc: np.ndarray, layer: np.ndarray, mode: str, opacity: float) -> np.
     return acc + (result - acc) * a
 
 
+def transform_coords(coords: np.ndarray, tf: dict[str, Any] | None, t: float) -> np.ndarray:
+    """Remap normalised coordinates before a layer's generator samples them.
+
+    Because generators are pure functions of position, this flips, rotates, mirrors or wraps *any*
+    of them. Steps, in order, all about the centre of the volume:
+
+    1. ``rotate`` degrees plus ``spin`` turns/s around ``rotate_axis``
+    2. ``flip_x`` / ``flip_y`` / ``flip_z``
+    3. ``radial`` around an axis: X becomes the distance from it, Y the angle, Z the position along it
+    4. ``mirror`` along an axis: 0 at the centre, 1 at both ends
+    """
+    if not tf:
+        return coords
+    out = np.array(coords, dtype=float)
+    angle = math.radians(float(tf.get("rotate", 0.0))) + _TWO_PI * ((float(tf.get("spin", 0.0)) * t) % 1.0)
+    if angle % _TWO_PI:
+        _, u, w = _AXIS_INDEX[tf.get("rotate_axis", "z")]
+        c, s = math.cos(angle), math.sin(angle)
+        du, dw = out[:, u] - 0.5, out[:, w] - 0.5
+        # Sampling at the inversely rotated position turns the picture by +angle.
+        out[:, u], out[:, w] = 0.5 + c * du + s * dw, 0.5 - s * du + c * dw
+    for i, axis in enumerate("xyz"):
+        if tf.get(f"flip_{axis}"):
+            out[:, i] = 1.0 - out[:, i]
+    radial = tf.get("radial", "none")
+    if radial != "none":
+        a, u, w = _AXIS_INDEX[radial]
+        du, dw = out[:, u] - 0.5, out[:, w] - 0.5
+        out = np.stack([np.hypot(du, dw) / math.sqrt(0.5), (np.arctan2(dw, du) / _TWO_PI) % 1.0, out[:, a]], axis=1)
+    mirror = tf.get("mirror", "none")
+    if mirror != "none":
+        i = "xyz".index(mirror)
+        out[:, i] = np.abs(2.0 * out[:, i] - 1.0)
+    return out
+
+
 def render_effect(effect: dict[str, Any], coords: np.ndarray, t: float,
                   overrides: dict[str, dict[str, float]] | None = None,
                   audio: AudioSnapshot | None = None) -> np.ndarray:
     """Render an effect to linear RGB (N,3) at time t for normalized coords (N,3).
 
     ``audio`` is the frame's shared analysis snapshot; ``None`` means silence, so audio-reactive
-    generators render their deterministic idle state.
+    generators render their deterministic idle state. ``overrides`` (layer index -> {param: value})
+    replace stored values *and* keyframes, so an explicit override is never silently ignored.
     """
     audio = audio if audio is not None else SILENT
     coords = np.asarray(coords, dtype=float)
@@ -1861,19 +2058,15 @@ def render_effect(effect: dict[str, Any], coords: np.ndarray, t: float,
         if gen is None:
             raise ValidationError(f"unknown generator type {layer['type']!r}")
         params = validate_params(layer["type"], layer.get("params", {}))
-        # Per-assignment layer parameter overrides (keyed by layer index string)
-        if overrides:
-            ov = overrides.get(str(idx), {})
-            if ov:
-                for k, v in ov.items():
-                    if k not in params:
-                        raise ValidationError(f"override for unknown parameter {k!r} on layer {idx}")
-                    spec = next(s for s in gen.params if s["name"] == k)
-                    params[k] = _coerce_param(spec, v, k)
-        # keyframes
+        now: dict[str, float] = {}
+        layer_overrides = (overrides or {}).get(str(idx)) or {}
         for pname, kfs in (layer.get("keyframes") or {}).items():
-            if kfs:
-                params[pname] = eval_keyframes(kfs, t, loop)
+            if kfs and pname not in layer_overrides:
+                params[pname], now[pname] = _keyframed_param(gen, pname, kfs, float(t), loop)
+        for k, v in layer_overrides.items():
+            if k not in params:
+                raise ValidationError(f"override for unknown parameter {k!r} on layer {idx}")
+            params[k] = _coerce_param(next(s for s in gen.params if s["name"] == k), v, k)
         # palette
         palette = layer.get("palette")
         if palette is None:
@@ -1890,8 +2083,12 @@ def render_effect(effect: dict[str, Any], coords: np.ndarray, t: float,
                 palette = default_palette("white")
         if not palette:
             raise ValidationError("palette must contain at least one color stop")
-        ctx = Ctx(coords=coords, t=float(t), p=params, palette=palette, audio=audio)
-        layer_rgb = np.clip(gen.fn(ctx), 0.0, 1.0)
+        layer_coords = transform_coords(coords, layer.get("transform"), float(t))
+        ctx = Ctx(coords=layer_coords, t=float(t), p=params, palette=palette, audio=audio, now=now)
+        layer_rgb = gen.fn(ctx)
+        if not np.isfinite(layer_rgb).all():  # NaN survives clipping and would poison later layers
+            layer_rgb = np.nan_to_num(layer_rgb, nan=0.0, posinf=1.0, neginf=0.0)
+        layer_rgb = np.clip(layer_rgb, 0.0, 1.0)
         acc = _blend(acc, layer_rgb, layer.get("blend_mode", "normal"), float(layer.get("opacity", 1.0)))
         acc = np.clip(acc, 0.0, 1.0)
     return acc
@@ -2350,8 +2547,71 @@ def preset_effects() -> list[dict[str, Any]]:
 
 
 def _audio_kinetic_presets() -> list[dict[str, Any]]:
-    """Audio-reactive + kinetic showcases. Each renders a lit idle state without audio."""
+    """Audio-reactive, kinetic and spatial showcases. Each renders a lit idle state without audio."""
     return [
+        {
+            "id": "preset-lava-lamp", "name": "Lava Lamp",
+            "description": "Slow wax blobs rising, merging and sinking in warm liquid. Best on panels, "
+                           "walls or a whole room. 60 s loop.",
+            "coordinate_mode": "group", "loop_duration": 60.0,
+            "layers": [
+                _layer("lava_lamp", "lava", axis="y", blobs=7, size=0.16, speed=0.05, spread=0.85,
+                       softness=0.5, glow=0.35, seed=3,
+                       keyframes={"size": _kf((0, 0.14), (30, 0.19), (60, 0.14))}),
+            ],
+        },
+        {
+            "id": "preset-smoke-machine", "name": "Smoke Machine",
+            "description": "Grey plumes curl up from the floor while colored moving-head beams cut "
+                           "through the haze. 40 s loop.",
+            "coordinate_mode": "group", "loop_duration": 40.0,
+            "layers": [
+                _layer("smoke", "smoke", opacity=0.5, scale=2.6, speed=0.3, curl=0.6, density=0.75,
+                       dissipate=0.4, glow=0.15, seed=4),
+                _layer("searchlights", "laser", blend="add", beams=4, origin=[0.5, 1.0, 0.5], spacing=0.8,
+                       width=18.0, speed=0.12, softness=0.6, haze=0.35, base=0.0, seed=2,
+                       keyframes={"sweep": _kf((0, 0.25), (20, 0.6), (40, 0.25))}),
+            ],
+        },
+        {
+            "id": "preset-soap-bubble", "name": "Soap Bubble",
+            "description": "Iridescent thin-film colors swirling and draining like the skin of a bubble. "
+                           "60 s loop.",
+            "coordinate_mode": "group", "loop_duration": 60.0,
+            "layers": [
+                _layer("soap", color_mode="film", scale=1.6, speed=0.12, swirl=0.8, bands=1.8, drain=0.5,
+                       sheen=0.4, seed=5,
+                       keyframes={"bands": _kf((0, 1.4), (30, 2.6), (60, 1.4))}),
+            ],
+        },
+        {
+            "id": "preset-hypno-rings", "name": "Hypno Rings",
+            "description": "Petalled rings streaming out of the center in party colors, breathing between "
+                           "circles and flowers. 24 s loop.",
+            "coordinate_mode": "group", "loop_duration": 24.0,
+            "layers": [
+                _layer("concentric", "party", shape="circle", axis="z", center=[0.5, 0.5, 0.5], rings=3.5,
+                       speed=0.6, sharpness=1.4, petals=6, color_step=0.13, base=0.02,
+                       keyframes={"petal_depth": _kf((0, 0.0), (12, 0.35), (24, 0.0))}),
+            ],
+        },
+        {
+            "id": "preset-ring-of-fire", "name": "Ring of Fire",
+            "description": "Glowing heat streams outward from the center of a wall or panel under "
+                           "slowly spinning embers. 30 s loop.",
+            "coordinate_mode": "group", "loop_duration": 30.0,
+            "layers": [
+                # Radial maps the distance from the center onto X, so "right" flows outward. Y is the
+                # angle; mirroring it hides the seam where it wraps.
+                {**_layer("scroll", "ember", mode="noise", direction="right", speed=0.45, scale=3.0,
+                          contrast=2.2, seed=6), "transform": {"radial": "z", "mirror": "y"}},
+                {**_layer("gradient", "fire", blend="multiply", axis="x", reverse=True,
+                          center=[0.5, 0.5, 0.5]), "transform": {"radial": "z"}},
+                {**_layer("embers", "gold", blend="add", opacity=0.8, density=9.0, speed=0.2, size=0.14,
+                          amount=0.4, flicker=0.7, sway=0.8, glow=0.0, seed=12),
+                 "transform": {"rotate_axis": "z", "spin": 0.03}},
+            ],
+        },
         {
             "id": "preset-bass-cathedral", "name": "Bass Cathedral",
             "description": "Audio-reactive. Bass blooms up from the floor centre like organ pipes while beat "
@@ -2361,11 +2621,11 @@ def _audio_kinetic_presets() -> list[dict[str, Any]]:
             "layers": [
                 _layer("solid", color="#0b0420"),
                 _layer("audio_energy", "nebula", blend="add", source="bass", origin=[0.5, 0.0, 0.5],
-                       radius=1.3, softness=0.7, beat_boost=0.4, reactivity=1.6, base=0.16,
+                       radius=1.3, softness=0.7, beat_boost=0.4, reactivity=0.9, punch=3.0, base=0.16,
                        palette_span=1.0, palette_offset=0.15,
                        keyframes={"radius": _kf((0, 1.1), (12, 1.5), (24, 1.1))}),
                 _layer("bass_ripple", "neon", blend="screen", opacity=0.9, origin=[0.5, 0.1, 0.5],
-                       radius=1.1, speed=0.8, width=0.1, rings=3, life=1.5, bass_gain=0.8, base=0.06),
+                       radius=1.1, speed=0.8, width=0.1, rings=3, life=1.5, bass_gain=0.6, punch=3.0, base=0.06),
                 _layer("spectrum_bars", "spectrum", blend="add", opacity=0.45, layout="ring", plane="xz",
                        origin=[0.5, 0.5, 0.5], radius=0.55, bars=32, gap=0.15, stub=0.1, base=0.0),
             ],
@@ -2396,7 +2656,7 @@ def _audio_kinetic_presets() -> list[dict[str, Any]]:
                 _layer("pulse", "party", sync="beat", shape="decay", period=0.6, floor=0.06, spread=0.5,
                        color_step=0.17, palette_span=0.3),
                 _layer("bass_ripple", "laser", blend="add", opacity=0.8, origin=[0.5, 0.5, 0.5], radius=1.0,
-                       speed=1.1, width=0.08, rings=4, life=1.0, bass_gain=1.0, base=0.0),
+                       speed=1.1, width=0.08, rings=4, life=1.0, bass_gain=0.8, punch=3.0, base=0.0),
                 _layer("onset_sparks", "party", blend="add", opacity=0.9, sparks=18, speed=2.0, size=0.06,
                        life=0.9, flash=0.15, base=0.12, seed=4),
                 _layer("strobe", "white", blend="add", opacity=0.35, sync="beat", beat_decay=0.08,
@@ -2412,7 +2672,7 @@ def _audio_kinetic_presets() -> list[dict[str, Any]]:
             "layers": [
                 _layer("gradient", "midnight", axis="y", reverse=True, center=[0.5, 0.5, 0.5]),
                 _layer("stereo_field", "candy", blend="add", axis="x", spread=0.5, marker=0.9,
-                       reactivity=1.4, base=0.14, palette_span=1.0),
+                       reactivity=0.9, punch=3.5, base=0.14, palette_span=1.0),
                 _layer("audio_wave", "aurora", blend="screen", opacity=0.55, propagation="axis", axis="x",
                        origin=[0.5, 0.5, 0.5], radius=0.7, speed=0.9, cycles=2.0, drift=0.2,
                        reactivity=1.2, base=0.05,
@@ -2429,9 +2689,9 @@ def _audio_kinetic_presets() -> list[dict[str, Any]]:
                 _layer("audio_power", "spectrum", layout="axis", axis="x", reverse=False, spread=0.6,
                        contrast=1.0, reactivity=1.4, base=0.4),
                 _layer("vu_meter", "vu", blend="multiply", source="level", axis="y", segments=18,
-                       segment_gap=0.25, softness=0.05, peak_marker=True, track=0.5, reactivity=1.3),
+                       segment_gap=0.25, softness=0.05, peak_marker=True, track=0.3, reactivity=1.1, punch=3.0),
                 _layer("vu_meter", "vu", blend="add", opacity=0.45, source="bass", axis="y", mirror=True,
-                       center=0.5, segments=0, softness=0.08, peak_marker=False, track=0.0, reactivity=1.2),
+                       center=0.5, segments=0, softness=0.08, peak_marker=False, track=0.0, reactivity=0.9, punch=4.0),
             ],
         },
         {
@@ -2477,7 +2737,7 @@ def _audio_kinetic_presets() -> list[dict[str, Any]]:
                 _layer("wobble", "neon", blend="overlay", opacity=0.55, pattern="rings", center=[0.5, 0.5, 0.5],
                        count=5.0, amplitude=0.1, frequency=1.6, speed=0.5, sharpness=1.5, base=0.1),
                 _layer("audio_energy", "aurora", blend="screen", opacity=0.6, source="level",
-                       origin=[0.5, 0.5, 0.5], radius=0.8, reactivity=1.4, beat_boost=0.4, base=0.0),
+                       origin=[0.5, 0.5, 0.5], radius=0.8, reactivity=1.0, punch=3.0, beat_boost=0.4, base=0.0),
             ],
         },
         {
@@ -2551,7 +2811,7 @@ def _audio_kinetic_presets() -> list[dict[str, Any]]:
                 _layer("eq2d", "spectrum", mode="waterfall", axis="x", up="z", flow="up", history_s=2.8,
                        reactivity=1.5, contrast=0.9, base=0.14),
                 _layer("bass_ripple", "ice", blend="screen", opacity=0.6, origin=[0.5, 0.0, 0.5], radius=1.0,
-                       speed=0.9, width=0.1, rings=3, life=1.3, bass_gain=0.6, base=0.0),
+                       speed=0.9, width=0.1, rings=3, life=1.3, bass_gain=0.6, punch=3.0, base=0.0),
             ],
         },
     ]

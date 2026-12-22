@@ -13,6 +13,7 @@ import secrets
 from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import ValidationError as PydanticValidationError
 
 HEX_RE = re.compile(r"^#[0-9a-fA-F]{6}$")
 HOST_RE = re.compile(r"^[A-Za-z0-9]([A-Za-z0-9\-\.]{0,253}[A-Za-z0-9])?$")
@@ -26,8 +27,20 @@ def new_id(prefix: str) -> str:
     return f"{prefix}-{secrets.token_hex(4)}"
 
 
+def describe_error(exc: Exception) -> str:
+    """Readable validation message without echoing input values (they may contain credentials)."""
+    if not isinstance(exc, PydanticValidationError):
+        return str(exc)
+    parts = []
+    for err in exc.errors(include_url=False, include_context=False, include_input=False):
+        loc = ".".join(str(x) for x in err["loc"])
+        parts.append(f"{loc}: {err['msg']}" if loc else err["msg"])
+    return "; ".join(parts)
+
+
 class StrictModel(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    # NaN/Infinity are valid to Python's JSON parser but poison every downstream frame.
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
 
 
 # --------------------------------------------------------------------------- devices
@@ -408,6 +421,19 @@ class Keyframe(StrictModel):
     easing: Literal["linear", "ease_in_out", "step"] = "linear"
 
 
+class LayerTransform(StrictModel):
+    """Coordinate remap applied before the generator; see ``effects.transform_coords``."""
+
+    rotate_axis: Literal["x", "y", "z"] = "z"
+    rotate: float = Field(default=0.0, ge=-360.0, le=360.0)  # degrees
+    spin: float = Field(default=0.0, ge=-5.0, le=5.0)  # turns per second
+    flip_x: bool = False
+    flip_y: bool = False
+    flip_z: bool = False
+    radial: Literal["none", "x", "y", "z"] = "none"
+    mirror: Literal["none", "x", "y", "z"] = "none"
+
+
 class Layer(StrictModel):
     type: str
     params: dict[str, Any] = Field(default_factory=dict)
@@ -419,6 +445,7 @@ class Layer(StrictModel):
     opacity: float = Field(default=1.0, ge=0.0, le=1.0)
     enabled: bool = True
     keyframes: dict[str, list[Keyframe]] = Field(default_factory=dict)
+    transform: LayerTransform | None = None
 
 
 class Effect(StrictModel):
@@ -608,7 +635,7 @@ def validate_model(kind: str, payload: dict[str, Any]) -> dict[str, Any]:
     try:
         obj = model.model_validate(payload)
     except Exception as exc:  # pydantic.ValidationError
-        raise ValidationError(f"{kind}: {exc}") from exc
+        raise ValidationError(f"{kind}: {describe_error(exc)}") from exc
     data = obj.model_dump()
     if not data.get("id"):
         data["id"] = new_id(kind[:-1])

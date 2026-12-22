@@ -45,6 +45,17 @@ function defaultLayer(type: string): any {
   return layer;
 }
 
+const AXIS_CHOICES = [
+  { value: "none", label: "Off" },
+  { value: "x", label: "X (left → right)" },
+  { value: "y", label: "Y (vertical)" },
+  { value: "z", label: "Z (front → back)" },
+];
+
+const DEFAULT_TRANSFORM = {
+  rotate_axis: "z", rotate: 0, spin: 0, flip_x: false, flip_y: false, flip_z: false, radial: "none", mirror: "none",
+};
+
 function inferPaletteName(layer: any, gen: any): string {
   const def = gen?.palette_default || "white";
   if (!layer.palette) return def;
@@ -826,6 +837,7 @@ export function renderEffects(root: HTMLElement): () => void {
             replacement.blend_mode = layer.blend_mode;
             replacement.opacity = layer.opacity;
             replacement.enabled = layer.enabled;
+            if (layer.transform) replacement.transform = layer.transform;
             draft.layers[idx] = replacement;
             markDirty();
             buildEditor();
@@ -840,6 +852,8 @@ export function renderEffects(root: HTMLElement): () => void {
 
     const paletteCtrl = renderPaletteControl(layer, gen);
     if (paletteCtrl) bodyEl.appendChild(paletteCtrl);
+
+    bodyEl.appendChild(renderTransform(layer));
 
     const summary = header.querySelector(".layer-summary") as HTMLElement;
     const blendGroup = h(
@@ -866,6 +880,38 @@ export function renderEffects(root: HTMLElement): () => void {
     const kf = renderKeyframes(layer, gen);
     if (kf) bodyEl.appendChild(kf);
     return card;
+  }
+
+  /** Mirror / flip / rotate / radial remap of the space the generator is drawn in; works for every generator. */
+  function renderTransform(layer: any): HTMLElement {
+    const tf: any = { ...DEFAULT_TRANSFORM, ...(layer.transform || {}) };
+    const set = (key: string, value: any) => {
+      tf[key] = value;
+      const isDefault = Object.entries(DEFAULT_TRANSFORM).every(([k, v]) => k === "rotate_axis" || tf[k] === v);
+      layer.transform = isDefault ? null : { ...tf };
+      markDirty();
+    };
+    return h(
+      "div",
+      { class: "blend-group" },
+      h("div", { class: "blend-group-head" }, icon("move", 13), h("span", { text: "Transform" }), h("span", { class: "muted small", text: "rotate, flip, mirror or wrap the layer around a center" })),
+      h(
+        "div",
+        { class: "params-grid" },
+        labeled("Radial (around axis)", selectEl(AXIS_CHOICES, tf.radial, (v) => set("radial", v)), "Left → right becomes center → edge"),
+        labeled("Mirror", selectEl(AXIS_CHOICES, tf.mirror, (v) => set("mirror", v))),
+        labeled("Rotation axis", selectEl(AXIS_CHOICES.slice(1), tf.rotate_axis, (v) => set("rotate_axis", v))),
+        labeled("Rotate", slider(Number(tf.rotate), -180, 180, 1, (v) => set("rotate", v), { unit: "°" })),
+        labeled("Spin", slider(Number(tf.spin), -2, 2, 0.01, (v) => set("spin", v), { unit: "rev/s" })),
+        h(
+          "div",
+          { class: "row gap-sm wrap" },
+          checkbox(tf.flip_x, (v) => set("flip_x", v), "Flip X"),
+          checkbox(tf.flip_y, (v) => set("flip_y", v), "Flip Y"),
+          checkbox(tf.flip_z, (v) => set("flip_z", v), "Flip Z"),
+        ),
+      ),
+    );
   }
 
   function setAllCollapsed(collapse: boolean) {

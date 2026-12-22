@@ -73,3 +73,13 @@ The UI uses the same REST/WebSocket API under `/api/...`. Highlights:
 - WebSocket `/ws` streams live engine state.
 
 Detailed request/response schemas are described by OpenAPI at `/openapi.json` and `/docs` when the server is running.
+
+## Playback behaviour worth knowing
+
+- **Pause** freezes the scene and any running transition, but brightness, blackout, live parameters and configuration edits still apply immediately. Unchanged frames are repeated at `keepalive_hz`.
+- **Assignment overrides** (Scenes → parameter overrides) are part of the scene. Live overrides sit on top until the scene changes. Both win over keyframes.
+- **`max_fps`** on a device limits its average rate; at or above the engine rate it has no effect.
+- **A failing frame** (render error) keeps the previous look on the lights; the error shows in Diagnostics and is logged at most every 30 s.
+- **Audio device lost** (unplugged): effects fall back to silence and ChromaFlow retries with backoff. A device that never opened, or a WAV file that has finished, starts again when you re-apply the audio settings.
+- **Audio punch**: raise `punch` (2-4) on VU meter, energy, stereo and bass-ripple layers when loud music keeps them near full scale.
+- **New presets** are seeded into new databases only. Existing installations keep their effects; add the new generators as layers, or load the demo configuration, which adds any missing presets.
