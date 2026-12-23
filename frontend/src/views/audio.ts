@@ -36,7 +36,7 @@ const BAND_RANGES: Record<string, string> = {
 
 interface AudioSettings {
   enabled: boolean;
-  source: "synthetic" | "file" | "device";
+  source: "synthetic" | "file" | "device" | "snapclient";
   device: string | null;
   file_path: string | null;
   file_loop: boolean;
@@ -49,6 +49,13 @@ interface AudioSettings {
   synthetic_pattern: "music" | "pulse" | "tone" | "sweep";
   synthetic_bpm: number;
   synthetic_tone_hz: number;
+  snapcast_host: string;
+  snapcast_port: number;
+  snapcast_instance: number;
+  snapcast_sample_rate: number;
+  snapcast_bits: 16 | 24 | 32;
+  snapcast_channels: 1 | 2;
+  snapcast_binary: string | null;
 }
 
 /** Human description of the analyzer state, shared with the dashboard widget. */
@@ -56,7 +63,13 @@ export function audioStateInfo(a: any): { label: string; tone: string; detail: s
   if (!a) return { label: "Unknown", tone: "muted", detail: "Waiting for the engine…" };
   if (a.state === "error") return { label: "Unavailable", tone: "error", detail: a.last_error || "The audio source could not be started." };
   if (!a.enabled) return { label: "Off", tone: "muted", detail: "Audio input is disabled. Audio-reactive effects show their idle glow." };
-  if (a.state === "starting") return { label: "Starting", tone: "warn", detail: "Opening the audio source…" };
+  if (a.state === "starting") {
+    return {
+      label: "Starting",
+      tone: "warn",
+      detail: a.source === "snapclient" ? "Starting snapclient and waiting for audio from the Snapcast server…" : "Opening the audio source…",
+    };
+  }
   if (a.state === "ended") return { label: "File ended", tone: "warn", detail: "The audio file finished (looping is off)." };
   if (a.state === "running") return { label: a.test ? "Test signal" : "Listening", tone: "live", detail: "" };
   return { label: String(a.state || "Idle"), tone: "neutral", detail: "" };
@@ -225,6 +238,7 @@ export function renderAudio(root: HTMLElement): () => void {
             { value: "synthetic", label: "Synthetic test signal (no hardware)" },
             { value: "file", label: "WAV file" },
             { value: "device", label: "Capture device (microphone / line-in / loopback)" },
+            { value: "snapclient", label: "Snapclient (Snapcast stream)" },
           ],
           d.source,
           (v) => {
@@ -266,6 +280,59 @@ export function renderAudio(root: HTMLElement): () => void {
         ),
       );
       rows.push(checkbox(d.file_loop, (v) => patch("file_loop", v), "Loop the file"));
+    } else if (d.source === "snapclient") {
+      rows.push(
+        h(
+          "div",
+          { class: "form-grid tight" },
+          labeled(
+            "Snapserver host",
+            textInput(d.snapcast_host || "", { placeholder: "192.168.88.17", mono: true, onInput: (v) => patch("snapcast_host", v.trim()) }),
+            "Hostname or IP of the Snapcast server.",
+          ),
+          labeled("Port", numberInput(d.snapcast_port, { min: 1, max: 65535, step: 1, onInput: (v) => patch("snapcast_port", Math.round(v)) }), "Snapserver stream port (default 1704)."),
+          labeled(
+            "Client instance",
+            numberInput(d.snapcast_instance, { min: 1, max: 255, step: 1, onInput: (v) => patch("snapcast_instance", Math.round(v)) }),
+            "Distinguishes several snapclients on this host in the Snapcast client list.",
+          ),
+          labeled(
+            "Sample rate (Hz)",
+            numberInput(d.snapcast_sample_rate, { min: 8000, max: 192000, step: 1, onInput: (v) => patch("snapcast_sample_rate", Math.round(v)) }),
+            "Must match the Snapcast stream, e.g. 48000:16:2.",
+          ),
+          labeled(
+            "Bits",
+            selectEl(
+              [
+                { value: "16", label: "16-bit" },
+                { value: "24", label: "24-bit" },
+                { value: "32", label: "32-bit" },
+              ],
+              String(d.snapcast_bits),
+              (v) => patch("snapcast_bits", Number(v) as AudioSettings["snapcast_bits"]),
+            ),
+          ),
+          labeled(
+            "Channels",
+            selectEl(
+              [
+                { value: "2", label: "Stereo (2)" },
+                { value: "1", label: "Mono (1)" },
+              ],
+              String(d.snapcast_channels),
+              (v) => patch("snapcast_channels", Number(v) as AudioSettings["snapcast_channels"]),
+            ),
+          ),
+        ),
+      );
+      rows.push(
+        labeled(
+          "snapclient binary (optional)",
+          textInput(d.snapcast_binary || "", { placeholder: "snapclient", mono: true, onInput: (v) => patch("snapcast_binary", v.trim() ? v : null) }),
+          "Name or path; empty uses \"snapclient\" from PATH. ChromaFlow starts its own snapclient writing raw PCM to stdout — no playback device or ALSA needed. Install with: apt install snapclient",
+        ),
+      );
     } else {
       const opts = [{ value: "", label: "System default input" }];
       for (const dev of devices?.devices || []) {
@@ -411,12 +478,22 @@ export function renderAudio(root: HTMLElement): () => void {
     const parts: HTMLElement[] = [];
     if (status?.state === "error") {
       parts.push(h("div", { class: "notice error" }, icon("warning", 16), h("span", { text: info.detail })));
+      const sc = status.source === "snapclient" ? status.snapclient : null;
+      if (sc && sc.restarts) {
+        parts.push(h("div", { class: "notice" }, icon("info", 16), h("span", { text: `snapclient ${sc.host}:${sc.port}: ${sc.restarts} restart${sc.restarts === 1 ? "" : "s"}, last exit code ${sc.last_exit_code ?? "n/a"}. It is restarted automatically with backoff.` })));
+      }
     } else if (status && !status.enabled) {
       parts.push(h("div", { class: "notice" }, icon("info", 16), h("span", { text: info.detail })));
     } else if (status?.state === "ended") {
       parts.push(h("div", { class: "notice warn" }, icon("info", 16), h("span", { text: info.detail })));
     } else if (status?.test_override) {
       parts.push(h("div", { class: "notice" }, icon("zap", 16), h("span", { text: `Temporary test signal (${Math.ceil(status.test_override.remaining_s)} s left). Saved settings are unchanged.` })));
+    } else if (status?.source === "snapclient" && status?.snapclient) {
+      const sc = status.snapclient;
+      const fmt = `${sc.sample_rate} Hz · ${sc.bits}-bit · ${sc.channels} ch`;
+      const traffic = `${(Number(sc.bytes || 0) / 1048576).toFixed(1)} MB received${sc.restarts ? ` · ${sc.restarts} restart${sc.restarts === 1 ? "" : "s"}` : ""}`;
+      const detail = `snapclient ${sc.host}:${sc.port} (instance ${sc.instance}${sc.pid ? `, pid ${sc.pid}` : ""}) · ${fmt} · ${sc.connected ? "receiving audio" : sc.process_running ? "connecting, no audio yet" : "not running"} · ${traffic}`;
+      parts.push(h("div", { class: `notice ${sc.connected ? "success" : "warn"}` }, icon(sc.connected ? "check" : "info", 16), h("span", { text: detail })));
     } else if (status?.device) {
       parts.push(h("div", { class: "notice success" }, icon("check", 16), h("span", { text: `Source: ${status.device}${status.sample_rate ? ` · ${status.sample_rate} Hz` : ""}` })));
     }

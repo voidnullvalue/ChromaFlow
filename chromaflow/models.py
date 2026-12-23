@@ -627,11 +627,14 @@ AUDIO_SOURCES = ("synthetic", "file", "device")
 SYNTH_PATTERNS = ("music", "pulse", "tone", "sweep")
 
 
+_HOSTNAME_RE = re.compile(r"^[A-Za-z0-9_](?:[A-Za-z0-9_.-]*[A-Za-z0-9_])?$")
+
+
 class AudioSettings(StrictModel):
     """Audio input / analysis configuration (disabled by default; nothing is captured until enabled)."""
 
     enabled: bool = False
-    source: Literal["synthetic", "file", "device"] = "synthetic"
+    source: Literal["synthetic", "file", "device", "snapclient"] = "synthetic"
     device: str | None = Field(default=None, max_length=256)
     file_path: str | None = Field(default=None, max_length=1024)
     file_loop: bool = True
@@ -644,8 +647,16 @@ class AudioSettings(StrictModel):
     synthetic_pattern: Literal["music", "pulse", "tone", "sweep"] = "music"
     synthetic_bpm: float = Field(default=120.0, ge=40.0, le=220.0)
     synthetic_tone_hz: float = Field(default=440.0, ge=20.0, le=16000.0)
+    # Snapcast: ChromaFlow runs its own `snapclient` child that writes decoded raw PCM to stdout.
+    snapcast_host: str = Field(default="127.0.0.1", max_length=255)
+    snapcast_port: int = Field(default=1704, ge=1, le=65535)
+    snapcast_instance: int = Field(default=1, ge=1, le=255)
+    snapcast_sample_rate: int = Field(default=48000, ge=8000, le=192000)
+    snapcast_bits: Literal[16, 24, 32] = 16
+    snapcast_channels: Literal[1, 2] = 2
+    snapcast_binary: str | None = Field(default="snapclient", max_length=512)
 
-    @field_validator("device", "file_path")
+    @field_validator("device", "file_path", "snapcast_binary")
     @classmethod
     def _clean(cls, v: str | None) -> str | None:
         if v is None:
@@ -655,10 +666,32 @@ class AudioSettings(StrictModel):
             raise ValueError("value must not contain NUL characters")
         return v or None
 
+    @field_validator("snapcast_host")
+    @classmethod
+    def _clean_host(cls, v: str) -> str:
+        v = v.strip()
+        if "\x00" in v:
+            raise ValueError("snapcast_host must not contain NUL characters")
+        if not v:
+            return v  # only an error when the snapclient source is actually enabled
+        if v.startswith("[") and v.endswith("]"):
+            v = v[1:-1]
+        if ":" in v:
+            try:
+                ipaddress.IPv6Address(v.split("%", 1)[0])
+            except ValueError as exc:
+                raise ValueError("snapcast_host must be a hostname or IP address") from exc
+            return v
+        if not _HOSTNAME_RE.match(v):
+            raise ValueError("snapcast_host must be a hostname or IP address")
+        return v
+
     @model_validator(mode="after")
     def _source_ready(self) -> AudioSettings:
         if self.enabled and self.source == "file" and not self.file_path:
             raise ValueError("file_path is required when the audio source is 'file'")
+        if self.enabled and self.source == "snapclient" and not self.snapcast_host:
+            raise ValueError("snapcast_host is required when the audio source is 'snapclient'")
         return self
 
 

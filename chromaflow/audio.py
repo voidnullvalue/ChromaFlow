@@ -8,8 +8,9 @@ Layers
 * :func:`synth_block` is a deterministic, stateless test-signal generator (kick/snare/
   hat "music", pulse train, tone, sweep) addressed by absolute sample index.
 * :class:`AudioAnalyzer` owns the lifecycle: it turns :class:`~chromaflow.models.AudioSettings`
-  into a running source (synthetic / WAV file / optional ``sounddevice`` capture), feeds
-  the analysis core from a single worker thread and publishes the latest snapshot.
+  into a running source (synthetic / WAV file / optional ``sounddevice`` capture / a managed
+  ``snapclient`` child process), feeds the analysis core from a single worker thread and publishes
+  the latest snapshot.
 
 The module never requires audio hardware or optional libraries. Every failure (no
 ``sounddevice``, no device, missing/invalid file) is captured into ``last_error`` and the
@@ -27,6 +28,10 @@ from __future__ import annotations
 
 import logging
 import math
+import os
+import select
+import signal
+import subprocess
 import threading
 import time
 import wave
@@ -620,6 +625,197 @@ def _load_sounddevice() -> Any:
     return sounddevice
 
 
+# --------------------------------------------------------------------------- snapclient source
+
+SNAPCLIENT_ENV = "CHROMAFLOW_SNAPCLIENT_BINARY"
+SNAPCLIENT_DEFAULT_BINARY = "snapclient"
+
+
+def pcm_frame_bytes(bits: int, channels: int) -> int:
+    """Bytes per sample frame. Snapcast stores 24-bit audio in 32-bit containers (4 bytes/sample)."""
+    return (2 if int(bits) == 16 else 4) * int(channels)
+
+
+def decode_pcm(raw: bytes | bytearray | memoryview, bits: int, channels: int) -> np.ndarray:
+    """Decode little-endian signed interleaved PCM into a float32 ``(frames, channels)`` array.
+
+    A trailing partial frame is dropped. 24-bit samples are the low 24 bits of a 32-bit
+    little-endian word (the Snapcast layout); any garbage in the top byte is ignored.
+    """
+    ch = max(1, int(channels))
+    fb = pcm_frame_bytes(bits, ch)
+    raw = bytes(raw)
+    raw = raw[: len(raw) - len(raw) % fb]
+    if bits == 16:
+        a = np.frombuffer(raw, dtype="<i2").astype(np.float32) / 32768.0
+    elif bits == 24:
+        v = np.frombuffer(raw, dtype="<i4").astype(np.int32)
+        v = (v << 8) >> 8  # sign-extend the low 24 bits
+        a = v.astype(np.float32) / 8388608.0
+    elif bits == 32:
+        a = np.frombuffer(raw, dtype="<i4").astype(np.float32) / 2147483648.0
+    else:
+        raise ValueError(f"unsupported PCM bit depth: {bits}")
+    return a.reshape(-1, ch)
+
+
+class PcmFramer:
+    """Re-blocks an arbitrary byte stream into frame-aligned blocks of ``block_frames`` frames."""
+
+    def __init__(self, bits: int, channels: int, block_frames: int):
+        self.bits = int(bits)
+        self.channels = int(channels)
+        self.frame_bytes = pcm_frame_bytes(bits, channels)
+        self.block_frames = max(1, int(block_frames))
+        self._buf = bytearray()
+
+    @property
+    def pending_bytes(self) -> int:
+        return len(self._buf)
+
+    def push(self, data: bytes) -> list[np.ndarray]:
+        self._buf += data
+        size = self.block_frames * self.frame_bytes
+        blocks: list[np.ndarray] = []
+        pos = 0
+        while len(self._buf) - pos >= size:
+            blocks.append(decode_pcm(memoryview(self._buf)[pos:pos + size], self.bits, self.channels))
+            pos += size
+        if pos:
+            del self._buf[:pos]
+        return blocks
+
+
+def resolve_snapclient_binary(cfg: Mapping[str, Any]) -> str:
+    """The binary to run: ``$CHROMAFLOW_SNAPCLIENT_BINARY`` wins over settings, default ``snapclient``."""
+    return (os.environ.get(SNAPCLIENT_ENV, "").strip() or str(cfg.get("snapcast_binary") or "").strip()
+            or SNAPCLIENT_DEFAULT_BINARY)
+
+
+def snapclient_argv(binary: str, cfg: Mapping[str, Any]) -> list[str]:
+    """Command line for snapclient 0.31: decoded raw PCM on stdout, no logging, no audio device."""
+    return [binary, "--host", str(cfg["snapcast_host"]), "--port", str(int(cfg["snapcast_port"])),
+            "--instance", str(int(cfg["snapcast_instance"])), "--logsink", "null",
+            "--player", "file:filename=stdout"]
+
+
+class _SnapclientSource:
+    """Manages the ``snapclient`` child process (spawn / non-blocking read / terminate-then-kill).
+
+    Thread model: the analyzer worker spawns, reads and closes; any thread may call :meth:`abort`
+    (terminate only, never blocks, never closes pipes) so a blocked read wakes up with EOF promptly.
+    """
+
+    TERM_GRACE_S = 1.0
+
+    def __init__(self, cfg: Mapping[str, Any], popen: Callable[..., Any] | None = None):
+        self.binary = resolve_snapclient_binary(cfg)
+        self.argv = snapclient_argv(self.binary, cfg)
+        self.host = str(cfg["snapcast_host"])
+        self.port = int(cfg["snapcast_port"])
+        self.sample_rate = int(cfg["snapcast_sample_rate"])
+        self.bits = int(cfg["snapcast_bits"])
+        self.channels = int(cfg["snapcast_channels"])
+        self._popen = popen or subprocess.Popen
+        self._lock = threading.Lock()
+        self._proc: Any = None
+        self._aborted = False
+        self.info = {"device": f"snapclient {self.host}:{self.port}"}
+
+    @property
+    def pid(self) -> int | None:
+        p = self._proc
+        return int(p.pid) if p is not None else None
+
+    def spawn(self) -> None:
+        with self._lock:
+            if self._aborted:
+                raise AudioUnavailable("snapclient source was stopped")
+            try:
+                self._proc = self._popen(
+                    self.argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                    bufsize=0, close_fds=True, start_new_session=(os.name == "posix"), shell=False)
+            except FileNotFoundError as exc:
+                raise AudioUnavailable(
+                    f"snapclient binary {self.binary!r} not found; install it (apt install snapclient) "
+                    "or set the binary path") from exc
+            except PermissionError as exc:
+                raise AudioUnavailable(f"snapclient binary {self.binary!r} is not executable: {exc}") from exc
+            except OSError as exc:
+                raise AudioUnavailable(
+                    f"could not start snapclient ({self.binary!r}): {exc.strerror or exc}; "
+                    "is the snapclient package installed (apt install snapclient)?") from exc
+
+    def read(self, timeout: float) -> bytes | None:
+        """Next chunk of stdout; ``None`` on timeout, ``b""`` on EOF (process gone)."""
+        proc = self._proc
+        if proc is None or proc.stdout is None:
+            return b""
+        try:
+            fd = proc.stdout.fileno()
+            ready, _, _ = select.select([fd], [], [], timeout)
+            if not ready:
+                return None
+            return os.read(fd, 65536)
+        except (OSError, ValueError):
+            return b""
+
+    @staticmethod
+    def _signal(proc: Any, sig: int) -> None:
+        if proc is None or proc.poll() is not None:
+            return
+        try:
+            if os.name == "posix":
+                os.killpg(proc.pid, sig)  # own session: also reaches children of a wrapper script
+            elif sig == signal.SIGTERM:
+                proc.terminate()
+            else:
+                proc.kill()
+        except OSError:
+            try:
+                proc.terminate() if sig == signal.SIGTERM else proc.kill()
+            except Exception:  # noqa: BLE001
+                pass
+
+    def abort(self) -> None:
+        """Ask the process to exit and refuse further spawns. Non-blocking; safe from any thread."""
+        with self._lock:
+            self._aborted = True
+            proc = self._proc
+        self._signal(proc, signal.SIGTERM)
+
+    def stop_process(self) -> int | None:
+        """Terminate (then kill) the current process, reap it and close its pipe. Returns the exit code."""
+        with self._lock:
+            proc, self._proc = self._proc, None
+        if proc is None:
+            return None
+        try:
+            if proc.poll() is None:
+                self._signal(proc, signal.SIGTERM)
+                try:
+                    proc.wait(timeout=self.TERM_GRACE_S)
+                except subprocess.TimeoutExpired:
+                    self._signal(proc, signal.SIGKILL)
+                    try:
+                        proc.wait(timeout=2.0)
+                    except subprocess.TimeoutExpired:  # pragma: no cover - unkillable (D state)
+                        _LOGGER.warning("snapclient (pid %s) did not exit after SIGKILL", proc.pid)
+            return proc.poll()
+        finally:
+            for pipe in (proc.stdout, proc.stdin, proc.stderr):
+                try:
+                    if pipe is not None:
+                        pipe.close()
+                except Exception:  # noqa: BLE001
+                    pass
+
+    def close(self) -> None:
+        with self._lock:
+            self._aborted = True
+        self.stop_process()
+
+
 # --------------------------------------------------------------------------- analyzer lifecycle
 
 
@@ -632,12 +828,16 @@ class AudioAnalyzer:
 
     STALE_AFTER_S = 1.5
     ENDED_TAIL_S = 3.0  # keep feeding silence this long after a file ends so meters decay
-    RECONNECT_S = (1.0, 30.0)  # first / longest wait between attempts to reopen a lost device
+    RECONNECT_S = (1.0, 30.0)  # first / longest wait between attempts to reopen a lost device / restart snapclient
+    SNAP_NO_DATA_S = 8.0  # a running snapclient that delivers no PCM for this long is reported
 
     def __init__(self, *, clock: Callable[[], float] | None = None,
-                 sounddevice_loader: Callable[[], Any] | None = None, threaded: bool = True):
+                 sounddevice_loader: Callable[[], Any] | None = None, threaded: bool = True,
+                 snapclient_popen: Callable[..., Any] | None = None):
         self._clock = clock or time.monotonic
         self._load_sd = sounddevice_loader or _load_sounddevice
+        self._snap_popen = snapclient_popen
+        self._snap: dict[str, Any] = {}  # live snapclient diagnostics (guarded by _lock)
         self._threaded = threaded
         self._ctl = threading.RLock()  # serialises lifecycle changes
         self._lock = threading.Lock()  # guards core/snapshot/status
@@ -702,6 +902,10 @@ class AudioAnalyzer:
             return base + (cfg["synthetic_pattern"], cfg["synthetic_bpm"], cfg["synthetic_tone_hz"])
         if cfg["source"] == "file":
             return base + (cfg.get("file_path"), cfg["file_loop"])
+        if cfg["source"] == "snapclient":
+            return base + (cfg["snapcast_host"], cfg["snapcast_port"], cfg["snapcast_instance"],
+                           cfg["snapcast_sample_rate"], cfg["snapcast_bits"], cfg["snapcast_channels"],
+                           resolve_snapclient_binary(cfg))
         return base + (cfg.get("device"),)
 
     def _reconcile(self, retry: bool = False) -> None:
@@ -740,8 +944,15 @@ class AudioAnalyzer:
             self._last_error = None
             self._source_info = {}
             self._sample_rate = None
+            self._snap = {}
         if thread is not None:
             self._retired.append(thread)  # the worker closes its own source
+            abort = getattr(src, "abort", None)
+            if abort is not None:  # a child process: signal it now so a blocked read wakes up promptly
+                try:
+                    abort()
+                except Exception:  # noqa: BLE001
+                    pass
         elif src is not None:
             src.close()
         if wait:
@@ -774,6 +985,11 @@ class AudioAnalyzer:
                 source: Any = _SyntheticSource(eff)
             elif eff["source"] == "file":
                 source = _FileSource(str(eff.get("file_path") or ""), bool(eff.get("file_loop", True)))
+            elif eff["source"] == "snapclient":
+                if not self._threaded:
+                    self._fail(gen, "snapclient capture requires the threaded analyzer")
+                    return
+                source = _SnapclientSource(eff, self._snap_popen)  # the process starts in the worker
             else:
                 source = None  # device capture is opened inside the worker thread
         except AudioUnavailable as exc:
@@ -782,7 +998,23 @@ class AudioAnalyzer:
         except Exception as exc:  # noqa: BLE001
             self._fail(gen, f"audio source failed: {exc}")
             return
-        if source is not None:
+        if isinstance(source, _SnapclientSource):
+            with self._lock:
+                if gen != self._gen:
+                    return
+                self._source = source
+                self._source_info = dict(source.info)
+                self._sample_rate = source.sample_rate
+                self._core = AudioAnalysis(source.sample_rate, eff)
+                self._state = "starting"
+                self._snap = {
+                    "kind": "snapclient", "host": source.host, "port": source.port,
+                    "instance": int(eff["snapcast_instance"]), "sample_rate": source.sample_rate,
+                    "bits": source.bits, "channels": source.channels, "binary": source.binary,
+                    "pid": None, "process_running": False, "connected": False, "bytes": 0, "frames": 0,
+                    "restarts": 0, "last_exit_code": None,
+                }
+        elif source is not None:
             with self._lock:
                 self._source = source
                 self._source_info = dict(getattr(source, "info", {}))
@@ -817,7 +1049,9 @@ class AudioAnalyzer:
                 t.join(timeout=5.0)
             if stop.is_set():
                 return
-            if source is None:
+            if isinstance(source, _SnapclientSource):
+                self._run_snapclient(gen, source, stop)
+            elif source is None:
                 self._run_device(gen, eff, stop)
             else:
                 self._run_pull(gen, source, stop)
@@ -850,6 +1084,82 @@ class AudioAnalyzer:
             elif wait > 0.0:
                 stop.wait(wait)
 
+    def _snap_set(self, gen: int, **kw: Any) -> None:
+        with self._lock:
+            if gen == self._gen and self._snap:
+                self._snap.update(kw)
+
+    def _run_snapclient(self, gen: int, src: _SnapclientSource, stop: threading.Event) -> None:
+        """Run snapclient until stopped; restart it with backoff when it exits or crashes.
+
+        A binary that cannot be started at all (missing / not executable) is a setup problem: report it
+        and wait for an explicit retry instead of spinning.
+        """
+        first, longest = self.RECONNECT_S
+        delay = first
+        block = int(min(2048, max(128, src.sample_rate / BLOCK_HZ)))
+        while not stop.is_set():
+            try:
+                src.spawn()
+            except AudioUnavailable as exc:
+                if not stop.is_set():
+                    self._fail(gen, str(exc))
+                return
+            self._snap_set(gen, pid=src.pid, process_running=True, connected=False)
+            framer = PcmFramer(src.bits, src.channels, block)
+            got = False
+            try:
+                got = self._pump_snapclient(gen, src, stop, framer)
+            finally:
+                code = src.stop_process()
+            if stop.is_set():
+                return
+            with self._lock:
+                if gen == self._gen and self._snap:
+                    self._snap.update(pid=None, process_running=False, connected=False,
+                                      last_exit_code=code, restarts=self._snap.get("restarts", 0) + 1)
+            self._fail(gen, f"snapclient exited unexpectedly (exit code {code}); restarting")
+            if got:
+                delay = first
+            stop.wait(delay)
+            delay = min(delay * 2.0, longest)
+
+    def _pump_snapclient(self, gen: int, src: _SnapclientSource, stop: threading.Event,
+                         framer: PcmFramer) -> bool:
+        """Read PCM from the process until EOF/stop; returns whether any audio arrived."""
+        got = False
+        down = False  # currently reported as "not delivering audio"
+        last_data = time.monotonic()
+        while not stop.is_set():
+            chunk = src.read(0.25)
+            now = time.monotonic()
+            if chunk is None:
+                if not down and now - last_data > self.SNAP_NO_DATA_S:
+                    down = True
+                    self._snap_set(gen, connected=False)
+                    self._fail(gen, f"snapclient is running but no audio is arriving from "
+                                    f"{src.host}:{src.port} (server unreachable or stream idle)")
+                continue
+            if not chunk:
+                return got  # EOF: the process exited (or was told to)
+            last_data = now
+            if not got or down:
+                got, down = True, False
+                with self._lock:
+                    if gen == self._gen:
+                        self._state = "running"
+                        self._last_error = None
+                        if self._snap:
+                            self._snap["connected"] = True
+            blocks = framer.push(chunk)
+            with self._lock:  # counters first, so a visible snapshot never precedes its statistics
+                if gen == self._gen and self._snap:
+                    self._snap["bytes"] += len(chunk)
+                    self._snap["frames"] += sum(len(b) for b in blocks)
+            for blk in blocks:
+                self._feed(gen, blk)
+        return got
+
     def _run_device(self, gen: int, eff: dict[str, Any], stop: threading.Event) -> None:
         """Capture until stopped; reopen with backoff when a device that worked goes away."""
         first, longest = self.RECONNECT_S
@@ -875,8 +1185,6 @@ class AudioAnalyzer:
         stream = None
         try:
             sd = self._load_sd()
-            devices = sd.query_devices()
-            inputs =            sd = self._load_sd()
             devices = sd.query_devices()
             inputs = [d for d in devices if d.get("max_input_channels", 0) > 0]
             if not inputs:
@@ -1052,6 +1360,8 @@ class AudioAnalyzer:
                 "last_error": self._last_error,
                 "sample_rate": self._sample_rate,
                 "device": self._source_info.get("device"),
+                "snapclient": dict(self._snap) if self._snap and self._effective().get("source") == "snapclient"
+                else None,
                 "frames": self._frames,
                 "analysis_hz": round(fps, 1),
                 "test_override": None if ov is None else {

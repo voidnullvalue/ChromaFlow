@@ -1,6 +1,11 @@
 from __future__ import annotations
 
 import dataclasses
+import json
+import os
+import stat
+import subprocess
+import sys
 import threading
 import time
 import types
@@ -17,11 +22,16 @@ from chromaflow.audio import (
     BEAT_NEVER,
     HISTORY_ROWS,
     SILENT,
+    SNAPCLIENT_ENV,
     SPECTRUM_BINS,
     WAVEFORM_SAMPLES,
     AudioAnalysis,
     AudioAnalyzer,
     AudioSnapshot,
+    PcmFramer,
+    decode_pcm,
+    pcm_frame_bytes,
+    snapclient_argv,
     synth_block,
 )
 from chromaflow.engine import Engine
@@ -762,3 +772,531 @@ def test_effect_render_accepts_audio_kwarg_and_default_is_silence():
     assert np.array_equal(a, b) and np.array_equal(a, c)
     _, snaps = run_analysis("music", 3.0)
     assert not np.array_equal(a, fx.render_effect(eff, coords, 1.0, audio=snaps[-1]))
+
+
+# =========================================================================== snapclient source
+
+FAKE_SCRIPT = '''#!{python}
+import json, os, signal, sys, time
+cfg = json.load(open(os.path.abspath(__file__) + ".json"))
+with open(cfg["args_file"], "a") as f:
+    f.write(json.dumps(sys.argv[1:]) + "\\n")
+with open(cfg["pid_file"], "a") as f:
+    f.write(str(os.getpid()) + "\\n")
+if cfg.get("ignore_term"):
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+pcm = open(cfg["pcm"], "rb").read() if cfg.get("pcm") else b""
+out = sys.stdout.buffer
+chunk, pos, started = cfg.get("chunk", 4001), 0, time.time()
+while pcm:
+    out.write(pcm[pos:pos + chunk]); out.flush()
+    pos = (pos + chunk) % len(pcm)
+    time.sleep(cfg.get("interval", 0.004))
+    if cfg.get("exit_after") is not None and time.time() - started > cfg["exit_after"]:
+        sys.exit(cfg.get("exit_code", 3))
+if cfg.get("exit_after") is not None:
+    time.sleep(cfg["exit_after"]); sys.exit(cfg.get("exit_code", 3))
+while True:
+    time.sleep(0.05)
+'''
+
+
+def encode_pcm(x: np.ndarray, bits: int) -> bytes:
+    """float (n, ch) in -1..1 -> little-endian signed PCM (24-bit in a 32-bit container, as Snapcast)."""
+    x = np.clip(np.asarray(x, dtype=float), -1.0, 1.0)
+    if bits == 16:
+        return np.round(x * 32767.0).astype("<i2").tobytes()
+    if bits == 24:
+        return np.round(x * 8388607.0).astype("<i4").tobytes()
+    return np.round(x * 2147483647.0).astype("<i4").tobytes()
+
+
+def tone_pcm(hz=1000.0, bits=16, channels=2, sr=48000, seconds=1.0, amp=0.5, left_only=False):
+    t = np.arange(int(sr * seconds)) / sr
+    s = amp * np.sin(2 * np.pi * hz * t)
+    cols = [s] if channels == 1 else [s, np.zeros_like(s) if left_only else s]
+    return encode_pcm(np.stack(cols, axis=1), bits)
+
+
+class Fake:
+    def __init__(self, tmp_path, **cfg):
+        self.path = tmp_path / "fake-snapclient"
+        self.args_file = tmp_path / "args.txt"
+        self.pid_file = tmp_path / "pids.txt"
+        pcm = cfg.pop("pcm_bytes", None)
+        if pcm is not None:
+            (tmp_path / "audio.pcm").write_bytes(pcm)
+            cfg["pcm"] = str(tmp_path / "audio.pcm")
+        cfg.update(args_file=str(self.args_file), pid_file=str(self.pid_file))
+        self.path.write_text(FAKE_SCRIPT.format(python=sys.executable))
+        self.path.chmod(self.path.stat().st_mode | stat.S_IXUSR)
+        (tmp_path / "fake-snapclient.json").write_text(json.dumps(cfg))
+
+    @property
+    def starts(self) -> int:
+        return len(self.args_file.read_text().splitlines()) if self.args_file.exists() else 0
+
+    @property
+    def pids(self) -> list[int]:
+        return [int(x) for x in self.pid_file.read_text().split()] if self.pid_file.exists() else []
+
+    def args(self, i=-1) -> list[str]:
+        return json.loads(self.args_file.read_text().splitlines()[i])
+
+
+def pid_alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:  # pragma: no cover
+        return True
+    try:  # a zombie still answers kill(0); it is not "alive"
+        with open(f"/proc/{pid}/stat") as f:
+            return f.read().rsplit(")", 1)[1].split()[0] != "Z"
+    except OSError:
+        return False
+
+
+def snap_cfg(binary, **kw):
+    cfg = {"enabled": True, "source": "snapclient", "snapcast_host": "192.168.88.17", "snapcast_port": 1704,
+           "snapcast_binary": str(binary), "snapcast_instance": 2}
+    cfg.update(kw)
+    return cfg
+
+
+@pytest.fixture(autouse=True)
+def _no_snapclient_env(monkeypatch):
+    monkeypatch.delenv(SNAPCLIENT_ENV, raising=False)
+
+
+# --------------------------------------------------------------------------- settings
+
+
+def test_snapclient_settings_defaults_and_backward_compat():
+    d = AudioSettings()
+    assert (d.snapcast_host, d.snapcast_port, d.snapcast_instance) == ("127.0.0.1", 1704, 1)
+    assert (d.snapcast_sample_rate, d.snapcast_bits, d.snapcast_channels) == (48000, 16, 2)
+    assert d.snapcast_binary == "snapclient" and d.source == "synthetic"
+    # settings written before the snapclient source existed still load with defaults
+    old = {k: v for k, v in d.model_dump().items() if not k.startswith("snapcast_")}
+    assert AudioSettings.model_validate(old) == d
+    ok = AudioSettings.model_validate({
+        "enabled": True, "source": "snapclient", "snapcast_host": " 192.168.88.17 ", "snapcast_port": 1704,
+        "snapcast_instance": 3, "snapcast_sample_rate": 44100, "snapcast_bits": 24, "snapcast_channels": 1,
+        "snapcast_binary": " /usr/bin/snapclient "})
+    assert ok.snapcast_host == "192.168.88.17" and ok.snapcast_binary == "/usr/bin/snapclient"
+    assert AudioSettings.model_validate({"snapcast_host": "snap.local"}).snapcast_host == "snap.local"
+    assert AudioSettings.model_validate({"snapcast_host": "[::1]"}).snapcast_host == "::1"
+    assert AudioSettings.model_validate({"snapcast_binary": " "}).snapcast_binary is None
+    assert EngineSettings().audio == d
+
+
+@pytest.mark.parametrize("bad", [
+    {"snapcast_host": "a\x00b"}, {"snapcast_host": "x" * 256}, {"snapcast_host": "bad host"},
+    {"snapcast_host": "-oops"}, {"snapcast_host": "a;b"}, {"snapcast_host": "::zz"},
+    {"snapcast_host": "", "enabled": True, "source": "snapclient"},
+    {"snapcast_port": 0}, {"snapcast_port": 65536}, {"snapcast_port": "x"},
+    {"snapcast_instance": 0}, {"snapcast_instance": 256},
+    {"snapcast_sample_rate": 7999}, {"snapcast_sample_rate": 192001},
+    {"snapcast_bits": 8}, {"snapcast_bits": 20}, {"snapcast_channels": 0}, {"snapcast_channels": 6},
+    {"snapcast_binary": "a\x00b"}, {"snapcast_binary": "x" * 513}, {"source": "snapserver"},
+])
+def test_snapclient_settings_rejects_invalid(bad):
+    with pytest.raises(ValueError):
+        AudioSettings.model_validate(bad)
+
+
+def test_snapclient_host_only_required_when_enabled():
+    assert AudioSettings.model_validate({"snapcast_host": "", "source": "snapclient"}).snapcast_host == ""
+    assert AudioSettings.model_validate({"source": "snapclient", "enabled": True}).snapcast_host == "127.0.0.1"
+
+
+def test_snapclient_argv_and_binary_resolution(monkeypatch):
+    cfg = AudioSettings.model_validate(snap_cfg("/opt/snapclient")).model_dump()
+    assert snapclient_argv("/opt/snapclient", cfg) == [
+        "/opt/snapclient", "--host", "192.168.88.17", "--port", "1704", "--instance", "2",
+        "--logsink", "null", "--player", "file:filename=stdout"]
+    from chromaflow.audio import resolve_snapclient_binary
+    assert resolve_snapclient_binary(cfg) == "/opt/snapclient"
+    assert resolve_snapclient_binary({}) == "snapclient"
+    monkeypatch.setenv(SNAPCLIENT_ENV, "/env/snapclient")
+    assert resolve_snapclient_binary(cfg) == "/env/snapclient"
+
+
+# --------------------------------------------------------------------------- PCM decode / framing
+
+
+@pytest.mark.parametrize("bits", [16, 24, 32])
+@pytest.mark.parametrize("channels", [1, 2])
+def test_decode_pcm_round_trips_little_endian_signed(bits, channels):
+    rng = np.random.default_rng(bits + channels)
+    x = rng.uniform(-0.9, 0.9, size=(257, channels))
+    raw = encode_pcm(x, bits)
+    assert len(raw) == 257 * pcm_frame_bytes(bits, channels)
+    y = decode_pcm(raw, bits, channels)
+    assert y.shape == (257, channels) and y.dtype == np.float32
+    assert np.abs(y - x).max() < (2e-4 if bits == 16 else 1e-5)
+    extra = decode_pcm(raw + b"\x01", bits, channels)  # trailing partial frame dropped
+    assert np.array_equal(extra, y)
+    assert decode_pcm(b"", bits, channels).shape == (0, channels)
+
+
+def test_decode_pcm_extremes_and_24bit_container():
+    assert decode_pcm(np.array([-32768, 32767, 0], "<i2").tobytes(), 16, 1)[:, 0].tolist() == [
+        -1.0, 32767 / 32768.0, 0.0]
+    raw = np.array([-8388608, 8388607, 0], "<i4").tobytes()
+    assert decode_pcm(raw, 24, 1)[:, 0].tolist() == [-1.0, 8388607 / 8388608.0, 0.0]
+    # junk in the container's top byte (not sign extension) must not change the 24-bit value
+    junk = np.array([0x7F000000 | 0x000100, 0x55FFFFFF], "<i4").tobytes()
+    assert decode_pcm(junk, 24, 1)[:, 0].tolist() == [256 / 8388608.0, -1 / 8388608.0]
+    assert decode_pcm(np.array([-2**31, 2**31 - 1], "<i4").tobytes(), 32, 1)[:, 0].tolist() == [-1.0, 1.0]
+
+
+def test_pcm_framer_aligns_partial_chunks_to_frames_and_blocks():
+    x = np.random.default_rng(1).uniform(-0.8, 0.8, size=(1000, 2))
+    raw = encode_pcm(x, 24)
+    framer = PcmFramer(24, 2, 128)
+    out, pos = [], 0
+    for n in (1, 3, 7, 5, 64, 1000, 3, 2):  # chunks that split samples and frames arbitrarily
+        out += framer.push(raw[pos:pos + n])
+        pos += n
+    out += framer.push(raw[pos:])
+    assert all(b.shape == (128, 2) for b in out) and len(out) == 1000 // 128
+    assert framer.pending_bytes == (1000 - 7 * 128) * 8
+    joined = np.concatenate(out)
+    assert np.abs(joined - x[:len(joined)]).max() < 1e-5
+
+
+# --------------------------------------------------------------------------- analyzer with a fake binary
+
+
+def make_analyzer(**kw):
+    an = AudioAnalyzer(**kw)
+    an.RECONNECT_S = (0.05, 0.2)
+    return an
+
+
+@pytest.mark.parametrize("bits", [16, 24, 32])
+@pytest.mark.parametrize("channels", [1, 2])
+def test_snapclient_tone_level_band_and_stereo(tmp_path, bits, channels):
+    fake = Fake(tmp_path, pcm_bytes=tone_pcm(1000.0, bits, channels))
+    an = make_analyzer()
+    try:
+        an.apply_settings(snap_cfg(fake.path, snapcast_bits=bits, snapcast_channels=channels))
+        assert wait_for(lambda: an.status()["state"] == "running" and an.snapshot().level > 0.5, 8)
+        st = an.status()
+        s = an.snapshot()
+        assert band_peak(s) == "mid" and s.bands["mid"] > 0.7 and s.level > 0.5
+        assert abs(s.balance) < 0.1 and s.left > 0.4 and s.right > 0.4
+        sc = st["snapclient"]
+        assert st["source"] == "snapclient" and st["sample_rate"] == 48000
+        assert st["device"] == "snapclient 192.168.88.17:1704"
+        assert sc["kind"] == "snapclient" and sc["host"] == "192.168.88.17" and sc["port"] == 1704
+        assert sc["instance"] == 2 and sc["bits"] == bits and sc["channels"] == channels
+        assert sc["connected"] and sc["process_running"] and sc["bytes"] > 0 and sc["frames"] > 0
+        assert sc["pid"] == fake.pids[-1] and st["last_error"] is None
+        assert len(audio_threads()) == 1
+        # real command line, no shell
+        assert fake.args() == ["--host", "192.168.88.17", "--port", "1704", "--instance", "2",
+                               "--logsink", "null", "--player", "file:filename=stdout"]
+    finally:
+        an.close()
+    assert not audio_threads() and not pid_alive(fake.pids[-1])
+
+
+def test_snapclient_stereo_balance_left_only(tmp_path):
+    fake = Fake(tmp_path, pcm_bytes=tone_pcm(300.0, 16, 2, left_only=True))
+    an = make_analyzer()
+    try:
+        an.apply_settings(snap_cfg(fake.path))
+        assert wait_for(lambda: an.snapshot().active and an.snapshot().level > 0.4, 8)
+        assert wait_for(lambda: an.snapshot().balance < -0.8, 4)
+        s = an.snapshot()
+        assert s.left > 0.4 and s.right < 0.1 and band_peak(s) == "low_mid"
+    finally:
+        an.close()
+
+
+def test_snapclient_partial_odd_chunks_still_decode_aligned(tmp_path):
+    # 3-byte chunks never align to the 8-byte 24-bit stereo frame
+    fake = Fake(tmp_path, pcm_bytes=tone_pcm(1000.0, 24, 2, seconds=0.5), chunk=3001, interval=0.002)
+    an = make_analyzer()
+    try:
+        an.apply_settings(snap_cfg(fake.path, snapcast_bits=24))
+        assert wait_for(lambda: an.snapshot().active and an.snapshot().bands["mid"] > 0.7, 8)
+        assert an.status()["snapclient"]["bytes"] > 3001
+    finally:
+        an.close()
+
+
+def test_snapclient_env_binary_overrides_setting(tmp_path, monkeypatch):
+    fake = Fake(tmp_path, pcm_bytes=tone_pcm(1000.0))
+    monkeypatch.setenv(SNAPCLIENT_ENV, str(fake.path))
+    an = make_analyzer()
+    try:
+        an.apply_settings(snap_cfg("/nonexistent/snapclient"))
+        assert wait_for(lambda: an.status()["state"] == "running", 8)
+        assert an.status()["snapclient"]["binary"] == str(fake.path)
+    finally:
+        an.close()
+
+
+def test_snapclient_missing_binary_reports_install_hint_and_never_crashes(tmp_path):
+    an = make_analyzer()
+    try:
+        an.apply_settings(snap_cfg(tmp_path / "nope"))
+        assert wait_for(lambda: an.status()["state"] == "error", 4)
+        st = an.status()
+        assert "snapclient" in st["last_error"] and "apt install snapclient" in st["last_error"]
+        assert st["running"] is False and an.snapshot() is SILENT
+        assert wait_for(lambda: not audio_threads())  # setup problem: no spinning respawn loop
+        an.apply_settings(snap_cfg(tmp_path / "nope"))  # passive re-apply keeps the error
+        assert an.status()["state"] == "error"
+        fake = Fake(tmp_path, pcm_bytes=tone_pcm(1000.0))
+        an.apply_settings(snap_cfg(fake.path), retry=True)  # fixed config recovers
+        assert wait_for(lambda: an.status()["state"] == "running" and an.status()["last_error"] is None, 8)
+    finally:
+        an.close()
+
+
+def test_snapclient_non_executable_binary_is_a_clear_error(tmp_path):
+    f = tmp_path / "plain"
+    f.write_text("x")
+    an = make_analyzer()
+    try:
+        an.apply_settings(snap_cfg(f))
+        assert wait_for(lambda: an.status()["state"] == "error", 4)
+        assert "snapclient" in an.status()["last_error"]
+    finally:
+        an.close()
+
+
+def test_snapclient_crash_restarts_with_backoff_and_recovers(tmp_path):
+    fake = Fake(tmp_path, pcm_bytes=tone_pcm(1000.0, seconds=0.2), exit_after=0.15, exit_code=7)
+    an = make_analyzer()
+    try:
+        an.apply_settings(snap_cfg(fake.path))
+        assert wait_for(lambda: fake.starts >= 3, 10)
+        assert wait_for(lambda: an.status()["snapclient"]["restarts"] >= 2, 5)
+        sc = an.status()["snapclient"]
+        assert sc["last_exit_code"] == 7
+        assert wait_for(lambda: an.status()["state"] in ("running", "error"))
+        pids = fake.pids
+        assert len(set(pids)) == len(pids)
+        assert all(not pid_alive(p) for p in pids[:-1])  # previous incarnations are reaped
+    finally:
+        an.close()
+    assert all(not pid_alive(p) for p in fake.pids)
+    assert not audio_threads()
+
+
+def test_snapclient_exit_reports_error_then_clears_when_audio_returns(tmp_path):
+    fake = Fake(tmp_path, exit_after=0.05, exit_code=2)  # exits at once without audio
+    an = make_analyzer()
+    an.RECONNECT_S = (0.3, 0.3)
+    try:
+        an.apply_settings(snap_cfg(fake.path))
+        assert wait_for(lambda: an.status()["state"] == "error", 5)
+        st = an.status()
+        assert "exited" in st["last_error"] and "code 2" in st["last_error"] and an.snapshot() is SILENT
+        assert wait_for(lambda: fake.starts >= 2, 5)  # backoff restart
+        Fake(tmp_path, pcm_bytes=tone_pcm(1000.0))  # now it works
+        assert wait_for(lambda: an.status()["state"] == "running" and an.status()["last_error"] is None, 8)
+        assert an.status()["snapclient"]["connected"]
+    finally:
+        an.close()
+
+
+def test_snapclient_running_but_silent_process_is_reported_and_recovers(tmp_path):
+    fake = Fake(tmp_path)  # alive, writes nothing
+    an = make_analyzer()
+    an.SNAP_NO_DATA_S = 0.4
+    try:
+        an.apply_settings(snap_cfg(fake.path))
+        assert wait_for(lambda: an.status()["state"] == "error", 5)
+        assert "no audio" in an.status()["last_error"] and not an.status()["snapclient"]["connected"]
+        assert an.status()["snapclient"]["process_running"]
+    finally:
+        an.close()
+    assert not pid_alive(fake.pids[-1])
+
+
+def test_snapclient_generation_change_kills_old_process_and_ignores_old_output(tmp_path):
+    (tmp_path / "a").mkdir()
+    (tmp_path / "b").mkdir()
+    a = Fake(tmp_path / "a", pcm_bytes=tone_pcm(80.0, seconds=1.0))  # loud bass
+    b = Fake(tmp_path / "b", pcm_bytes=tone_pcm(9000.0, seconds=1.0))  # treble
+    an = make_analyzer()
+    try:
+        an.apply_settings(snap_cfg(a.path))
+        assert wait_for(lambda: an.snapshot().active and band_peak(an.snapshot()) == "bass", 8)
+        pid_a = a.pids[-1]
+        gen_before = an._gen
+        an.apply_settings(snap_cfg(b.path))
+        assert an._gen > gen_before
+        assert wait_for(lambda: not pid_alive(pid_a), 4)  # the old child is gone promptly
+        assert wait_for(lambda: b.starts == 1 and an.snapshot().active and band_peak(an.snapshot()) == "treble", 8)
+        old_gen = gen_before
+        seq = an.snapshot().seq
+        an._feed(old_gen, np.ones((512, 2)))  # a straggler from the previous config is dropped
+        assert an.snapshot().seq >= seq and band_peak(an.snapshot()) == "treble"
+        assert an._snap["binary"] == str(b.path)
+        # switching away to a non-process source also stops the child
+        an.apply_settings({"enabled": True, "source": "synthetic"})
+        assert wait_for(lambda: not pid_alive(b.pids[-1]), 4)
+        assert an.status()["snapclient"] is None
+    finally:
+        an.close()
+
+
+def test_snapclient_disable_terminates_child_without_orphans(tmp_path):
+    fake = Fake(tmp_path, pcm_bytes=tone_pcm(1000.0))
+    an = make_analyzer()
+    an.apply_settings(snap_cfg(fake.path))
+    assert wait_for(lambda: an.snapshot().active, 8)
+    pid = fake.pids[-1]
+    assert pid_alive(pid)
+    t0 = time.monotonic()
+    an.apply_settings({"enabled": False})
+    assert wait_for(lambda: not pid_alive(pid), 3) and time.monotonic() - t0 < 3
+    assert an.status()["state"] == "disabled" and an.snapshot() is SILENT
+    assert wait_for(lambda: not audio_threads())
+    an.close()
+
+
+def test_snapclient_close_kills_a_child_that_ignores_sigterm(tmp_path):
+    fake = Fake(tmp_path, pcm_bytes=tone_pcm(1000.0), ignore_term=True)
+    an = make_analyzer()
+    an.apply_settings(snap_cfg(fake.path))
+    assert wait_for(lambda: an.snapshot().active, 8)
+    pid = fake.pids[-1]
+    from chromaflow.audio import _SnapclientSource
+    old = _SnapclientSource.TERM_GRACE_S
+    _SnapclientSource.TERM_GRACE_S = 0.3
+    try:
+        t0 = time.monotonic()
+        an.close()
+    finally:
+        _SnapclientSource.TERM_GRACE_S = old
+    assert not pid_alive(pid) and not audio_threads() and time.monotonic() - t0 < 4
+    an.close()  # idempotent
+    assert an.snapshot() is SILENT
+
+
+def test_snapclient_requires_threaded_analyzer_and_reports_it(tmp_path):
+    an = AudioAnalyzer(threaded=False)
+    an.apply_settings(snap_cfg(tmp_path / "x"))
+    assert an.status()["state"] == "error" and "threaded" in an.status()["last_error"]
+    an.close()
+
+
+def test_snapclient_popen_injection_and_spawn_failure_is_contained():
+    calls = []
+
+    def boom(argv, **kw):
+        calls.append((argv, kw))
+        raise OSError(8, "Exec format error")
+
+    an = AudioAnalyzer(snapclient_popen=boom)
+    try:
+        an.apply_settings(snap_cfg("snapclient"))
+        assert wait_for(lambda: an.status()["state"] == "error", 4)
+        assert "apt install snapclient" in an.status()["last_error"]
+        argv, kw = calls[0]
+        assert argv[0] == "snapclient" and kw["shell"] is False and kw["stderr"] == subprocess.DEVNULL
+    finally:
+        an.close()
+
+
+# --------------------------------------------------------------------------- API / engine
+
+
+@pytest.fixture
+def snap_client(store):
+    eng = Engine(store, send_enabled=False, audio=make_analyzer())
+    app = create_app(store=store, engine=eng, start_loop=False, start_mqtt=False)
+    with TestClient(app) as c:
+        c.engine = eng
+        yield c
+
+
+def test_api_snapclient_settings_validation_and_roundtrip(client):
+    s = client.get("/api/audio/settings").json()
+    assert s["snapcast_host"] == "127.0.0.1" and s["snapcast_port"] == 1704 and s["snapcast_bits"] == 16
+    r = client.put("/api/audio/settings", json={
+        "source": "snapclient", "snapcast_host": "192.168.88.17", "snapcast_port": 1704,
+        "snapcast_instance": 4, "snapcast_sample_rate": 48000, "snapcast_bits": 16, "snapcast_channels": 2})
+    assert r.status_code == 200 and r.json()["source"] == "snapclient" and r.json()["snapcast_instance"] == 4
+    assert client.get("/api/audio/settings").json()["snapcast_host"] == "192.168.88.17"
+    assert client.get("/api/settings").json()["audio"]["snapcast_port"] == 1704
+    for bad in ({"snapcast_port": 0}, {"snapcast_bits": 8}, {"snapcast_channels": 3},
+                {"snapcast_host": "bad host"}, {"snapcast_host": ""}, {"snapcast_instance": 999},
+                {"snapcast_sample_rate": 10}, {"snapcast_binary": "x\x00"}, {"source": "nope"}):
+        payload = dict(bad)
+        if bad == {"snapcast_host": ""}:
+            payload["enabled"] = True
+        assert client.put("/api/audio/settings", json=payload).status_code == 400, bad
+    assert client.get("/api/audio/settings").json()["snapcast_port"] == 1704
+    assert client.get("/api/audio/devices").status_code == 200  # still works
+
+
+def test_api_snapclient_status_with_fake_binary_and_missing_binary(snap_client, tmp_path):
+    c = snap_client
+    st = c.get("/api/audio/status").json()
+    assert st["snapclient"] is None and st["state"] == "disabled"
+    r = c.put("/api/audio/settings", json=snap_cfg(tmp_path / "missing"))
+    assert r.status_code == 200 and r.json()["snapcast_binary"] == str(tmp_path / "missing")
+    assert wait_for(lambda: c.get("/api/audio/status").json()["state"] == "error", 4)
+    st = c.get("/api/audio/status").json()
+    assert "apt install snapclient" in st["last_error"] and st["source"] == "snapclient"
+    assert st["snapclient"]["host"] == "192.168.88.17" and st["snapclient"]["connected"] is False
+    fake = Fake(tmp_path, pcm_bytes=tone_pcm(1000.0))
+    c.put("/api/audio/settings", json={"snapcast_binary": str(fake.path)})
+    assert wait_for(lambda: c.get("/api/audio/status").json()["state"] == "running", 8)
+    assert wait_for(lambda: c.get("/api/audio/status").json()["snapshot"]["bands"]["mid"] > 0.7, 5)
+    st = c.get("/api/audio/status").json()
+    assert st["snapclient"]["connected"] and st["snapclient"]["bytes"] > 0
+    diag = c.get("/api/diagnostics").json()["audio"]
+    assert diag["snapclient"]["port"] == 1704 and "spectrum" not in diag["snapshot"]
+    assert c.get("/api/engine/state").json()["audio"]["source"] == "snapclient"
+    assert "s3cret" not in str(st)
+    c.put("/api/audio/settings", json={"enabled": False})
+    assert wait_for(lambda: not pid_alive(fake.pids[-1]), 4)
+    assert c.get("/api/audio/status").json()["snapclient"] is None
+
+
+def test_engine_keeps_rendering_with_snapclient_missing_or_failing(store, tmp_path):
+    make_room(store)
+    store.set_settings({"audio": snap_cfg(tmp_path / "missing")})
+    an = make_analyzer()
+    eng = Engine(store, send_enabled=False, audio=an)
+    try:
+        for i in range(5):
+            eng.tick(eng.clock() + 0.05 * i)
+        assert wait_for(lambda: an.status()["state"] == "error", 4)
+        eng.tick(eng.clock() + 0.5)
+        assert eng.audio.snapshot() is SILENT
+        # a crashing fake keeps the engine ticking too
+        fake = Fake(tmp_path, exit_after=0.05)
+        store.set_settings({"audio": snap_cfg(fake.path)})
+        for i in range(10):
+            eng.tick(eng.clock() + 0.05 * i)
+            time.sleep(0.05)
+        assert wait_for(lambda: fake.starts >= 1, 4)
+    finally:
+        eng.audio.close()
+    assert not audio_threads()
+
+
+def test_app_shutdown_stops_snapclient_child(store, tmp_path):
+    fake = Fake(tmp_path, pcm_bytes=tone_pcm(1000.0))
+    store.set_settings({"audio": snap_cfg(fake.path)})
+    eng = Engine(store, send_enabled=False, audio=make_analyzer())
+    app = create_app(store=store, engine=eng, start_loop=False, start_mqtt=False)
+    with TestClient(app) as c:
+        assert wait_for(lambda: c.get("/api/audio/status").json()["state"] == "running", 8)
+        pid = fake.pids[-1]
+        assert pid_alive(pid)
+    assert wait_for(lambda: not pid_alive(pid), 4) and wait_for(lambda: not audio_threads())
+    assert eng.audio.snapshot() is SILENT
