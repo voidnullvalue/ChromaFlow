@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import Any
 
 from .ledfx_content import ContentPlanner
+from .media import MediaLibrary
 from .models import Device, ValidationError
 
 SUPPORTED_TYPES = {
@@ -161,10 +162,21 @@ def _virtual_segments(cfg: dict[str, Any]) -> list[dict[str, Any]]:
     return out
 
 
+def _uploaded_media_names(store) -> list[str]:
+    """Names of the media assets already uploaded next to this store (the API's media directory)."""
+    try:
+        return MediaLibrary(Path(store.db_path).parent / "media").names()
+    except Exception:  # noqa: BLE001 - an unreadable/absent media dir just means "no uploads"
+        return []
+
+
 def build_import_plan(store, raw: Any, *, overwrite: bool = False,
-                      meta: dict[str, Any] | None = None) -> dict[str, Any]:
+                      meta: dict[str, Any] | None = None,
+                      media_names: list[str] | None = None) -> dict[str, Any]:
     """Build a reviewable import plan. Reads only; never writes or transmits."""
     cfg = _load_json(raw)
+    if media_names is None:
+        media_names = _uploaded_media_names(store)
     existing = store.view()
     existing_devices = existing["devices"]
 
@@ -570,7 +582,8 @@ def build_import_plan(store, raw: Any, *, overwrite: bool = False,
     # auto_activate stays false: importing never starts output.
     planner = ContentPlanner(
         cfg, existing, store.get_settings(), vfix=vfix, dev_fix=dev_fix, virtual_names=virtual_names,
-        excluded=excluded_vids, overwrite=overwrite, warnings=warnings, skipped=skipped, unsupported=unsupported)
+        excluded=excluded_vids, overwrite=overwrite, warnings=warnings, skipped=skipped, unsupported=unsupported,
+        media_names=media_names)
     content = planner.run()
     docs = content["docs"]
     unchanged = content["unchanged"]
@@ -659,14 +672,15 @@ def _check_graph(store, plan: dict[str, Any]) -> None:
 
 
 def import_ledfx(store, raw: Any, *, dry_run: bool = True, confirm: bool = False,
-                 overwrite: bool = False, meta: dict[str, Any] | None = None) -> dict[str, Any]:
+                 overwrite: bool = False, meta: dict[str, Any] | None = None,
+                 media_names: list[str] | None = None) -> dict[str, Any]:
     """Plan (and with ``dry_run=False, confirm=True`` apply) a LedFx import. Never talks to LedFx.
 
     Applying writes every planned entity, and the audio settings subset, in one transaction: either all of it
     lands or none. It does not start output, activate a scene, change the playing scene, schedule or autoplay
     anything, and keeps audio capture disabled.
     """
-    plan = build_import_plan(store, raw, overwrite=overwrite, meta=meta)
+    plan = build_import_plan(store, raw, overwrite=overwrite, meta=meta, media_names=media_names)
     plan["dry_run"] = bool(dry_run)
     if dry_run:
         return plan

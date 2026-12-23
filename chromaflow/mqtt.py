@@ -14,6 +14,13 @@ Topics (prefix configurable, default ``chromaflow``):
                                  {"value":null} clears that override; "clear" clears all
   {prefix}/effect/param/clear    any payload clears all live parameter overrides
 
+Optional Home Assistant discovery (``mqtt.ha_discovery``, off by default) additionally publishes
+retained configs under ``{ha_prefix}/{component}/{node}/{object}/config`` (default ha_prefix
+``homeassistant``; node = sanitised client id) for: ``number`` master brightness, ``switch`` blackout,
+``switch`` pause, ``select`` scene (options are scene names, plus "off"), ``button`` release outputs, and
+the retained ``{prefix}/scene/active`` topic carrying the active scene's option label. Switching the flag
+off (or disabling MQTT) publishes empty retained payloads on those topics so the entities disappear.
+
 The bridge only subscribes to command topics and only publishes on state
 topics, so state is never fed back into commands. Command handlers are
 marshalled onto the asyncio event loop to run in sequence with the render
@@ -26,11 +33,14 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import re
 import threading
 import time
 from typing import Any
 
 _LOGGER = logging.getLogger("chromaflow.mqtt")
+
+SCENE_OFF = "off"
 
 
 class MqttBridge:
@@ -48,6 +58,11 @@ class MqttBridge:
         self._lock = threading.Lock()  # serialises start/stop; paho callbacks never take it
         self._prefix = "chromaflow"  # prefix the running client was started with
         self._last_fingerprint: str | None = None
+        # Home Assistant discovery: topic -> payload currently retained on the broker (this session).
+        self._ha_published: dict[str, str] = {}
+        self._ha_key: tuple | None = None  # what the last reconcile was computed from
+        self._ha_force = False
+        self._ha_scene_label: str | None = None
 
     # ------------------------------------------------------------------ lifecycle
 
@@ -72,7 +87,7 @@ class MqttBridge:
         if sig == self._signature:
             self._loop = loop or self._loop
             return
-        self._teardown()
+        self._teardown(clear_discovery=not (cfg.get("enabled") and cfg.get("ha_discovery")))
         self._signature = sig
         self._loop = loop or self._loop
         if not cfg.get("enabled"):
@@ -107,13 +122,23 @@ class MqttBridge:
             self.client = None
             _LOGGER.warning("MQTT start failed: %s", exc)
 
-    def _teardown(self) -> None:
+    def _teardown(self, clear_discovery: bool = False) -> None:
+        """Stop the client. ``clear_discovery`` removes our Home Assistant entities first (they are retained)."""
         client = self.client
         self.client = None
         connected = self.connected
         self.connected = False
         if client is None:
             return
+        try:
+            if connected and clear_discovery and self._ha_published:
+                self._ha_clear(client)
+        except Exception:  # noqa: BLE001
+            pass
+        if clear_discovery:
+            self._ha_published = {}  # cleared above (or unreachable): nothing more we can do
+        # else: keep what we published so the next connection can remove entries that are no longer wanted
+        self._ha_key = None
         try:
             if connected:
                 # The old prefix: settings may already name a new one.
@@ -161,6 +186,8 @@ class MqttBridge:
             ])
             self._last_fingerprint = None
             self.last_publish_at = 0.0
+            self._ha_force = True  # retained configs are re-sent after every (re)connect
+            self._ha_key = None
         except Exception as exc:  # noqa: BLE001
             self.last_error = str(exc)
 
@@ -217,7 +244,26 @@ class MqttBridge:
         if payload.lower() in ("off", "stop", "none", ""):
             self.engine.stop_scene()
             return
-        self.engine.activate_scene(payload)
+        scenes = self.store.view()["scenes"]
+        if payload in scenes:
+            self.engine.activate_scene(payload)
+            return
+        # Home Assistant's select sends the option label (the scene name).
+        target = dict(self.scene_options()).get(payload)
+        if target is None:
+            low = payload.lower()
+            matches = [sid for label, sid in self.scene_options() if label.lower() == low]
+            target = matches[0] if len(matches) == 1 else None
+        self.engine.activate_scene(target or payload)
+
+    def scene_options(self) -> list[tuple[str, str]]:
+        """(label, scene id) pairs: the scene name, with the id appended when names collide."""
+        scenes = self.store.view()["scenes"]
+        counts: dict[str, int] = {}
+        for sc in scenes.values():
+            counts[sc["name"]] = counts.get(sc["name"], 0) + 1
+        out = [(sc["name"] if counts[sc["name"]] == 1 else f"{sc['name']} [{sid}]", sid) for sid, sc in scenes.items()]
+        return sorted(out, key=lambda t: (t[0].lower(), t[1]))
 
     def _cmd_playlist(self, payload: str) -> None:
         if payload.lower() in ("off", "stop", "none", ""):
@@ -260,6 +306,10 @@ class MqttBridge:
         if client is None or not self.connected:
             return
         cfg = self.store.get_settings().get("mqtt") or {}
+        try:
+            self._reconcile_discovery(client, cfg)
+        except Exception as exc:  # noqa: BLE001
+            self.last_error = f"home assistant discovery: {exc}"
         hz = float(cfg.get("publish_hz", 1.0))
         now = time.monotonic()
         if not force and now - self.last_publish_at < 1.0 / max(hz, 0.1):
@@ -267,6 +317,7 @@ class MqttBridge:
         try:
             state = self.engine.state()
             state.pop("test_overrides", None)
+            self._publish_active_scene(client, cfg, state)
             fingerprint = json.dumps(
                 {k: v for k, v in state.items() if k not in ("scene_time", "uptime_s")},
                 sort_keys=True, default=str,
@@ -280,6 +331,89 @@ class MqttBridge:
         except Exception as exc:  # noqa: BLE001
             self.last_error = str(exc)
 
+    # ------------------------------------------------------------------ Home Assistant discovery
+
+    @staticmethod
+    def _node_id(cfg: dict[str, Any]) -> str:
+        return re.sub(r"[^A-Za-z0-9_-]", "_", str(cfg.get("client_id") or "chromaflow")) or "chromaflow"
+
+    def ha_configs(self, cfg: dict[str, Any]) -> dict[str, str]:
+        """Desired retained discovery messages: topic -> JSON payload."""
+        from . import __version__
+
+        prefix = self._prefix
+        ha = str(cfg.get("ha_discovery_prefix") or "homeassistant").strip("/")
+        node = self._node_id(cfg)
+        device = {"identifiers": [node], "name": "ChromaFlow", "manufacturer": "ChromaFlow",
+                  "model": "Spatial lighting engine", "sw_version": __version__}
+        common = {"availability_topic": f"{prefix}/availability", "payload_available": "online",
+                  "payload_not_available": "offline", "device": device}
+        state = f"{prefix}/state"
+
+        def entity(component: str, obj: str, name: str, **fields: Any) -> tuple[str, str]:
+            body = {"name": name, "unique_id": f"{node}_{obj}", "object_id": f"{node}_{obj}", **common, **fields}
+            return f"{ha}/{component}/{node}/{obj}/config", json.dumps(body, sort_keys=True)
+
+        options = [SCENE_OFF] + [label for label, _ in self.scene_options()]
+        items = [
+            entity("number", "master_brightness", "Master brightness", command_topic=f"{prefix}/brightness/set",
+                   state_topic=state, value_template="{{ (value_json.master_brightness * 100) | round(0) | int }}",
+                   min=0, max=100, step=1, unit_of_measurement="%", mode="slider", icon="mdi:brightness-6"),
+            entity("switch", "blackout", "Blackout", command_topic=f"{prefix}/blackout/set", state_topic=state,
+                   value_template="{{ 'on' if value_json.blackout else 'off' }}", payload_on="on",
+                   payload_off="off", state_on="on", state_off="off", icon="mdi:lightbulb-off"),
+            entity("switch", "paused", "Paused", command_topic=f"{prefix}/pause/set", state_topic=state,
+                   value_template="{{ 'on' if value_json.paused else 'off' }}", payload_on="on",
+                   payload_off="off", state_on="on", state_off="off", icon="mdi:pause"),
+            entity("select", "scene", "Scene", command_topic=f"{prefix}/scene/set",
+                   state_topic=f"{prefix}/scene/active", options=options, icon="mdi:palette"),
+            entity("button", "release", "Release outputs", command_topic=f"{prefix}/release/set",
+                   payload_press="release", icon="mdi:stop-circle-outline"),
+        ]
+        return dict(items)
+
+    def _ha_clear(self, client) -> None:
+        for topic in list(self._ha_published):
+            client.publish(topic, "", retain=True)
+        client.publish(f"{self._prefix}/scene/active", "", retain=True)
+        self._ha_published = {}
+        self._ha_scene_label = None
+
+    def _reconcile_discovery(self, client, cfg: dict[str, Any]) -> None:
+        """Make the broker's retained discovery messages match the settings (publish, update or remove)."""
+        enabled = bool(cfg.get("enabled") and cfg.get("ha_discovery"))
+        if not enabled and not self._ha_published:
+            return
+        desired = self.ha_configs(cfg) if enabled else {}
+        key = (self._prefix, tuple(sorted(desired.items())))
+        if key == self._ha_key and not self._ha_force:
+            return
+        for topic in [t for t in self._ha_published if t not in desired]:
+            client.publish(topic, "", retain=True)
+            del self._ha_published[topic]
+        for topic, payload in desired.items():
+            if self._ha_force or self._ha_published.get(topic) != payload:
+                client.publish(topic, payload, retain=True)
+                self._ha_published[topic] = payload
+        if not enabled:
+            client.publish(f"{self._prefix}/scene/active", "", retain=True)
+            self._ha_scene_label = None
+        self._ha_key = key
+        self._ha_force = False
+        if enabled:
+            self._ha_scene_label = None  # republish the active scene right after the configs
+
+    def _publish_active_scene(self, client, cfg: dict[str, Any], state: dict[str, Any]) -> None:
+        if not (cfg.get("enabled") and cfg.get("ha_discovery")):
+            return
+        sid = state.get("active_scene_id")
+        label = SCENE_OFF
+        if sid:
+            label = next((lb for lb, i in self.scene_options() if i == sid), SCENE_OFF)
+        if label != self._ha_scene_label:
+            client.publish(f"{self._prefix}/scene/active", label, retain=True)
+            self._ha_scene_label = label
+
     def status(self) -> dict[str, Any]:
         cfg = self.store.get_settings().get("mqtt") or {}
         return {
@@ -289,4 +423,6 @@ class MqttBridge:
             "published_count": self.published_count,
             "commands_handled": self.commands_handled,
             "topic_prefix": cfg.get("topic_prefix"),
+            "ha_discovery": bool(cfg.get("ha_discovery")),
+            "ha_entities": len(self._ha_published),
         }

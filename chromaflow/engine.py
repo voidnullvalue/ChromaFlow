@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import copy
 import logging
+import random
 import threading
 import time
 from collections import deque
@@ -38,7 +39,8 @@ class EngineError(RuntimeError):
 
 class Engine:
     def __init__(self, store, *, clock: Callable[[], float] | None = None,
-                 send_enabled: bool = True, audio: AudioAnalyzer | None = None):
+                 send_enabled: bool = True, audio: AudioAnalyzer | None = None,
+                 playlist_seed: int | None = None):
         self.store = store
         self.clock = clock or time.monotonic
         self.send_enabled = send_enabled
@@ -53,7 +55,14 @@ class Engine:
         # Playback state
         self.active_scene_id: str | None = None
         self.playlist_id: str | None = None
-        self.playlist_index: int = 0
+        self.playlist_index: int = 0  # index into the playlist's item list (not the shuffled position)
+        # Playlist session: shuffled/sequential order per cycle, position in it, effective (jittered) timing.
+        self._pl_seed = int(playlist_seed) if playlist_seed is not None else random.SystemRandom().getrandbits(32)
+        self._pl_orders: dict[int, list[int]] = {}
+        self._pl_cycle: int = 0
+        self._pl_pos: int = 0
+        self._pl_factor: float = 1.0
+        self._pl_mode: str = "sequential"
         self.playing: bool = False
         self.paused: bool = False
         self.blackout: bool = False
@@ -293,6 +302,61 @@ class Engine:
 
     # ------------------------------------------------------------------ playlists
 
+    # Shuffle/jitter are deterministic per (seed, playlist, cycle[, position]): the same seed replays the
+    # same show, and stepping back/forward over an item never re-rolls it. The seed is the playlist's own
+    # ``seed`` when set, otherwise a per-engine session seed.
+    PLAYLIST_MIN_ITEM_S = 0.1
+    PLAYLIST_MAX_ITEM_S = 86400.0
+    _PL_KEEP_CYCLES = 4
+
+    def _pl_rng(self, pl: dict[str, Any], *tag: Any) -> random.Random:
+        seed = pl.get("seed")
+        seed = self._pl_seed if seed is None else int(seed)
+        return random.Random(":".join(str(t) for t in (seed, pl.get("id", ""), *tag)))
+
+    def _pl_order(self, pl: dict[str, Any], cycle: int) -> list[int]:
+        """Item order of one cycle: identity, or a seeded permutation (every item exactly once)."""
+        orders = self._pl_orders
+        if cycle in orders:
+            return orders[cycle]
+        n = len(pl["items"])
+        order = list(range(n))
+        if pl.get("mode", "sequential") == "shuffle" and n > 1:
+            self._pl_rng(pl, "order", cycle).shuffle(order)
+            prev = orders.get(cycle - 1)
+            if prev and order[0] == prev[-1]:  # no immediate repeat across the cycle boundary
+                k = self._pl_rng(pl, "swap", cycle).randrange(1, n)
+                order[0], order[k] = order[k], order[0]
+        orders[cycle] = order
+        for old in [c for c in orders if c < cycle - self._PL_KEEP_CYCLES]:
+            del orders[old]
+        return order
+
+    def _pl_jitter(self, pl: dict[str, Any], cycle: int, pos: int) -> float:
+        j = float(pl.get("jitter", 0.0) or 0.0)
+        if j <= 0.0:
+            return 1.0
+        return 1.0 + self._pl_rng(pl, "jitter", cycle, pos).uniform(-j, j)
+
+    def _pl_item_duration(self, pl: dict[str, Any], idx: int) -> float:
+        base = float(pl["items"][idx]["duration_s"])
+        return min(self.PLAYLIST_MAX_ITEM_S, max(self.PLAYLIST_MIN_ITEM_S, base * self._pl_factor))
+
+    def _pl_enter(self, pl: dict[str, Any], cycle: int, pos: int, *, now: float | None = None) -> None:
+        """Activate the item at (cycle, pos); raises NotFound when its scene vanished."""
+        order = self._pl_order(pl, cycle)
+        idx = order[pos]
+        paused = self.paused
+        self._activate_scene_locked(pl["items"][idx]["scene_id"], keep_playlist=True, now=now)
+        self.playlist_id = pl["id"]
+        self.playlist_index = idx
+        self._pl_cycle, self._pl_pos = cycle, pos
+        self._pl_mode = pl.get("mode", "sequential")
+        self._pl_factor = self._pl_jitter(pl, cycle, pos)
+        if paused:  # a manual next/prev keeps a paused show paused (on the first frame of the new item)
+            self.paused = True
+            self._paused_at = self.clock() if now is None else now
+
     def play_playlist(self, playlist_id: str) -> dict[str, Any]:
         with self.lock:
             snap = self.store.view()
@@ -301,15 +365,86 @@ class Engine:
                 raise NotFound(f"playlist {playlist_id} not found")
             if not pl["items"]:
                 raise ValidationError("playlist has no items")
-            self._activate_scene_locked(pl["items"][0]["scene_id"], keep_playlist=True)
-            self.playlist_id = playlist_id
-            self.playlist_index = 0
+            self._pl_orders = {}
+            self.paused = False  # a freshly started playlist always plays
+            self._pl_enter(pl, 0, 0)
             return self.state()
 
     def stop_playlist(self) -> dict[str, Any]:
         with self.lock:
             self.playlist_id = None
             self.playlist_index = 0
+            self._pl_orders = {}
+            return self.state()
+
+    def _pl_step(self, pl: dict[str, Any], delta: int) -> tuple[int, int] | None:
+        """(cycle, pos) after moving ``delta`` (+1/-1) from the current item; None = playlist ends."""
+        n = len(pl["items"])
+        cycle, pos = self._pl_cycle, self._pl_pos
+        if delta > 0:
+            if pos + 1 < n:
+                return cycle, pos + 1
+            return (cycle + 1, 0) if pl.get("loop", True) else None
+        if pos > 0:
+            return cycle, pos - 1
+        if cycle > 0 and (cycle - 1) in self._pl_orders:
+            return cycle - 1, n - 1
+        return (cycle, n - 1) if pl.get("loop", True) else (cycle, 0)
+
+    def _pl_sync(self, pl: dict[str, Any]) -> None:
+        """Re-seat the session after the playlist was edited while running (item count or mode changed)."""
+        n = len(pl["items"])
+        order = self._pl_orders.get(self._pl_cycle)
+        if order is not None and len(order) == n and self._pl_mode == pl.get("mode", "sequential"):
+            return
+        current = self.playlist_index
+        self._pl_orders = {}
+        self._pl_cycle += 1  # new permutation; the item that is playing keeps playing
+        order = self._pl_order(pl, self._pl_cycle)
+        if current in order:
+            if pl.get("mode", "sequential") == "shuffle":
+                k = order.index(current)
+                order[0], order[k] = order[k], order[0]
+                self._pl_pos = 0
+            else:
+                self._pl_pos = order.index(current)
+        else:
+            self._pl_pos = 0
+            self.playlist_index = order[0]
+        self._pl_mode = pl.get("mode", "sequential")
+
+    def _playlist_move(self, delta: int, now: float | None = None) -> bool:
+        """Advance/step the running playlist. False when it ended (non-looping) or broke."""
+        snap = self.store.view()
+        pl = snap["playlists"].get(self.playlist_id)
+        if pl is None or not pl["items"]:
+            self.playlist_id = None
+            return False
+        self._pl_sync(pl)
+        target = self._pl_step(pl, delta)
+        if target is None:
+            self._stop_locked(self.clock() if now is None else now)
+            return False
+        try:
+            self._pl_enter(pl, *target, now=now)
+        except NotFound as exc:
+            self._note_error("playlist", f"playlist {self.playlist_id}: {exc}")
+            self.playlist_id = None
+            return False
+        return True
+
+    def next_playlist_item(self) -> dict[str, Any]:
+        with self.lock:
+            if not self.playlist_id:
+                raise ValidationError("no playlist is running")
+            self._playlist_move(+1)
+            return self.state()
+
+    def previous_playlist_item(self) -> dict[str, Any]:
+        with self.lock:
+            if not self.playlist_id:
+                raise ValidationError("no playlist is running")
+            self._playlist_move(-1)
             return self.state()
 
     def _advance_playlist(self, now: float) -> None:
@@ -322,28 +457,18 @@ class Engine:
             return
         if not self.playing or not self.active_scene_id:
             return
+        self._pl_sync(pl)
         idx = min(self.playlist_index, len(pl["items"]) - 1)
-        duration = float(pl["items"][idx]["duration_s"])
+        duration = self._pl_item_duration(pl, idx)
         elapsed = self._elapsed(now)
         if elapsed < duration:
             return
-        nxt = idx + 1
-        if nxt >= len(pl["items"]):
-            if not pl.get("loop", True):
-                self._stop_locked(now)
-                return
-            nxt = 0
-        try:
-            self._activate_scene_locked(pl["items"][nxt]["scene_id"], keep_playlist=True, now=now)
-        except NotFound as exc:
-            self._note_error("playlist", f"playlist {self.playlist_id}: {exc}")
-            self.playlist_id = None
+        if not self._playlist_move(+1, now):
             return
-        self.playlist_index = nxt
         # Carry the sub-tick overshoot so long playlists do not drift by a frame per item. After a
         # real stall (suspend, blocked host) start fresh instead of racing through missed items.
         overshoot = elapsed - duration
-        if overshoot < min(1.0, float(pl["items"][nxt]["duration_s"])):
+        if overshoot < min(1.0, self._pl_item_duration(pl, self.playlist_index)):
             self.scene_time_offset = overshoot
 
     # ------------------------------------------------------------------ schedules
@@ -960,6 +1085,7 @@ class Engine:
                 "live_effect": live,
                 "playlist_id": self.playlist_id,
                 "playlist_index": self.playlist_index,
+                "playlist": self._playlist_state(),
                 "playing": self.playing,
                 "paused": self.paused,
                 "blackout": self.blackout,
@@ -980,6 +1106,24 @@ class Engine:
                 "last_loop_error": self.last_loop_error,
                 "audio": self._audio_state(),
             }
+
+    def _playlist_state(self) -> dict[str, Any] | None:
+        if not self.playlist_id:
+            return None
+        pl = self.store.view()["playlists"].get(self.playlist_id)
+        if pl is None or not pl["items"]:
+            return None
+        n = len(pl["items"])
+        order = self._pl_orders.get(self._pl_cycle) or list(range(n))
+        idx = min(self.playlist_index, n - 1)
+        return {
+            "mode": pl.get("mode", "sequential"),
+            "jitter": float(pl.get("jitter", 0.0) or 0.0),
+            "cycle": self._pl_cycle,
+            "position": self._pl_pos,
+            "order": list(order),
+            "item_duration_s": self._pl_item_duration(pl, idx),
+        }
 
     def _audio_state(self) -> dict[str, Any]:
         try:

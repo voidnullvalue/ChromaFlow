@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import hashlib
 import re
+from collections.abc import Iterable
 from typing import Any
 
 from .ledfx_effects import (
@@ -80,7 +81,8 @@ class ContentPlanner:
     def __init__(self, cfg: dict[str, Any], view: dict[str, dict[str, Any]], settings: dict[str, Any], *,
                  vfix: dict[str, list[str]], dev_fix: dict[str, list[str]], virtual_names: dict[str, str],
                  excluded: dict[str, str], overwrite: bool, warnings: list[str], skipped: list[dict[str, Any]],
-                 unsupported: list[dict[str, Any]]):
+                 unsupported: list[dict[str, Any]], media_names: Iterable[str] = ()):
+        self.media_names = list(media_names)
         self.cfg, self.view, self.settings = cfg, view, settings
         self.vfix, self.dev_fix, self.virtual_names, self.excluded = vfix, dev_fix, virtual_names, excluded
         self.overwrite = overwrite
@@ -227,7 +229,7 @@ class ContentPlanner:
                     pcfg = pobj.get("config") if isinstance(pobj, dict) and isinstance(pobj.get("config"), dict) else pobj
                     pname = pobj.get("name", pid) if isinstance(pobj, dict) else pid
                     try:
-                        mapped = map_effect(etype, pcfg, self.resolver)
+                        mapped = map_effect(etype, pcfg, self.resolver, self.media_names)
                     except Unmapped as exc:
                         self.skipped.append({"id": label, "reason": str(exc)})
                         self.warnings.append(f"preset {label!r}: {exc}; skipped")
@@ -283,7 +285,7 @@ class ContentPlanner:
                     self.warnings.append(msg)
                     continue
                 try:
-                    mapped = map_effect(etype, ecfg, self.resolver)
+                    mapped = map_effect(etype, ecfg, self.resolver, self.media_names)
                 except Unmapped as exc:
                     msg = f"scene {sname!r}: virtual {vid!r}: {exc}; assignment skipped"
                     report["skipped"].append(msg)
@@ -318,6 +320,33 @@ class ContentPlanner:
             self.scene_report.append(report)
 
     # ------------------------------------------------------------------ playlists
+
+    def _playlist_jitter(self, pobj: dict[str, Any], pname: str) -> float:
+        """LedFx ``timing.jitter`` ({enabled, factor}, a bare number or a flag) -> ChromaFlow jitter fraction 0..1."""
+        timing = pobj.get("timing") if isinstance(pobj.get("timing"), dict) else {}
+        raw = timing.get("jitter", pobj.get("jitter"))
+        enabled: bool | None = None
+        factor: Any = None
+        if isinstance(raw, dict):
+            enabled = bool(raw.get("enabled", True))
+            factor = raw.get("factor", raw.get("amount"))
+        elif isinstance(raw, bool):
+            enabled = raw
+        elif isinstance(raw, (int, float)):
+            enabled, factor = raw > 0, raw
+        flag = timing.get("jitter_enabled")
+        if flag is not None:
+            enabled = bool(flag) and enabled is not False
+        if not enabled:
+            return 0.0
+        if isinstance(factor, bool) or not isinstance(factor, (int, float)):
+            factor = 0.1  # LedFx's default factor when none is given
+        if factor <= 0:
+            return 0.0
+        clamped = min(float(factor), 1.0)
+        if clamped != float(factor):
+            self.warnings.append(f"playlist {pname!r}: jitter factor {factor:g} clamped to 1")
+        return round(clamped, 4)
 
     def plan_playlists(self) -> None:
         for pid, pobj in _items(self.cfg.get("playlists")):
@@ -371,17 +400,22 @@ class ContentPlanner:
             for msg in report["dropped"]:
                 self.warnings.append(f"playlist {pname!r}: {msg}")
             mode = str(pobj.get("mode", "sequence")).lower()
-            if mode not in ("sequence", "sequential", "loop", ""):
+            cf_mode = "sequential"
+            if mode in ("shuffle", "random"):
+                cf_mode = "shuffle"
+            elif mode not in ("sequence", "sequential", "loop", ""):
                 self.warnings.append(f"playlist {pname!r}: mode {mode!r} is not supported; imported as an ordered, looping list")
-            timing = pobj.get("timing")
-            if isinstance(timing, dict) and (timing.get("jitter") or timing.get("jitter_enabled")):
-                self.warnings.append(f"playlist {pname!r}: jitter timing is not supported; fixed durations used")
+            jitter = self._playlist_jitter(pobj, pname)
             if not items:
                 self.unsupported.append({"id": pid, "type": "playlist", "reason": "none of its scenes could be imported"})
                 report["status"] = "unsupported"
                 self.playlist_report.append(report)
                 continue
             doc = {"id": self.ids.alloc("ledfx-playlist-", pid), "name": pname[:120], "items": items, "loop": True}
+            if cf_mode != "sequential":
+                doc["mode"] = cf_mode
+            if jitter:
+                doc["jitter"] = jitter
             status = self._put("playlists", doc, pid)
             report.update(id=doc["id"], items=len(items), status=status or "invalid")
             self.playlist_report.append(report)

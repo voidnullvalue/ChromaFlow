@@ -147,7 +147,7 @@ def test_dry_run_reports_every_section_without_touching_anything(store):
     assert effects["ledfx-fx-black"]["layers"][0]["params"]["color"] == "#000000"
     # explicit warnings: missing/unsupported virtuals, unmapped types, mode/jitter, audio, placement
     text = "\n".join(plan["warnings"])
-    for needle in ("virtual 'ghost'", "virtual 'motor-v'", "gifplayer", "shuffle", "jitter", "min_volume",
+    for needle in ("virtual 'ghost'", "virtual 'motor-v'", "gifplayer", "min_volume",
                    "not placed in a Space", "Broken"):
         assert needle in text, needle
     assert any(s["id"] == "empty" for s in plan["skipped"])
@@ -411,8 +411,9 @@ def test_every_mapped_ledfx_type_yields_a_valid_chromaflow_effect(ledfx_type):
 
 def test_unmapped_types_raise_with_reason_and_clamping_is_reported():
     res = PaletteResolver()
-    for t, needle in (("gifplayer", "asset storage"), ("imagePlayer", "asset storage"), ("game_of_life", "stateful"),
-                      ("blender", "composite"), ("totallyNew", "no ChromaFlow equivalent"), ("", "missing")):
+    for t, needle in (("gifplayer", "no image reference"), ("imagePlayer", "no image reference"), ("sentry", "simulation"),
+                      ("webcam", "no ChromaFlow equivalent"), ("blender", "composite"),
+                      ("totallyNew", "no ChromaFlow equivalent"), ("", "missing")):
         with pytest.raises(Unmapped, match=needle):
             map_effect(t, {}, res)
     m = map_effect("rainbow", {"speed": 1000.0, "frequency": 99.0, "unknown_key": 1, "blur": 4}, res)

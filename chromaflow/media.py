@@ -136,6 +136,19 @@ def sanitize_name(raw: str) -> str:
     return name if valid_name(name) else ""
 
 
+def sniff_format(data: bytes) -> str | None:
+    """Image format from the magic bytes alone (no Pillow): PNG / JPEG / GIF / WEBP, else ``None``."""
+    if data.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "PNG"
+    if data.startswith(b"\xff\xd8\xff"):
+        return "JPEG"
+    if data[:6] in (b"GIF87a", b"GIF89a"):
+        return "GIF"
+    if data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return "WEBP"
+    return None
+
+
 def _normalise_format(fmt: str | None) -> str:
     fmt = (fmt or "").upper()
     return _FORMAT_ALIASES.get(fmt, fmt)
@@ -517,6 +530,14 @@ class MediaLibrary:
         path = self.path_for(name)
         return self._file_meta(name, path, os.lstat(path))
 
+    def files(self) -> list[tuple[str, Path, int]]:
+        """(name, path, size) of every uploaded asset (plain files only), sorted case-insensitively."""
+        return [(n, p, st.st_size) for n, p, st in self._scan()]
+
+    def names(self) -> list[str]:
+        """Names of the uploaded (non built-in) assets, sorted case-insensitively."""
+        return [n for n, _, _ in self._scan()]
+
     def usage(self) -> dict[str, int]:
         files = self._scan()
         return {"assets": len(files), "bytes": sum(st.st_size for _, _, st in files)}
@@ -583,6 +604,11 @@ class MediaLibrary:
             raise MediaError(f"media library is full ({MAX_ASSETS} assets); delete some first", 413)
         if sum(existing.values()) - existing.get(name, 0) + len(data) > MAX_TOTAL_BYTES:
             raise MediaError("media library is full (total size limit); delete some assets first", 413)
+        self._write_atomic(name, data)
+        return self.meta(name)
+
+    def _write_atomic(self, name: str, data: bytes) -> None:
+        """Temp file + ``os.replace`` into the media directory; refuses to replace links/directories."""
         self.directory.mkdir(parents=True, exist_ok=True)
         target = self.directory / name
         if os.path.lexists(target) and (os.path.islink(target) or not os.path.isfile(target)):
@@ -601,7 +627,47 @@ class MediaLibrary:
                 tmp.unlink()
             except OSError:
                 pass
-        return self.meta(name)
+
+    # -- archive import (backup / export bundles)
+
+    def check_import(self, name: str, data: bytes) -> str:
+        """Validate one asset taken from an archive without storing it; returns its format.
+
+        Same name/size/format rules as an upload. With Pillow the file is fully decoded; without it the
+        magic bytes must match the extension, so a backup can still be restored on a Pillow-less host.
+        """
+        check_name(name)
+        if len(data) == 0:
+            raise MediaError(f"{name}: empty file", 400)
+        if len(data) > MAX_UPLOAD_BYTES:
+            raise MediaError(f"{name}: file too large; at most {MAX_UPLOAD_BYTES // (1024 * 1024)} MiB", 413)
+        want = EXTENSIONS[name.rpartition(".")[2].lower()]
+        if pillow_available():
+            try:
+                got = decode(io.BytesIO(data)).format
+            except MediaError as exc:
+                raise MediaError(f"{name}: {exc}", exc.status) from exc
+        else:
+            got = sniff_format(data)
+        if got != want:
+            raise MediaError(f"{name}: extension says {want} but the content is {got or 'not a known image'}", 415)
+        return want
+
+    def import_asset(self, name: str, data: bytes) -> str:
+        """Store an asset that passed :meth:`check_import`: ``"new"``, ``"replaced"`` or ``"unchanged"``."""
+        target = self.directory / name
+        if os.path.lexists(target):
+            if os.path.islink(target) or not os.path.isfile(target):
+                raise MediaError(f"cannot replace {name!r}", 400)
+            try:
+                if target.read_bytes() == data:
+                    return "unchanged"
+            except OSError:
+                pass
+            self._write_atomic(name, data)
+            return "replaced"
+        self._write_atomic(name, data)
+        return "new"
 
     def delete(self, name: str) -> None:
         if is_builtin(name):

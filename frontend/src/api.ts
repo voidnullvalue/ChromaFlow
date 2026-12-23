@@ -126,6 +126,18 @@ export async function apiUpload<T = any>(path: string, body: Blob, contentType: 
   return (await res.json()) as T;
 }
 
+/** POST raw bytes (e.g. a .zip archive) and return the parsed JSON reply. */
+export async function apiPostRaw<T = any>(path: string, body: Blob, contentType = "application/zip"): Promise<T> {
+  let res: Response;
+  try {
+    res = await fetch("/api" + path, { method: "POST", headers: authHeaders({ "Content-Type": contentType }), body });
+  } catch (e: any) {
+    throw new ApiError(`Network error: ${e?.message || "upload failed"}`, 0);
+  }
+  if (!res.ok) return failFrom(res);
+  return (await res.json()) as T;
+}
+
 /** Fetch a binary resource (with the API token) as a Blob, e.g. for an <img> preview behind auth. */
 export async function apiBlob(path: string): Promise<Blob> {
   let res: Response;

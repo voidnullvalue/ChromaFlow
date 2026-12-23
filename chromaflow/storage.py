@@ -19,8 +19,10 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from . import archive as media_archive
 from . import effects as fx
 from . import geometry
+from .media import MediaLibrary
 from .models import (
     ENTITY_MODELS,
     PROFILES,
@@ -609,8 +611,13 @@ class Store:
                 "settings": settings,
             }
 
+    def media_library(self) -> MediaLibrary:
+        """The default media library of this data dir (``<data-dir>/media``)."""
+        return MediaLibrary(self.db_path.parent / "media")
+
     def import_config(self, payload: dict[str, Any], *, dry_run: bool = True,
-                      before_apply: Callable[[], Any] | None = None) -> dict[str, Any]:
+                      before_apply: Callable[[], Any] | None = None,
+                      media: MediaLibrary | None = None) -> dict[str, Any]:
         """Validate an export/import payload. Applies only when dry_run is False.
 
         ``before_apply`` runs once the payload is known to be good (and without the store lock), so
@@ -640,6 +647,13 @@ class Store:
                     raise ValidationError(f"export {kind}/{key} id mismatch ({d['id']})")
                 data[kind][key] = validate_model(kind, d)
         self.validate_graph(data)
+        lib = media if media is not None else self.media_library()
+        missing = sorted(media_archive.referenced_assets(data["effects"]) - set(lib.names()))
+        if missing:
+            shown = ", ".join(missing[:6]) + (f" (+{len(missing) - 6} more)" if len(missing) > 6 else "")
+            warnings.append(
+                f"{len(missing)} uploaded media asset(s) used by image layers are not in this install's media library: "
+                f"{shown}. Upload them in Media, or import a .zip export that includes the files")
         settings_in = payload.get("settings")
         settings: dict[str, Any] | None = None
         if settings_in is not None:
@@ -678,6 +692,7 @@ class Store:
             "dry_run": dry_run,
             "counts": {k: len(v) for k, v in data.items()},
             "warnings": warnings,
+            "missing_media": missing,
             "applied": False,
         }
         if dry_run:
@@ -710,12 +725,48 @@ class Store:
         report["applied"] = True
         return report
 
+    def import_archive(self, arch: media_archive.Archive, *, dry_run: bool = True,
+                       before_apply: Callable[[], Any] | None = None,
+                       media: MediaLibrary | None = None) -> dict[str, Any]:
+        """Import a parsed export archive: its configuration (if any) and its media assets.
+
+        Everything is validated first (configuration graph, every image, library limits), so a rejected
+        archive changes nothing. Media is additive: assets already on disk but not in the archive are kept.
+        """
+        lib = media if media is not None else self.media_library()
+        plan = media_archive.plan_media(lib, arch.media)
+        incoming = {m["name"] for m in plan["assets"]}
+        if arch.config is not None:
+            report = self.import_config(arch.config, dry_run=True, media=lib)
+            report["missing_media"] = [n for n in report["missing_media"] if n not in incoming]
+            report["warnings"] = [w for w in report["warnings"] if "media asset(s)" not in w] + (
+                [f"{len(report['missing_media'])} referenced media asset(s) are missing from the archive and this "
+                 f"install: {', '.join(report['missing_media'][:6])}"] if report["missing_media"] else [])
+        else:
+            report = {"dry_run": True, "counts": {}, "warnings": [], "missing_media": [], "applied": False}
+        report["dry_run"] = dry_run
+        report["media"] = {"count": plan["count"], "bytes": plan["bytes"], "assets": plan["assets"], "applied": False}
+        if dry_run:
+            return report
+        if arch.config is not None:
+            applied = self.import_config(arch.config, dry_run=False, before_apply=before_apply, media=lib)
+            report["applied"] = applied["applied"]
+        report["media"].update(media_archive.apply_media(lib, arch.media))
+        report["media"]["applied"] = True
+        return report
+
+    def export_archive(self, dest, *, media: MediaLibrary | None = None) -> dict[str, Any]:
+        """Write a zip (``manifest.json`` + ``config.json`` + ``media/*``) of the export to ``dest``."""
+        lib = media if media is not None else self.media_library()
+        return media_archive.write_archive(dest, library=lib, config=self.export_config())
+
     def backup_dir(self) -> Path:
         p = self.db_path.parent / "backups"
         p.mkdir(parents=True, exist_ok=True)
         return p
 
-    def backup(self) -> str:
+    def backup(self, media: MediaLibrary | None = None) -> str:
+        """Snapshot the database; uploaded media goes into a ``<name>.media.zip`` companion when present."""
         with self._lock:
             stem = f"chromaflow-backup-{datetime.now().strftime('%Y%m%d-%H%M%S')}"
             name, n = f"{stem}.db", 1
@@ -728,16 +779,31 @@ class Store:
                 self._conn.backup(target)
             finally:
                 target.close()
+            lib = media if media is not None else self.media_library()
+            if lib.names():
+                zpath = dest.with_name(dest.name[:-3] + media_archive.MEDIA_SUFFIX)
+                tmp = zpath.with_name(zpath.name + ".tmp")
+                try:
+                    with open(tmp, "wb") as fh:
+                        media_archive.write_archive(fh, library=lib)
+                    os.replace(tmp, zpath)
+                except OSError:
+                    _LOGGER.warning("could not write the media companion of backup %s", name, exc_info=True)
+                finally:
+                    tmp.unlink(missing_ok=True)
             return name
 
     def list_backups(self) -> list[dict[str, Any]]:
         out = []
         for p in sorted(self.backup_dir().glob("chromaflow-backup-*.db"), reverse=True):
             st = p.stat()
-            out.append({"name": p.name, "size": st.st_size, "modified": st.st_mtime})
+            zpath = p.with_name(p.name[:-3] + media_archive.MEDIA_SUFFIX)
+            info = media_archive.archive_info(zpath) if zpath.is_file() else None
+            out.append({"name": p.name, "size": st.st_size, "modified": st.st_mtime, "media": info})
         return out
 
-    def restore(self, name: str, *, before_apply: Callable[[], Any] | None = None) -> dict[str, Any]:
+    def restore(self, name: str, *, before_apply: Callable[[], Any] | None = None,
+                media: MediaLibrary | None = None) -> dict[str, Any]:
         """Replace everything with a backup; ``before_apply`` runs only once it is known to be good."""
         if "/" in name or "\\" in name or not name.startswith("chromaflow-backup-") or not name.endswith(".db"):
             raise ValidationError("invalid backup name")
@@ -754,6 +820,20 @@ class Store:
             new_settings = tmp.get_settings()
         finally:
             tmp.close()
+        # The media companion (new-style backups) is verified before anything is replaced. A bad one is
+        # reported but does not block restoring the configuration itself.
+        lib = media if media is not None else self.media_library()
+        media_report: dict[str, Any] | None = None
+        media_assets: dict[str, bytes] = {}
+        zpath = path.with_name(name[:-3] + media_archive.MEDIA_SUFFIX)
+        if zpath.is_file():
+            try:
+                with open(zpath, "rb") as fh:
+                    media_assets = media_archive.read_archive(fh).media
+                media_archive.plan_media(lib, media_assets)
+            except (ValidationError, OSError) as exc:
+                media_assets = {}
+                media_report = {"error": f"media companion not restored: {exc}"}
         if before_apply is not None:
             before_apply()
         with self._lock:
@@ -774,7 +854,9 @@ class Store:
                 self._data, self._settings = old_data, old_settings
                 raise
             self._revision += 1
-        return {"restored": name, "counts": {k: len(v) for k, v in new_data.items()}}
+        if media_assets:
+            media_report = media_archive.apply_media(lib, media_assets)
+        return {"restored": name, "counts": {k: len(v) for k, v in new_data.items()}, "media": media_report}
 
     def clear_entities(self) -> None:
         """Remove all entities and return to seeded presets (used by tests/demo reset)."""

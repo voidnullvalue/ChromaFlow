@@ -8,6 +8,7 @@ import ipaddress
 import json
 import logging
 import os
+import tempfile
 from collections.abc import Callable
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -16,12 +17,13 @@ from typing import Any, Literal
 import numpy as np
 from fastapi import FastAPI, Query, Request, WebSocket, WebSocketDisconnect
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import FileResponse, JSONResponse, Response
+from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from . import __version__, discovery
+from . import archive as media_archive
 from . import effects as fx
 from . import geometry as geo
 from .compositor import CompositorError
@@ -673,6 +675,14 @@ def create_app(*, db_path: str | os.PathLike[str] | None = None,
     def engine_playlist_play(playlist_id: str):
         return engine.play_playlist(playlist_id)
 
+    @app.post("/api/engine/playlist/next")
+    def engine_playlist_next():
+        return engine.next_playlist_item()
+
+    @app.post("/api/engine/playlist/prev")
+    def engine_playlist_prev():
+        return engine.previous_playlist_item()
+
     @app.post("/api/engine/playlist/stop")
     def engine_playlist_stop():
         return engine.stop_playlist()
@@ -975,7 +985,7 @@ def create_app(*, db_path: str | os.PathLike[str] | None = None,
     @app.post("/api/integrations/ledfx/import")
     def ledfx_import(req: LedfxImportReq):
         return import_ledfx(store, req.config, dry_run=req.dry_run, confirm=req.confirm,
-                            overwrite=req.overwrite)
+                            overwrite=req.overwrite, media_names=media_lib.names())
 
     @app.get("/api/integrations/ledfx/audit")
     def ledfx_audit():
@@ -1069,19 +1079,64 @@ def create_app(*, db_path: str | os.PathLike[str] | None = None,
         return engine.audio.status(arrays=False)
 
     @app.get("/api/config/export")
-    def config_export():
-        return store.export_config()
+    async def config_export(media: bool = False):
+        """Versioned JSON export; ``?media=true`` returns a .zip with manifest.json, config.json and media/*."""
+        if not media:
+            return store.export_config()
+        spool = tempfile.SpooledTemporaryFile(max_size=16 * 1024 * 1024)  # noqa: SIM115 - closed by the stream
+        try:
+            await asyncio.to_thread(store.export_archive, spool, media=media_lib)
+        except BaseException:
+            spool.close()
+            raise
+        spool.seek(0)
+
+        def stream():
+            try:
+                while chunk := spool.read(256 * 1024):
+                    yield chunk
+            finally:
+                spool.close()
+
+        return StreamingResponse(stream(), media_type="application/zip", headers={
+            "Content-Disposition": 'attachment; filename="chromaflow-export.zip"', "Cache-Control": "no-store"})
+
+    @app.post("/api/config/import-archive")
+    async def config_import_archive(request: Request, dry_run: bool = True, confirm: bool = False):
+        """Import a .zip export/backup (raw request body): configuration plus media assets, validated first."""
+        if not dry_run and not confirm:
+            raise ValidationError("import requires confirm=true when dry_run is false")
+        declared = request.headers.get("content-length")
+        if declared and declared.isdigit() and int(declared) > media_archive.MAX_ARCHIVE_BYTES:
+            raise ValidationError("archive is too large")
+        spool = tempfile.SpooledTemporaryFile(max_size=16 * 1024 * 1024)  # noqa: SIM115
+        try:
+            total = 0
+            async for chunk in request.stream():
+                total += len(chunk)
+                if total > media_archive.MAX_ARCHIVE_BYTES:
+                    raise ValidationError("archive is too large")
+                spool.write(chunk)
+            spool.seek(0)
+
+            def run():
+                arch = media_archive.read_archive(spool)
+                return store.import_archive(arch, dry_run=dry_run, before_apply=engine.stop_scene, media=media_lib)
+
+            return await asyncio.to_thread(run)
+        finally:
+            spool.close()
 
     @app.post("/api/config/import")
     def config_import(req: ConfigImportReq):
         if not req.dry_run:
             if not req.confirm:
                 raise ValidationError("import requires confirm=true when dry_run is false")
-        return store.import_config(req.config, dry_run=req.dry_run, before_apply=engine.stop_scene)
+        return store.import_config(req.config, dry_run=req.dry_run, before_apply=engine.stop_scene, media=media_lib)
 
     @app.post("/api/config/backup")
     def config_backup():
-        name = store.backup()
+        name = store.backup(media=media_lib)
         return {"name": name, "backups": store.list_backups()}
 
     @app.get("/api/config/backups")
@@ -1090,7 +1145,7 @@ def create_app(*, db_path: str | os.PathLike[str] | None = None,
 
     @app.post("/api/config/restore")
     def config_restore(req: RestoreReq):
-        return store.restore(req.name, before_apply=engine.stop_scene)
+        return store.restore(req.name, before_apply=engine.stop_scene, media=media_lib)
 
     @app.post("/api/demo")
     def load_demo():

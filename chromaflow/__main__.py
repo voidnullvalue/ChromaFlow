@@ -4,7 +4,7 @@ Usage:
   chromaflow serve [--host 127.0.0.1] [--port 8090] [--data-dir DIR]
   chromaflow demo [--data-dir DIR]
   chromaflow import-ledfx PATH [--apply] [--data-dir DIR]
-  chromaflow export PATH [--data-dir DIR]
+  chromaflow export PATH [--data-dir DIR]   (PATH ending in .zip also bundles uploaded media)
   chromaflow version
 """
 
@@ -130,8 +130,13 @@ def cmd_import_ledfx(args: argparse.Namespace) -> int:
 def cmd_export(args: argparse.Namespace) -> int:
     store = _store(args.data_dir)
     try:
-        Path(args.path).write_text(json.dumps(store.export_config(), indent=2), encoding="utf-8")
-        print(f"exported configuration to {args.path}")
+        if str(args.path).lower().endswith(".zip"):
+            with open(args.path, "wb") as fh:
+                manifest = store.export_archive(fh)
+            print(f"exported configuration and {len(manifest['media'])} media asset(s) to {args.path}")
+        else:
+            Path(args.path).write_text(json.dumps(store.export_config(), indent=2), encoding="utf-8")
+            print(f"exported configuration to {args.path}")
     finally:
         store.close()
     return 0
@@ -165,7 +170,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--data-dir", default=None)
     p.set_defaults(func=cmd_import_ledfx)
 
-    p = sub.add_parser("export", help="Export configuration JSON (no credentials)")
+    p = sub.add_parser("export", help="Export configuration JSON (no credentials); a .zip PATH also includes uploaded media")
     p.add_argument("path")
     p.add_argument("--data-dir", default=None)
     p.set_defaults(func=cmd_export)

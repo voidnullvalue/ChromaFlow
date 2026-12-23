@@ -560,6 +560,12 @@ class Playlist(StrictModel):
     name: str = Field(min_length=1, max_length=120)
     items: list[PlaylistItem] = Field(default_factory=list)
     loop: bool = True
+    # "shuffle" plays every item once per cycle in a random order (a fresh order each cycle).
+    mode: Literal["sequential", "shuffle"] = "sequential"
+    # Each item runs for duration_s * uniform(1 - jitter, 1 + jitter); 0 = exact durations (never < 0.1 s).
+    jitter: float = Field(default=0.0, ge=0.0, le=1.0)
+    # Optional RNG seed: the same seed replays the same shuffle/jitter. None = random per engine session.
+    seed: int | None = Field(default=None, ge=0, le=4294967295)
 
 
 class Schedule(StrictModel):
@@ -603,13 +609,17 @@ class MqttSettings(StrictModel):
     topic_prefix: str = Field(default="chromaflow", min_length=1, max_length=64)
     client_id: str = "chromaflow"
     publish_hz: float = Field(default=1.0, ge=0.1, le=10.0)
+    # Opt-in Home Assistant MQTT discovery: retained config messages for master brightness, blackout,
+    # pause, scene selection and a release button. Removed again (empty retained payloads) when switched off.
+    ha_discovery: bool = False
+    ha_discovery_prefix: str = Field(default="homeassistant", min_length=1, max_length=64)
 
-    @field_validator("topic_prefix")
+    @field_validator("topic_prefix", "ha_discovery_prefix")
     @classmethod
     def _prefix(cls, v: str) -> str:
         v = v.strip("/")
         if not v or any(ch in v for ch in "+# ") or "\n" in v or "\t" in v:
-            raise ValueError("topic_prefix must be a non-empty MQTT topic prefix without wildcards")
+            raise ValueError("topic prefixes must be non-empty MQTT topic prefixes without wildcards")
         return v
 
 

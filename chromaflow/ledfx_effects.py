@@ -12,10 +12,12 @@ from __future__ import annotations
 import colorsys
 import math
 import re
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 from typing import Any
 
 from . import effects as fx
+from . import media as media_lib
 
 # --------------------------------------------------------------------------- colours
 
@@ -314,9 +316,11 @@ def _clamp(v: float, lo: float, hi: float) -> float:
 
 
 class _Builder:
-    def __init__(self, cfg: _Cfg, resolver: PaletteResolver):
+    def __init__(self, cfg: _Cfg, resolver: PaletteResolver, media: Iterable[str] = ()):
         self.cfg = cfg
         self.resolver = resolver
+        self.ledfx_type: Any = None
+        self.media = list(media)  # uploaded ChromaFlow media asset names (built-ins are always known)
         self.layers: list[dict[str, Any]] = []
         self.notes: list[str] = []
         self.generators: list[str] = []
@@ -572,6 +576,192 @@ def _m_bleep(b: _Builder) -> None:
     b.add("bleep", {}, b.palette(fallback="candy"))
 
 
+def _m_scan(b: _Builder) -> None:
+    b.add("wipe", {"speed": _speed(b.cfg.num("speed", 1.0), 0.15), "width": _clamp(b.cfg.num("width", 0.12), 0.01, 1.0),
+                   "direction": "right"}, b.palette(fallback="party"))
+    b.note("LedFx scan (beat-driven bar) approximated by a continuously sweeping wipe bar")
+
+
+def _m_marching(b: _Builder) -> None:
+    b.add("scroll", {"mode": "bands", "direction": "right", "speed": _speed(b.cfg.num("speed", 1.0), 0.1),
+                     "repeat": _clamp(b.cfg.num("count", 4.0), 0.1, 12.0)}, b.palette(fallback="rainbow"))
+
+
+def _m_radial(b: _Builder) -> None:
+    b.add("radial_pulse", {"speed": _speed(b.cfg.num("speed", 1.0), 0.25)}, b.palette(fallback="aurora"))
+
+
+def _m_pulse(b: _Builder) -> None:
+    b.add("pulse", {"sync": "beat"}, b.palette(fallback="party"))
+
+
+def _m_fire(b: _Builder) -> None:
+    b.add("fire", {"speed": _speed(b.cfg.num("speed", 1.0), 0.8)}, b.palette(fallback="fire"))
+
+
+# --- media effects ------------------------------------------------------------------------------------
+
+_ASSET_KEYS = ("image_location", "image_source", "image_path", "image", "image_url", "gif_location", "gif_path",
+               "gif", "file", "filename", "path", "url", "source", "asset")
+_FIT_MAP = {"fill": "fill", "cover": "fill", "crop": "fill", "fit": "fit", "contain": "fit", "stretch": "stretch",
+            "resize": "stretch", "tile": "tile"}
+
+
+def _asset_basename(raw: str) -> str:
+    text = raw.strip().replace("\\", "/")
+    text = re.split(r"[?#]", text, maxsplit=1)[0] if re.match(r"^[a-z]+://", text, re.I) else text
+    return text.rstrip("/").rsplit("/", 1)[-1].strip()
+
+
+def resolve_media_asset(raw: str, uploaded: Iterable[str] = ()) -> tuple[str, str] | None:
+    """Match a LedFx image reference (file name, path or URL) to a ChromaFlow asset.
+
+    Returns ``(asset_name, how)`` or ``None``. Built-in pictures match by their short name
+    (``neon-sign``, ``neon_sign.gif``, ``builtin:neon-sign``); uploaded assets match by file name,
+    case-insensitively, also after the same sanitising an upload applies to a client file name.
+    """
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    base = _asset_basename(raw)
+    if not base:
+        return None
+    if raw.strip().lower() in media_lib.BUILTINS:
+        return raw.strip().lower(), "built-in picture"
+    stem = base.rpartition(".")[0] if base.rpartition(".")[2].lower() in media_lib.EXTENSIONS else base
+    norm = re.sub(r"[\s_]+", "-", stem.strip().lower())
+    for name in media_lib.BUILTINS:
+        if norm == name[len(media_lib.BUILTIN_PREFIX):]:
+            return name, "built-in picture"
+    names = list(uploaded)
+    for cand in (base, media_lib.sanitize_name(base)):
+        if not cand:
+            continue
+        for name in names:
+            if name.lower() == cand.lower():
+                return name, "uploaded media asset"
+    return None
+
+
+def _media_common(b: _Builder) -> tuple[str, dict[str, Any]]:
+    ref = next((b.cfg.raw[k] for k in _ASSET_KEYS if isinstance(b.cfg.raw.get(k), str) and b.cfg.raw[k].strip()), None)
+    b.cfg.used.update(_ASSET_KEYS)
+    if not isinstance(ref, str):
+        raise Unmapped(f"LedFx effect {b.ledfx_type!r} has no image reference (file name or URL) in its config; "
+                       "upload the picture in Media and add an image layer by hand")
+    hit = resolve_media_asset(ref, b.media)
+    if hit is None:
+        raise Unmapped(
+            f"LedFx effect {b.ledfx_type!r} uses {ref!r}, which matches no ChromaFlow media asset (built-ins: "
+            f"{', '.join(media_lib.BUILTINS)}); upload the file in Media under the same file name and import again")
+    asset, how = hit
+    b.note(f"image {ref!r} matched {how} {asset!r}")
+    params: dict[str, Any] = {"asset": asset}
+    fit = b.cfg.get("resize_method") or b.cfg.get("fit") or b.cfg.get("resize")
+    if isinstance(fit, str):
+        mapped = _FIT_MAP.get(fit.strip().lower())
+        if mapped:
+            params["fit"] = mapped
+        else:
+            b.note(f"resize method {fit!r} not understood; stretch used")
+    return asset, params
+
+
+def _m_gifplayer(b: _Builder) -> None:
+    _, params = _media_common(b)
+    params.setdefault("fit", "fill")
+    params["loop"] = True
+    if b.cfg.flag("ping_pong"):
+        b.note("ping_pong playback is not supported; the animation loops forward")
+    for k in ("gif_fps", "fps", "frame_rate"):
+        b.cfg.get(k)  # frame timing comes from the file itself
+    bg = parse_color(b.cfg.get("bg_color")) if b.cfg.has("bg_color") else None
+    if bg:
+        params["background"] = bg
+    b.add("image", params)
+    b.note("frame timing is taken from the file, not from LedFx's fps setting")
+
+
+def _m_imagespin(b: _Builder) -> None:
+    _, params = _media_common(b)
+    params.setdefault("fit", "fill")
+    spin = b.cfg.num("speed", b.cfg.num("spin", 0.0)) if (b.cfg.has("speed") or b.cfg.has("spin")) else 0.0
+    if spin:
+        b.note("LedFx image spin is not translated (ChromaFlow rotates in 90 degree steps); the picture is shown unrotated")
+    b.add("image", params)
+
+
+# --- Game of Life -------------------------------------------------------------------------------------
+
+def _rule_tables() -> tuple[dict[str, str], dict[tuple[str, str], str]]:
+    from .simulation import RULES
+
+    names = {re.sub(r"[^a-z0-9]", "", k): k for k in RULES}
+    names.update({"life": "conway", "dayandnight": "day_night"})
+    return names, {(b, s): k for k, (_, b, s) in RULES.items()}
+
+
+def _m_game_of_life(b: _Builder) -> None:
+    c = b.cfg
+    params: dict[str, Any] = {}
+    # grid size: LedFx effects typically take it from the matrix; accept explicit hints when present
+    gw = c.get("grid_w") or c.get("width") or c.get("cells_x")
+    gh = c.get("grid_h") or c.get("height") or c.get("cells_y")
+    if isinstance(gw, (int, float)) and not isinstance(gw, bool) and gw > 0:
+        params["grid_w"] = int(gw)
+    if isinstance(gh, (int, float)) and not isinstance(gh, bool) and gh > 0:
+        params["grid_h"] = int(gh)
+    # rule: "B3/S23" notation, a named rule, or separate birth/survive digits
+    rule = c.get("rule")
+    if isinstance(rule, str) and rule.strip():
+        names, by_digits = _rule_tables()
+        key = re.sub(r"[^a-z0-9/&]", "", rule.lower().replace("&", "and"))
+        m = re.fullmatch(r"b(\d*)/s(\d*)", key)
+        if key in names:
+            params["rule"] = names[key]
+        elif m:
+            named = by_digits.get((m.group(1), m.group(2)))
+            if named:
+                params["rule"] = named
+            else:
+                params.update(rule="custom", birth=re.sub(r"[^0-8]", "", m.group(1)),
+                              survive=re.sub(r"[^0-8]", "", m.group(2)))
+        else:
+            b.note(f"rule {rule!r} not understood; Conway's rule used")
+    elif c.has("birth") or c.has("survive"):
+        params.update(rule="custom", birth=re.sub(r"[^0-8]", "", str(c.get("birth") or "")),
+                      survive=re.sub(r"[^0-8]", "", str(c.get("survive") or "")))
+    seed = c.get("seed") if c.has("seed") else c.get("random_seed")
+    if isinstance(seed, (int, float)) and not isinstance(seed, bool):
+        params["seed"] = int(abs(seed)) % 10000
+    dens = c.get("density") if c.has("density") else (c.get("initial_density") if c.has("initial_density") else c.get("fill"))
+    if isinstance(dens, (int, float)) and not isinstance(dens, bool):
+        params["density"] = dens / 100.0 if dens > 1.0 else dens
+    for k in ("wrap", "wrap_around", "torus"):
+        if c.has(k):
+            params["wrap"] = c.flag(k)
+    # speed: fps-like keys are generations per second; a bare ``speed`` multiplies the default pace
+    for k in ("fps", "steps_per_second", "speed"):
+        if c.has(k):
+            v = c.num(k, 0.0)
+            if v > 0:
+                params["step_seconds"] = (0.35 if k == "speed" else 1.0) / v
+            break
+    trail = c.num("trail", c.num("fade", c.num("decay", -1.0)))
+    if trail >= 0:
+        params["trail"] = _clamp(trail, 0.0, 0.98)
+    alive = parse_color(c.get("alive_color") or c.get("color")) if (c.has("alive_color") or c.has("color")) else None
+    if alive:
+        params["alive_color"] = alive
+    dead = parse_color(c.get("dead_color")) if c.has("dead_color") else None
+    if dead:
+        params["dead_color"] = dead
+    pal = b.palette(fallback=None) if c.has("gradient") else None
+    if pal is not None:
+        params["color_mode"] = "age"
+    b.add("game_of_life", params, pal)
+    b.note("LedFx's Game of Life board is mapped onto a seeded ChromaFlow board; the exact cell pattern differs")
+
+
 # normalised LedFx type -> (label, mapper, approximate?)
 _TABLE: dict[str, tuple[str, Any, bool]] = {
     "singlecolor": ("Single Color", _m_single_color, False),
@@ -620,13 +810,32 @@ _TABLE: dict[str, tuple[str, Any, bool]] = {
     "bleep": ("Bleep", _m_bleep, True),
     "keybeat2d": ("Keybeat", _m_bleep, True),
     "keybeat": ("Keybeat", _m_bleep, True),
+    "scan": ("Scan", _m_scan, True),
+    "marching": ("Marching", _m_marching, True),
+    "radial": ("Radial", _m_radial, True),
+    "pulse": ("Pulse", _m_pulse, True),
+    "bandsmatrix": ("Bands Matrix", _m_equalizer2d, True),
+    "audiobar": ("Audio Bar", _m_bar, True),
+    "noise": ("Noise", _m_noise, True),
+    "plasma": ("Plasma", _m_plasma, True),
+    "fire": ("Fire", _m_fire, True),
+    "raindrop": ("Raindrop", _m_rain, True),
+    "gameoflife": ("Game of Life", _m_game_of_life, True),
+    "gameoflife2d": ("Game of Life", _m_game_of_life, True),
+    "life": ("Game of Life", _m_game_of_life, True),
+    "life2d": ("Game of Life", _m_game_of_life, True),
+    "gifplayer": ("GIF Player", _m_gifplayer, True),
+    "gif": ("GIF Player", _m_gifplayer, True),
+    "imagespin": ("Image Spin", _m_imagespin, True),
+    "image": ("Image", _m_imagespin, True),
+    "imageplayer": ("Image", _m_imagespin, True),
 }
 
 _UNSUPPORTED_RE = [
-    (re.compile(r"gif|image|video|webcam|camera|imageplayer|screen"),
-     "image/GIF effects need asset storage the importer cannot fill from LedFx (upload the picture in Media and add an image layer by hand); video/webcam effects are not implemented"),
-    (re.compile(r"gameoflife|life2d|sentry"),
-     "stateful simulation effects (Game of Life) are not translated by the importer; add a game_of_life layer in the Effects designer instead"),
+    (re.compile(r"gif|image|video|webcam|camera|screen"),
+     "this image/video-like effect has no ChromaFlow equivalent (supported: gifplayer, imagespin/image); video, webcam and screen-capture effects are not implemented"),
+    (re.compile(r"sentry"),
+     "this stateful simulation effect has no ChromaFlow equivalent (only game_of_life is translated)"),
     (re.compile(r"blender|clone|mask|copy"),
      "composite effects that reference other virtuals have no equivalent; rebuild them with layers and blend modes"),
 ]
@@ -640,7 +849,8 @@ def known_types() -> list[str]:
     return sorted(_TABLE)
 
 
-def map_effect(ledfx_type: Any, config: Any, resolver: PaletteResolver) -> Mapped:
+def map_effect(ledfx_type: Any, config: Any, resolver: PaletteResolver,
+               media: Iterable[str] = ()) -> Mapped:
     """Translate one LedFx effect (type + config) into ChromaFlow layers. Raises :class:`Unmapped`."""
     key = normalize_type(ledfx_type)
     if not key:
@@ -653,7 +863,8 @@ def map_effect(ledfx_type: Any, config: Any, resolver: PaletteResolver) -> Mappe
         raise Unmapped(f"LedFx effect {ledfx_type!r} has no ChromaFlow equivalent")
     label, mapper, approx = entry
     cfg = _Cfg(config)
-    b = _Builder(cfg, resolver)
+    b = _Builder(cfg, resolver, media)
+    b.ledfx_type = ledfx_type
     mapper(b)
     # --- settings shared by every LedFx effect
     brightness = _clamp(cfg.num("brightness", 1.0), 0.0, 1.0)
