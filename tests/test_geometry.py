@@ -235,3 +235,30 @@ def test_invalid_geometry_params():
         geo.validate_geometry({"type": "strip", "length": float("nan")}, 4)
     with pytest.raises(geo.GeometryError):
         geo.validate_geometry({"type": "ring", "radius": 0}, 4)
+
+
+def test_normalize_coords_uniform_preserves_aspect_ratio():
+    # 4:2:1 room volume: long axis spans 0..1, shorter axes occupy a centred sub-range
+    lo, hi = np.array([0.0, 0.0, 0.0]), np.array([4.0, 2.0, 1.0])
+    pts = np.array([[0.0, 0.0, 0.0], [4.0, 2.0, 1.0], [2.0, 1.0, 0.5]])
+    norm, bounds = geo.normalize_coords_uniform(pts, (lo, hi))
+    assert np.allclose(bounds[0], lo) and np.allclose(bounds[1], hi)
+    assert np.allclose(norm[0], [0.0, 0.25, 0.375])
+    assert np.allclose(norm[1], [1.0, 0.75, 0.625])
+    assert np.allclose(norm[2], [0.5, 0.5, 0.5])  # centre stays at 0.5
+    # each axis' total span scales with its physical extent (aspect preserved)
+    spans = norm.max(axis=0) - norm.min(axis=0)
+    assert np.allclose(spans, [1.0, 0.5, 0.25])
+    assert 0.0 <= norm.min() and norm.max() <= 1.0
+
+
+def test_normalize_coords_uniform_degenerate_axes_and_bounds_fallback():
+    pts = np.array([[1.0, 5.0, 2.0], [3.0, 5.0, 2.0]])
+    norm, _ = geo.normalize_coords_uniform(pts)
+    assert np.allclose(norm[:, 0], [0.0, 1.0])
+    assert np.allclose(norm[:, 1], 0.5) and np.allclose(norm[:, 2], 0.5)
+    norm2, _ = geo.normalize_coords_uniform(np.zeros((3, 3)), (np.zeros(3), np.zeros(3)))
+    assert np.all(norm2 == 0.5)
+    # old per-axis helper stays available and unchanged
+    legacy, _ = geo.normalize_coords(pts)
+    assert np.allclose(legacy[:, 0], [0.0, 1.0]) and np.allclose(legacy[:, 1], 0.5)

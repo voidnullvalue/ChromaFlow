@@ -26,6 +26,7 @@ from . import __version__, discovery
 from . import archive as media_archive
 from . import effects as fx
 from . import geometry as geo
+from .capabilities import fixture_capabilities
 from .compositor import CompositorError
 from .engine import Engine, EngineError
 from .geometry import GeometryError
@@ -41,7 +42,7 @@ from .media import (
     check_name,
     is_builtin,
 )
-from .models import ENTITY_MODELS, PROFILES, ValidationError, validate_model
+from .models import ENTITY_MODELS, FIXTURE_ROLES, PROFILES, ValidationError, validate_model
 from .mqtt import MqttBridge
 from .storage import SCHEMA_VERSION, Conflict, NotFound, Store
 
@@ -533,13 +534,14 @@ def create_app(*, db_path: str | os.PathLike[str] | None = None,
         return {
             "version": __version__,
             "profiles": profiles,
+            "fixture_roles": list(FIXTURE_ROLES),
             "palettes": palettes,
             "generators": fx.generator_catalog(),
             "geometry_types": geometry_types,
             "coordinate_modes": [
-                {"value": "world", "label": "World (shared world coordinates across all rooms)"},
-                {"value": "group", "label": "Group bounds"},
-                {"value": "fixture", "label": "Fixture local"},
+                {"value": "world", "label": "World (shared coordinates across all rooms)"},
+                {"value": "group", "label": "Group rooms (union of target rooms, stable scale)"},
+                {"value": "fixture", "label": "Fixture local (each fixture fills its long axis)"},
             ],
             "blend_modes": fx.BLEND_MODES,
             "directions": fx.DIRECTION_OPTIONS,
@@ -834,8 +836,8 @@ def create_app(*, db_path: str | os.PathLike[str] | None = None,
             fix = fixtures.get(fid)
             if fix is None:
                 continue
-            profile = PROFILES.get(fix["profile"], {})
-            single = bool(profile.get("single_emitter")) and fix["pixel_count"] == 1
+            caps = fixture_capabilities(fix, pl)
+            single = caps["single_emitter"]
             cov = pl.get("coverage")
             if single and cov:
                 sampling = cov.get("sampling", "center")

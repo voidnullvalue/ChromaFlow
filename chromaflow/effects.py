@@ -21,6 +21,7 @@ from typing import Any
 
 import numpy as np
 
+from . import color as _color
 from .audio import SILENT, AudioSnapshot
 from .models import ValidationError
 
@@ -55,6 +56,28 @@ def rgb_to_hex(rgb_srgb: np.ndarray) -> str:
     return f"#{v[0]:02x}{v[1]:02x}{v[2]:02x}"
 
 
+def _sample_stops_oklch(stops_pos: np.ndarray, stops_col: np.ndarray, pos: np.ndarray,
+                        key: tuple) -> np.ndarray:
+    """Perceptually interpolate linear RGB stops, caching the stop conversion in OKLCH."""
+    # Look the cached array up by the hashable stops key; pass the array only to build on miss.
+    lch = _oklch_stops_cached_lookup(key, stops_col)
+    return _color.interpolate_oklch_cached(stops_pos, lch, stops_col, pos)
+
+
+_OKLCH_CACHE: dict[tuple, np.ndarray] = {}
+
+
+def _oklch_stops_cached_lookup(key: tuple, stops_col: np.ndarray) -> np.ndarray:
+    lch = _OKLCH_CACHE.get(key)
+    if lch is None:
+        lch = _color.linear_to_oklch(stops_col)
+        lch.setflags(write=False)
+        if len(_OKLCH_CACHE) >= 512:
+            _OKLCH_CACHE.clear()
+        _OKLCH_CACHE[key] = lch
+    return lch
+
+
 @lru_cache(maxsize=512)
 def _stops_cached(key: tuple[tuple[float, str], ...]) -> tuple[np.ndarray, np.ndarray]:
     stops = sorted(key, key=lambda s: s[0])
@@ -70,17 +93,18 @@ def _stops(palette: list[dict[str, Any]]) -> tuple[np.ndarray, np.ndarray]:
 
 
 def sample_palette(palette: list[dict[str, Any]], pos: np.ndarray | float) -> np.ndarray:
-    """Interpolate a palette in linear light. Returns (N,3) linear RGB."""
+    """Interpolate a palette perceptually (OKLCH). Returns (N,3) linear RGB.
+
+    Lightness and chroma are interpolated linearly and hue along the shortest arc; achromatic
+    endpoints interpolate a/b in OKLab so grays stay neutral. Exact stop positions return the
+    stop colour.
+    """
     if not palette:
         raise ValidationError("palette must contain at least one color stop")
     pos = np.asarray(pos, dtype=float)
-    stops_pos, stops_col = _stops(palette)
-    flat = pos.ravel()
-    if len(stops_pos) == 1:
-        out = np.tile(stops_col[0], (len(flat), 1))
-    else:
-        out = np.stack([np.interp(flat, stops_pos, stops_col[:, c]) for c in range(3)], axis=1)
-    return out.reshape(pos.shape + (3,))
+    key = tuple((float(s["pos"]), s["color"]) for s in palette)
+    stops_pos, stops_col = _stops_cached(key)
+    return _sample_stops_oklch(stops_pos, stops_col, pos, ("linear", key))
 
 
 # Fraction of the cycle used to blend a palette's last color back into its first.
@@ -98,16 +122,56 @@ def _cyclic_stops_cached(key: tuple[tuple[float, str], ...]) -> tuple[np.ndarray
 def sample_palette_cyclic(palette: list[dict[str, Any]], pos: np.ndarray | float) -> np.ndarray:
     """Sample a palette as a closed loop (any real ``pos``, period 1). Returns (N,3) linear RGB.
 
-    Palettes that already end on their first color are unchanged. Others blend back over the last
-    ``_CYCLE_SEAM`` of the cycle; otherwise a slowly cycling room would flash at every wrap.
+    Interpolation is perceptual (OKLCH) like :func:`sample_palette`. Palettes that already end on
+    their first color are unchanged. Others blend back over the last ``_CYCLE_SEAM`` of the cycle;
+    otherwise a slowly cycling room would flash at every wrap.
     """
     if not palette:
         raise ValidationError("palette must contain at least one color stop")
     pos = np.asarray(pos, dtype=float) % 1.0
-    stops_pos, stops_col = _cyclic_stops_cached(tuple((float(s["pos"]), s["color"]) for s in palette))
-    flat = pos.ravel()
-    out = np.stack([np.interp(flat, stops_pos, stops_col[:, c]) for c in range(3)], axis=1)
-    return out.reshape(pos.shape + (3,))
+    key = tuple((float(s["pos"]), s["color"]) for s in palette)
+    stops_pos, stops_col = _cyclic_stops_cached(key)
+    if len(stops_pos) == 1:
+        return np.tile(stops_col[0], pos.shape + (1,))
+    return _sample_stops_oklch(stops_pos, stops_col, pos, ("cyclic", key))
+
+
+# --------------------------------------------------------------------------- tone mapping
+
+# Highlight compression knee and a soft exponential shoulder up to 1.0. Applied after compositing
+# in linear light, scaling RGB by f(max)/max so hue ratios are preserved (no hue shift to white).
+HIGHLIGHT_KNEE = 0.78
+
+
+def compress_highlights(rgb: np.ndarray, knee: float = HIGHLIGHT_KNEE) -> np.ndarray:
+    """Hue/saturation-preserving highlight shoulder on linear RGB (..., 3).
+
+    In-range frames (max channel <= 1) are returned untouched so exact solid colours and
+    full-scale whites stay exact. When HDR layer stacking overshoots 1.0, the peak channel is
+    mapped through a soft shoulder ``knee + (1 - knee) * (1 - exp(-(m - knee) / (1 - knee)))``
+    and the pixel is scaled by ``f(m) / m``, preserving channel ratios (hue and saturation)
+    instead of hard-clipping channels independently. Deterministic; non-finite input -> 0.
+    """
+    arr = np.asarray(rgb, dtype=float)
+    if arr.size == 0:
+        return arr
+    arr = np.nan_to_num(arr, nan=0.0, posinf=1.0, neginf=0.0)
+    arr = np.clip(arr, 0.0, None)
+    knee = float(knee)
+    if not (0.0 < knee < 1.0):
+        return np.clip(arr, 0.0, 1.0)
+    m = np.max(arr, axis=-1)
+    over = m > 1.0
+    if not np.any(over):
+        # In-range frames are untouched: solid colours and full-scale whites stay exact.
+        return np.clip(arr, 0.0, 1.0)
+    out = arr.copy()
+    width = 1.0 - knee
+    mm = np.maximum(m, knee)
+    fm = knee + width * (1.0 - np.exp(-(mm - knee) / width))
+    scale = np.where(m > 1e-12, fm / mm, 1.0)
+    out = out * scale[..., None]
+    return np.clip(np.nan_to_num(out, nan=0.0, posinf=1.0, neginf=0.0), 0.0, 1.0)
 
 
 def _p(hexcolors: list[tuple[float, str]]) -> list[dict[str, Any]]:
@@ -2165,8 +2229,8 @@ def render_effect(effect: dict[str, Any], coords: np.ndarray, t: float,
             layer_rgb = np.nan_to_num(layer_rgb, nan=0.0, posinf=1.0, neginf=0.0)
         layer_rgb = np.clip(layer_rgb, 0.0, 1.0)
         acc = _blend(acc, layer_rgb, layer.get("blend_mode", "normal"), float(layer.get("opacity", 1.0)))
-        acc = np.clip(acc, 0.0, 1.0)
-    return acc
+    # Hue-preserving highlight shoulder after all layers are composited (HDR overshoot only).
+    return compress_highlights(acc)
 
 
 # --------------------------------------------------------------------------- presets

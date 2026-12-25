@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import dataclasses
 import json
+import math
 import os
 import stat
 import subprocess
@@ -1300,3 +1301,46 @@ def test_app_shutdown_stops_snapclient_child(store, tmp_path):
         assert pid_alive(pid)
     assert wait_for(lambda: not pid_alive(pid), 4) and wait_for(lambda: not audio_threads())
     assert eng.audio.snapshot() is SILENT
+
+
+# --------------------------------------------------------------------------- independent band normalization
+
+
+def _run_gain(gain, pattern="music", seconds=5.0, settings=None):
+    core = AudioAnalysis(SR, settings)
+    pos = 0
+    for _ in range(int(seconds * SR / BLOCK)):
+        core.process(gain * synth_block(pattern, pos, BLOCK, SR))
+        pos += BLOCK
+    return core.snapshot
+
+
+def test_band_normalization_is_comparable_between_quiet_and_loud_signals():
+    quiet = _run_gain(0.05)
+    loud = _run_gain(0.10)  # 2x gain
+    # independent per-band trackers bring both recordings to comparable band dynamics
+    for name in BAND_NAMES:
+        assert quiet.bands[name] > 0.05, name
+        assert abs(quiet.bands[name] - loud.bands[name]) < 0.2, (name, quiet.bands[name], loud.bands[name])
+    # broadband level is also comparable (existing AGC + bands agree)
+    assert abs(quiet.level - loud.level) < 0.1
+
+
+def test_band_normalization_is_independent_per_band_and_gated_at_silence():
+    # A quiet tone confined to one band normalizes that band up without lifting others
+    core = AudioAnalysis(SR)
+    for i in range(140):
+        idx = np.arange(i * BLOCK, (i + 1) * BLOCK)
+        core.process(0.03 * np.sin(2 * math.pi * 1000 * idx / SR))
+    s = core.snapshot
+    assert s.bands["mid"] > 0.6
+    assert s.bands["bass"] < 0.1 and s.bands["treble"] < 0.1
+    # silence stays silence even after loud material (gate prevents noise-floor amplification)
+    for _ in range(120):
+        s = core.process(np.zeros(BLOCK))
+    assert max(s.bands.values()) < 1e-2 and s.level < 1e-3  # only the release tail remains
+    # bands still respond to a single band only after the gate re-opens
+    for i in range(120):
+        idx = np.arange(i * BLOCK, (i + 1) * BLOCK)
+        s = core.process(0.04 * np.sin(2 * math.pi * 80 * idx / SR))
+    assert s.bands["bass"] > 0.7 and s.bands["mid"] < 0.1

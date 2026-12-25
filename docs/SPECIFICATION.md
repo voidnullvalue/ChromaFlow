@@ -130,13 +130,25 @@ An effect is conceptually a function of position, time and parameters:
 
 Evaluate vectorized arrays of coordinates using NumPy, driven by a monotonic engine clock, not by GUI refreshes. A single frame timestamp is shared by all active effects and output devices. Use stable, documented color and brightness handling; prefer linear-light interpolation/compositing with per-device output calibration.
 
-Coordinate modes:
+Coordinate modes (all use a single uniform physical scale `span = max(extent)` per target bounds — `0.5 + (p - centre) / span` per axis — so physical aspect ratio is preserved, the centre maps to 0.5, shorter axes occupy a centred sub-range and degenerate axes become 0.5):
 
-- **World/room:** physical coordinates normalized over a selected room or world range, with optional absolute scale in meters.
-- **Group:** coordinates normalized to the bounds of the target group.
-- **Fixture:** coordinates normalized separately for each logical fixture.
+- **World/room:** physical coordinates normalized over the union of all rooms' world bounds, so effects flow continuously across rooms.
+- **Group:** coordinates normalized over the union of the world bounds of the rooms containing the group's targeted fixtures (not the targeted fixture points themselves), so adding or removing a fixture from a group never changes apparent scale or velocity; falls back to the targeted points' bounds when nothing is placed.
+- **Fixture:** coordinates normalized separately for each logical fixture against its own full world points, so each fixture fills its long axis and keeps its own shape aspect, independent of any group range subset.
 
-Provide deterministic behavior for degenerate/zero-width axes and unplaced fixtures. Build effects as functions of a projected direction vector (including arbitrary diagonal direction), distance to an origin, or time. For example, a downward wave samples position along -Y; a front-to-back wipe samples +Z; a radial pulse samples distance to a chosen origin.
+Provide deterministic behavior for degenerate/zero-width axes and unplaced fixtures.
+
+### Fixture roles and capabilities
+
+Each fixture carries a semantic `role`: `auto`, `addressable`, `matrix`, `emitter`, `wash`, `projector`, `accent` or `decorative`. `auto` derives the role from the profile, pixel count and placement geometry (`matrix` → matrix; `strip`/`polyline`/`ring` → addressable; single-pixel profile → emitter, or wash when a projected coverage area is sampled as an average; coverage on a non-matrix → wash; otherwise decorative when spatial, emitter when a single pixel). Derived capabilities (`role`, `kind`, `single_emitter`, `spatial`, `channels`, `pixels`) are resolved by `chromaflow/capabilities.py` and exposed via `/api/catalog`.
+
+For a single-emitter fixture with a projected coverage box, only `wash` and `projector` roles average the coverage area; every other role samples the effect at the coverage centre (one point) so spatial effects are not averaged into an indistinct colour.
+
+### Colour science and calibration
+
+Palette interpolation is perceptual (OKLCH): lightness and chroma interpolate linearly, hue along the shortest arc; achromatic endpoints interpolate in OKLab so grays stay neutral. Exact stop positions return the stop colour. After compositing, a hue-preserving highlight shoulder compresses values above a knee (0.78) toward 1.0 by scaling RGB uniformly, keeping bright colours saturated instead of washing to white.
+
+Per-device calibration adds linear-light **RGB gains** (`rgb_gains`, 0–2 per channel, applied before sRGB/gamma encoding) and an **RGBW extraction** fraction (`rgbw_extract`, 0–1: `white = min(rgb) * rgbw_extract`, `rgb = rgb - white`). Build effects as functions of a projected direction vector (including arbitrary diagonal direction), distance to an origin, or time. For example, a downward wave samples position along -Y; a front-to-back wipe samples +Z; a radial pulse samples distance to a chosen origin.
 
 ### Effect library
 

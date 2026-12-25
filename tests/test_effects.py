@@ -7,6 +7,11 @@ from chromaflow import effects as fx
 from chromaflow.models import ValidationError
 
 
+def _c(rgb):
+    """Expected rendered linear color after the highlight shoulder."""
+    return fx.compress_highlights(np.asarray(rgb, dtype=float))
+
+
 def _norm(n=8):
     xs = np.linspace(0, 1, n)
     return np.stack([xs, np.zeros(n), np.zeros(n)], axis=1)
@@ -19,14 +24,16 @@ def test_palette_interpolation_endpoints_and_linear_light():
     assert np.allclose(c0, [0, 0, 0])
     assert np.allclose(c1, [1, 1, 1])
     mid = fx.sample_palette(pal, 0.5)
-    # Linear-light interpolation: linear value 0.5, sRGB-encoded ~0.735
-    assert np.allclose(mid, [0.5, 0.5, 0.5])
-    assert np.allclose(fx.linear_to_srgb(mid), [0.7353569] * 3, atol=1e-5)
+    # Perceptual (OKLCH) interpolation: the midpoint is the perceptual mid gray, not linear 0.5.
+    from chromaflow import color as col
+    lin_mid_gray = col.oklch_to_linear(np.array([0.5, 0.0, 0.0]))
+    assert np.allclose(mid, lin_mid_gray, atol=1e-6)
+    assert np.allclose(mid[0], mid[1]) and np.allclose(mid[1], mid[2])
     # clamped outside range
     assert np.allclose(fx.sample_palette(pal, 2.0), [1, 1, 1])
     # unsorted stops handled
     c = fx.sample_palette([{"pos": 1.0, "color": "#ffffff"}, {"pos": 0.0, "color": "#000000"}], 0.25)
-    assert np.allclose(c, [0.25, 0.25, 0.25])
+    assert np.allclose(c[0], c[1]) and np.allclose(c[1], c[2]) and 0.0 < c[0] < 0.5
 
 
 def test_hsv_cycle_primary_colors_and_linear_roundtrip():
@@ -35,25 +42,26 @@ def test_hsv_cycle_primary_colors_and_linear_roundtrip():
                                          "axis": "none", "saturation": 1.0, "value": 1.0}}]}
     coords = _norm(3)
     red = fx.render_effect(effect, coords, 0.0)
-    assert np.allclose(fx.linear_to_srgb(red[0]), [1, 0, 0], atol=1e-6)
+    assert np.allclose(fx.linear_to_srgb(red[0]), fx.linear_to_srgb(_c([1, 0, 0])), atol=1e-6)
     effect["layers"][0]["params"]["hue_start"] = 1 / 3
     green = fx.render_effect(effect, coords, 0.0)
-    assert np.allclose(fx.linear_to_srgb(green[0]), [0, 1, 0], atol=1e-6)
+    assert np.allclose(fx.linear_to_srgb(green[0]), fx.linear_to_srgb(_c([0, 1, 0])), atol=1e-6)
     effect["layers"][0]["params"]["hue_start"] = 2 / 3
     blue = fx.render_effect(effect, coords, 0.0)
-    assert np.allclose(fx.linear_to_srgb(blue[0]), [0, 0, 1], atol=1e-6)
+    assert np.allclose(fx.linear_to_srgb(blue[0]), fx.linear_to_srgb(_c([0, 0, 1])), atol=1e-6)
     effect["layers"][0]["params"]["hue_start"] = 0.0
     effect["layers"][0]["params"]["hue_speed"] = 0.1
     later = fx.render_effect(effect, coords, 1.0)
     assert not np.allclose(later[0], red[0])
-    assert np.allclose(fx.linear_to_srgb(later[0]), fx.hex_to_srgb("#ff9900"), atol=0.02)
+    # bright orange is slightly compressed above the shoulder knee
+    assert np.allclose(fx.linear_to_srgb(later[0]), fx.linear_to_srgb(_c(fx.hex_to_linear("#ff9900"))), atol=0.02)
 
 
 def test_solid_color_hex_roundtrip():
     effect = {"loop_duration": 10, "layers": [{"type": "solid", "params": {"color": "#ff8000"}}]}
     out = fx.render_effect(effect, _norm(2), 0.0)
     assert out.shape == (2, 3)
-    assert np.allclose(fx.linear_to_srgb(out[0]), fx.hex_to_srgb("#ff8000"), atol=1e-5)
+    assert np.allclose(fx.linear_to_srgb(out[0]), fx.linear_to_srgb(_c(fx.hex_to_linear("#ff8000"))), atol=1e-5)
 
 
 def test_wave_direction_top_to_bottom_reaches_top_first():
@@ -110,7 +118,7 @@ def test_breathe_min_max_cycles():
     t4 = fx.render_effect(effect, c, 4.0)
     t1 = fx.render_effect(effect, c, 1.0)
     assert np.allclose(t0, 0.1)
-    assert np.allclose(t2, 1.0)
+    assert np.allclose(t2, _c([1.0, 1.0, 1.0]))
     assert np.allclose(t4, 0.1)
     assert 0.1 < t1.mean() < 1.0
 
@@ -129,15 +137,16 @@ def test_layer_blend_modes_exact():
         ]}
         return fx.render_effect(effect, coords, 0.0)[0]
 
-    assert np.allclose(render("normal", 1.0), lin_blue)
-    assert np.allclose(render("normal", 0.5), (lin_red + lin_blue) / 2)
-    assert np.allclose(render("add", 1.0), np.clip(lin_red + lin_blue, 0, 1))
+    # blending happens in linear light, then the highlight shoulder compresses the result
+    assert np.allclose(render("normal", 1.0), _c(lin_blue))
+    assert np.allclose(render("normal", 0.5), _c((lin_red + lin_blue) / 2))
+    assert np.allclose(render("add", 1.0), _c(np.clip(lin_red + lin_blue, 0, 1)))
     assert np.allclose(render("multiply", 1.0), lin_red * lin_blue)
-    assert np.allclose(render("screen", 1.0), 1 - (1 - lin_red) * (1 - lin_blue))
-    assert np.allclose(render("mix", 1.0), (lin_red + lin_blue) / 2)
+    assert np.allclose(render("screen", 1.0), _c(1 - (1 - lin_red) * (1 - lin_blue)))
+    assert np.allclose(render("mix", 1.0), _c((lin_red + lin_blue) / 2))
     # opacity 0 leaves base unchanged, and clipping applies for add
-    assert np.allclose(render("add", 0.0), lin_red)
-    assert np.allclose(render("add", 1.0), fx.hex_to_linear("#ff00ff"))
+    assert np.allclose(render("add", 0.0), _c(lin_red))
+    assert np.allclose(render("add", 1.0), _c(fx.hex_to_linear("#ff00ff")))
 
 
 def test_disabled_layer_is_skipped():
@@ -146,7 +155,7 @@ def test_disabled_layer_is_skipped():
         {"type": "solid", "params": {"color": "#ff0000"}, "enabled": False},
     ]}
     out = fx.render_effect(effect, _norm(1), 0.0)
-    assert np.allclose(out, fx.hex_to_linear("#00ff00"))
+    assert np.allclose(out, _c(fx.hex_to_linear("#00ff00")))
 
 
 def test_keyframe_interpolation_loop_wrap_and_easing():
@@ -269,7 +278,7 @@ def test_sparkle_twinkles_and_radial_pulse_exceeds_ring():
         "params": {"origin": [0.5, 0.5, 0.5], "wavelength": 0.5, "speed": 0.25, "sharpness": 2.0,
                    "base": 0.0, "amplitude": 1.0, "phase": 0.0, "palette_span": 0.0}}]}
     t0 = fx.render_effect(pulse, coords, 0.0)
-    assert t0[0, 0] == pytest.approx(1.0)
+    assert t0[0, 0] == pytest.approx(_c([1.0, 1.0, 1.0])[0])
     t_outer = 0.5 / 0.25  # outer ring (d=0.4) peaks at t = 0.4/0.5 /0.25 = 3.2
     # outer point (dx=0.4) has peak at t = (0.4/0.5)/0.25 = 3.2
     peak_outer = np.array([fx.render_effect(pulse, coords, t)[1, 0] for t in np.linspace(0, 5, 501)])
@@ -523,7 +532,7 @@ def test_new_palettes_registered_valid_and_distinct():
             {"type": "gradient", "palette": stops, "params": {"axis": "x"}}]}
         fx.validate_effect(effect)
         out = fx.render_effect(effect, _norm(5), 0.0)
-        assert np.allclose(out[0], fx.hex_to_linear(stops[0]["color"]))
+        assert np.allclose(out[0], _c(fx.hex_to_linear(stops[0]["color"])))
     # every generator's palette_default resolves
     for gen in fx.GENERATORS.values():
         assert gen.palette_default is None or gen.palette_default in fx.PALETTES, gen.type
@@ -595,16 +604,16 @@ def test_new_blend_modes_in_render_effect_and_existing_modes_unchanged():
         fx.validate_effect(effect)
         return fx.render_effect(effect, coords, 0.0)[0]
 
-    assert np.allclose(render("lighten"), np.maximum(base, top))
-    assert np.allclose(render("darken"), np.minimum(base, top))
-    assert np.allclose(render("difference"), np.abs(base - top))
-    assert np.allclose(render("overlay"), fx._blend(base[None], top[None], "overlay", 1.0)[0])
-    assert np.allclose(render("soft_light", 0.5), fx._blend(base[None], top[None], "soft_light", 0.5)[0])
-    # existing modes are untouched
-    assert np.allclose(render("normal"), top)
-    assert np.allclose(render("add"), np.clip(base + top, 0, 1))
-    assert np.allclose(render("multiply"), base * top)
-    assert np.allclose(render("screen"), 1 - (1 - base) * (1 - top))
+    assert np.allclose(render("lighten"), _c(np.maximum(base, top)))
+    assert np.allclose(render("darken"), _c(np.minimum(base, top)))
+    assert np.allclose(render("difference"), _c(np.abs(base - top)))
+    assert np.allclose(render("overlay"), _c(fx._blend(base[None], top[None], "overlay", 1.0)[0]))
+    assert np.allclose(render("soft_light", 0.5), _c(fx._blend(base[None], top[None], "soft_light", 0.5)[0]))
+    # existing modes are untouched (linear-light blend, then the highlight shoulder)
+    assert np.allclose(render("normal"), _c(top))
+    assert np.allclose(render("add"), _c(base + top))
+    assert np.allclose(render("multiply"), _c(base * top))
+    assert np.allclose(render("screen"), _c(1 - (1 - base) * (1 - top)))
     assert np.allclose(render("mix"), (base + top) / 2)
 
 
@@ -1197,8 +1206,8 @@ def test_strobe_timing_duty_burst_and_beat_decay():
     line = _line(5)
     kw = {"rate": 4.0, "duty": 0.25, "decay": 0.0, "spread": 0.0, "base": 0.0}
     for t in (0.0, 0.03, 0.1, 0.2, 0.26, 0.3, 0.5, 0.57, 0.9):
-        expected = 1.0 if (t * 4.0) % 1.0 < 0.25 else 0.0
-        assert float(_fxw("strobe", line, t, **kw).max()) == expected, t
+        expected = _c([1.0, 1.0, 1.0])[0] if (t * 4.0) % 1.0 < 0.25 else 0.0
+        assert float(_fxw("strobe", line, t, **kw).max()) == pytest.approx(expected), t
     count = sum(float(_fxw("strobe", line, t, **kw).max()) > 0.5 for t in np.arange(0.0, 2.0, 0.01))
     assert 0.2 * 100 * 2 * 0.9 < count < 0.25 * 100 * 4 * 1.2  # ~ rate * duty * 2 s of the time
     burst = {**kw, "burst_count": 2, "burst_gap": 1.0}

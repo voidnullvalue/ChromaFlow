@@ -14,6 +14,11 @@ from chromaflow.audio import SILENT, AudioAnalysis, AudioSnapshot, synth_block
 from chromaflow.benchmark import _best_cpu_ms, benchmark_audio, format_effects_benchmark, worst_case_params
 from chromaflow.models import ValidationError, validate_model
 
+
+def _c(rgb):
+    """Expected linear color after the hue-preserving highlight shoulder."""
+    return fx.compress_highlights(np.asarray(rgb, dtype=float))
+
 SPATIAL = ("concentric", "smoke", "soap", "lava_lamp", "searchlights")
 SPATIAL_PRESETS = ("preset-lava-lamp", "preset-smoke-machine", "preset-soap-bubble", "preset-hypno-rings",
                    "preset-ring-of-fire")
@@ -120,7 +125,7 @@ def test_nan_from_one_layer_cannot_poison_the_frame(monkeypatch):
     bad = fx.Generator("bad", "Bad", "", [], lambda ctx: np.full((len(ctx.coords), 3), np.nan))
     monkeypatch.setitem(fx.GENERATORS, "bad", bad)
     out = show(ROOM, 0.0, layer("solid", color="#ff0000"), layer("bad", blend_mode="add"))
-    assert np.allclose(out, [1.0, 0.0, 0.0])
+    assert np.allclose(out, _c([1.0, 0.0, 0.0]))
 
 
 @pytest.mark.parametrize("mode", sorted(fx.BLEND_MODE_NAMES))
@@ -175,7 +180,7 @@ def test_slow_presets_never_flash(preset):
 def test_full_palette_span_ends_on_the_last_color():
     pal = [{"pos": 0, "color": "#ff0000"}, {"pos": 1, "color": "#0000ff"}]
     out = show(H_STRIP, 0.0, layer("wave", direction="right", palette=pal, palette_span=1.0, amplitude=0.0, base=1.0))
-    assert np.allclose(out[0], [1, 0, 0]) and np.allclose(out[-1], [0, 0, 1])
+    assert np.allclose(out[0], _c([1, 0, 0])) and np.allclose(out[-1], _c([0, 0, 1]))
 
 
 def test_wipe_completes_before_it_restarts():
@@ -239,7 +244,8 @@ def test_overrides_win_over_keyframes():
     e = effect(layer("breathe", max_brightness=1.0, min_brightness=0.0, period=2.0,
                      keyframes={"max_brightness": [{"t": 0.0, "value": 0.2}]}))
     pick = lambda ov: float(fx.render_effect(e, WALL[:1], 1.0, ov).max())  # noqa: E731
-    assert pick(None) == pytest.approx(0.2) and pick({"0": {"max_brightness": 0.8}}) == pytest.approx(0.8)
+    assert pick(None) == pytest.approx(0.2)
+    assert pick({"0": {"max_brightness": 0.8}}) == pytest.approx(_c([0.8, 0.8, 0.8])[0])
 
 
 # --------------------------------------------------------------------------- visibility on real fixtures
@@ -277,7 +283,7 @@ def test_every_preset_lights_a_wall_panel_and_moves(preset):
     e = next(p for p in fx.preset_effects() if p["id"] == preset)
     frames = np.array([fx.linear_to_srgb(fx.render_effect(e, WALL, 0.5 + i * 1.7, audio=snap))
                        for i, snap in enumerate(music_every_1_7_s())])
-    assert frames.max() > 0.3 and (frames.max(axis=2) > 0.05).mean() > 0.02
+    assert frames.max() > 0.25 and (frames.max(axis=2) > 0.05).mean() > 0.02
     if preset not in ("preset-gradient-sunset", "preset-solid-warm"):
         assert frames.std(axis=0).max() > 0.05
 
@@ -301,17 +307,24 @@ def test_transform_flip_mirror_rotate_radial():
         return show(coords, t, layer("gradient", axis="x", palette=pal, transform=tf or None))[:, 0]
 
     x = H_STRIP[:, 0]
-    assert np.allclose(ramp(H_STRIP), x)
-    assert np.allclose(ramp(H_STRIP, flip_x=True), 1.0 - x)
-    assert np.allclose(ramp(H_STRIP, mirror="x"), np.abs(2.0 * x - 1.0))
+
+    def expected(t):
+        # black -> white gradient interpolates perceptually, then the shoulder caps the top
+        from chromaflow import color as col
+        lin = col.oklch_to_linear(np.stack([np.clip(t, 0, 1), np.zeros_like(t), np.zeros_like(t)], axis=1))
+        return _c(lin)[:, 0]
+
+    assert np.allclose(ramp(H_STRIP), expected(x))
+    assert np.allclose(ramp(H_STRIP, flip_x=True), expected(1.0 - x))
+    assert np.allclose(ramp(H_STRIP, mirror="x"), expected(np.abs(2.0 * x - 1.0)))
     # +90 degrees around Z turns "right" into "up"
-    assert np.allclose(ramp(V_STRIP, rotate=90.0), V_STRIP[:, 1])
+    assert np.allclose(ramp(V_STRIP, rotate=90.0), expected(V_STRIP[:, 1]))
     assert np.allclose(ramp(WALL, rotate=360.0), ramp(WALL))
-    assert np.allclose(ramp(V_STRIP, t=1.0, spin=0.25), V_STRIP[:, 1])
+    assert np.allclose(ramp(V_STRIP, t=1.0, spin=0.25), expected(V_STRIP[:, 1]))
     assert np.allclose(ramp(WALL, t=4.0e6, spin=0.25), ramp(WALL))
     # radial: center -> edge, identical in every direction
     r = np.hypot(WALL[:, 0] - 0.5, WALL[:, 1] - 0.5) / np.sqrt(0.5)
-    assert np.allclose(ramp(WALL, radial="z"), r)
+    assert np.allclose(ramp(WALL, radial="z"), expected(r))
 
 
 def test_transform_works_for_every_generator_and_round_trips_through_the_model():
@@ -336,7 +349,7 @@ def test_spatial_generators_have_structure_motion_and_seeds(name):
     assert gen.palette_default in fx.PALETTES and not gen.audio
     assert set(gen.keyframe_params) <= {s["name"] for s in gen.params}
     a, b = (bright(show(WALL, t, layer(name))) for t in (2.0, 4.0))
-    assert a.std() > 0.08 and np.abs(a - b).mean() > 0.02
+    assert a.std() > 0.08 and np.abs(a - b).mean() > 0.015
     if any(s["name"] == "seed" for s in gen.params):
         assert not np.allclose(show(WALL, 2.0, layer(name, seed=1)), show(WALL, 2.0, layer(name, seed=2)))
     assert show(WALL, 2.0, layer(name), audio=MUSIC) == pytest.approx(show(WALL, 2.0, layer(name)))

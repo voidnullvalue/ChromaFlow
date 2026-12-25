@@ -8,6 +8,11 @@ from chromaflow.compositor import Compositor
 from chromaflow.storage import Store, ValidationError
 
 
+def compressed(color):
+    """Expected rendered color after the hue-preserving highlight shoulder."""
+    return fx.compress_highlights(np.asarray(color, dtype=float))
+
+
 @pytest.fixture
 def store(tmp_path):
     s = Store(tmp_path / "test.db")
@@ -57,21 +62,21 @@ def test_overlap_priority_and_list_order_last_wins(store):
         {"group_id": "g", "effect_id": "blue", "priority": 5, "brightness": 1.0},
     ]}
     colors = comp.render_scene(scene, 0.0)
-    assert np.allclose(colors["f1"], fx.hex_to_linear("#ff0000"))
+    assert np.allclose(colors["f1"], compressed(fx.hex_to_linear("#ff0000")))
     # same priority: later assignment in the list wins
     scene["assignments"] = [
         {"group_id": "g", "effect_id": "red", "priority": 0, "brightness": 1.0},
         {"group_id": "g", "effect_id": "green", "priority": 0, "brightness": 1.0},
     ]
     colors = comp.render_scene(scene, 0.0)
-    assert np.allclose(colors["f1"], fx.hex_to_linear("#00ff00"))
+    assert np.allclose(colors["f1"], compressed(fx.hex_to_linear("#00ff00")))
     # priority overrides list order (higher priority applied later)
     scene["assignments"] = [
         {"group_id": "g", "effect_id": "green", "priority": 5, "brightness": 1.0},
         {"group_id": "g", "effect_id": "red", "priority": 1, "brightness": 1.0},
     ]
     colors = comp.render_scene(scene, 0.0)
-    assert np.allclose(colors["f1"], fx.hex_to_linear("#00ff00"))
+    assert np.allclose(colors["f1"], compressed(fx.hex_to_linear("#00ff00")))
 
 
 def test_disjoint_groups_on_one_device_are_independent(store):
@@ -96,14 +101,16 @@ def test_disjoint_groups_on_one_device_are_independent(store):
         {"group_id": "gB", "effect_id": "blue", "priority": 0, "brightness": 1.0},
     ]}
     colors = comp.render_scene(scene, 0.0)
-    assert np.allclose(colors["fA"], fx.hex_to_linear("#ff0000"))
-    assert np.allclose(colors["fB"], fx.hex_to_linear("#0000ff"))
+    assert np.allclose(colors["fA"], compressed(fx.hex_to_linear("#ff0000")))
+    assert np.allclose(colors["fB"], compressed(fx.hex_to_linear("#0000ff")))
     # encode into one device buffer: both fixtures preserve their own pixels
     dev = store.get("devices", "d1")
     buf = comp.encode_device(dev, colors, 1.0)
     assert buf.shape == (8, 3)
-    assert buf[:4].tolist() == [[255, 0, 0]] * 4
-    assert buf[4:].tolist() == [[0, 0, 255]] * 4
+    red = fx.linear_to_u8(compressed(fx.hex_to_linear("#ff0000"))).tolist()
+    blue = fx.linear_to_u8(compressed(fx.hex_to_linear("#0000ff"))).tolist()
+    assert buf[:4].tolist() == [red] * 4
+    assert buf[4:].tolist() == [blue] * 4
     # unassigned fixture pixels default to black
     colors_b = comp.render_scene({**scene, "assignments": [scene["assignments"][0]]}, 0.0)
     buf2 = comp.encode_device(dev, colors_b, 1.0)
@@ -125,7 +132,8 @@ def test_group_member_range_subset_and_brightness(store):
     colors = comp.render_scene({"name": "s", "assignments": [
         {"group_id": "left", "effect_id": "red", "priority": 0, "brightness": 0.5}]}, 0.0)
     assert colors["f1"].shape == (6, 3)
-    assert np.allclose(colors["f1"][:3], fx.hex_to_linear("#ff0000") * 0.5)
+    # highlight shoulder runs at render time, brightness scales afterwards
+    assert np.allclose(colors["f1"][:3], compressed(fx.hex_to_linear("#ff0000")) * 0.5)
     assert np.allclose(colors["f1"][3:], 0.0)
 
 
@@ -173,8 +181,8 @@ def test_matrix_serpentine_alignment(store):
     c = comp.render_scene({"name": "s", "assignments": [
         {"group_id": "gm", "effect_id": "grad", "priority": 0, "brightness": 1.0}]}, 0.0)["m"]
     # physical columns: index 0 left, 1 right, 2 right (row 2 reversed), 3 left
-    start_col = fx.sample_palette(fx.default_palette("sunset"), 0.0)
-    end_col = fx.sample_palette(fx.default_palette("sunset"), 1.0)
+    start_col = compressed(fx.sample_palette(fx.default_palette("sunset"), 0.0))
+    end_col = compressed(fx.sample_palette(fx.default_palette("sunset"), 1.0))
     assert np.allclose(c[0], start_col)
     assert np.allclose(c[1], c[2])
     assert np.allclose(c[1], end_col)
@@ -200,33 +208,34 @@ def test_coordinate_modes_group_vs_fixture_vs_world(store):
     store.put("groups", {"id": "g", "name": "g", "members": [{"fixture_id": "fa"}, {"fixture_id": "fb"}]})
     comp = Compositor(store)
 
-    # fixture mode: each fixture spans the full 0..1 gradient itself
+    pal = fx.default_palette("sunset")
+
+    # fixture mode: each fixture spans the full 0..1 gradient itself (long axis)
     add_gradient_effect(store, "gf", axis="x", coordinate_mode="fixture")
     cf = comp.render_scene({"name": "s", "assignments": [
         {"group_id": "g", "effect_id": "gf", "priority": 0, "brightness": 1.0}]}, 0.0)
     assert np.allclose(cf["fa"], cf["fb"])
-    assert np.allclose(cf["fa"][0], fx.hex_to_linear("#1a0033"), atol=0.01)
-    assert np.allclose(cf["fa"][1], fx.hex_to_linear("#fff1a8"), atol=0.01)
+    assert np.allclose(cf["fa"][0], compressed(fx.sample_palette(pal, 0.0)), atol=0.01)
+    assert np.allclose(cf["fa"][1], compressed(fx.sample_palette(pal, 1.0)), atol=0.01)
 
-    # group mode: gradient spans the group's combined bounds, so fa is at the low end and fb at high end
+    # group mode: normalized against the union of the rooms holding the group's fixtures.
+    # Both fixtures are in the 5m-wide room, so x runs 0..1 across the room (fa ~0.04, fb ~0.96).
     add_gradient_effect(store, "gg", axis="x", coordinate_mode="group")
     cg = comp.render_scene({"name": "s", "assignments": [
         {"group_id": "g", "effect_id": "gg", "priority": 0, "brightness": 1.0}]}, 0.0)
-    assert np.allclose(cg["fa"][0], fx.hex_to_linear("#1a0033"), atol=0.01)
-    assert np.allclose(cg["fb"][1], fx.hex_to_linear("#fff1a8"), atol=0.01)
+    xa, xb = 0.4 / 5.0, 4.6 / 5.0
+    assert np.allclose(cg["fa"][0], compressed(fx.sample_palette(pal, xa)), atol=0.01)
+    assert np.allclose(cg["fb"][1], compressed(fx.sample_palette(pal, xb)), atol=0.01)
     # pixels in between sample intermediate palette positions
     assert not np.allclose(cg["fa"][1], cg["fa"][0])
     assert not np.allclose(cg["fb"][0], cg["fb"][1])
 
-    # world mode: normalized by the room (width 5), not the tiny fixture extents
+    # world mode: normalized by the room (width 5), same within a single room
     add_gradient_effect(store, "gw", axis="x", coordinate_mode="world")
     cw = comp.render_scene({"name": "s", "assignments": [
         {"group_id": "g", "effect_id": "gw", "priority": 0, "brightness": 1.0}]}, 0.0)
-    # fa x ~0.4/5=0.08; fb x ~4.6/5=0.92
-    xa, xb = 0.4 / 5.0, 4.6 / 5.0
-    pal = fx.default_palette("sunset")
-    assert np.allclose(cw["fa"][0], fx.sample_palette(pal, xa), atol=1e-3)
-    assert np.allclose(cw["fb"][1], fx.sample_palette(pal, xb), atol=1e-3)
+    assert np.allclose(cw["fa"][0], compressed(fx.sample_palette(pal, xa)), atol=1e-3)
+    assert np.allclose(cw["fb"][1], compressed(fx.sample_palette(pal, xb)), atol=1e-3)
 
 
 def test_tiny_fixture_world_normalization_is_stable(store):
@@ -244,7 +253,7 @@ def test_tiny_fixture_world_normalization_is_stable(store):
     c = comp.render_scene({"name": "s", "assignments": [
         {"group_id": "g", "effect_id": "gw", "priority": 0, "brightness": 1.0}]}, 0.0)["fa"]
     # zero-extent y axis in fixture-local coords maps to 0.5 => both pixels identical mid palette
-    expected = fx.sample_palette(fx.default_palette("sunset"), 0.5)
+    expected = compressed(fx.sample_palette(fx.default_palette("sunset"), 0.5))
     assert np.allclose(c, expected)
 
 
@@ -267,9 +276,10 @@ def test_single_emitter_coverage_center_and_area_aggregation(store):
     scene = {"name": "s", "assignments": [
         {"group_id": "g", "effect_id": "grad", "priority": 0, "brightness": 1.0}]}
     c_center = comp.render_scene(scene, 0.0)["par"]
-    # group bounds collapse to the single sample => normalized 0.5
+    # group mode normalizes against the room: coverage center x=0.5/5=0.1
     assert c_center.shape == (1, 3)
-    assert np.allclose(c_center[0], fx.sample_palette(fx.default_palette("sunset"), 0.5))
+    pal = fx.default_palette("sunset")
+    assert np.allclose(c_center[0], compressed(fx.sample_palette(pal, 0.5 / 5.0)), atol=0.01)
 
     # area sampling: color is the mean of the effect evaluated over the coverage samples
     pl_area = {**pl_center, "coverage": {"center": [2.5, 1.5, 2.0],
@@ -286,9 +296,19 @@ def test_single_emitter_coverage_center_and_area_aggregation(store):
     colors = fx.render_effect(store.get("effects", "grad"), tgt.coords, 0.0)
     mean = colors.mean(axis=0)
     c_area = comp.render_scene(scene, 0.0)["par"]
-    assert np.allclose(c_area[0], mean)
+    assert np.allclose(c_area[0], fx.compress_highlights(mean))
     # non-trivial: spread across coverage yields multiple distinct sample colors
     assert not np.allclose(colors[0], colors[-1])
+    # an explicitly non-wash role (emitter) samples only the coverage centre, not the mean
+    store.put("fixtures", {**store.get("fixtures", "par"), "role": "emitter"})
+    built_em = comp.build_assignment(scene["assignments"][0], 0, store.view()["fixtures"],
+                                     comp.geometry_map(), store.view()["spaces"], store.view()["groups"],
+                                     store.view()["effects"])
+    assert built_em.targets[0].mode == "per_pixel"
+    assert built_em.targets[0].eval_world.shape == (1, 3)
+    assert np.allclose(built_em.targets[0].eval_world[0], [2.5, 1.5, 2.0])
+    c_emit = comp.render_scene(scene, 0.0)["par"]
+    assert np.allclose(c_emit[0], compressed(fx.sample_palette(pal, 2.5 / 5.0)), atol=0.01)
     # coverage is rejected on addressable multi-pixel fixtures
     store.put("devices", {"id": "dstrip", "name": "s", "protocol": "ddp", "host": "127.0.0.1",
                           "port": 1, "pixel_count": 4})
@@ -371,6 +391,122 @@ def test_preview_helpers_return_bytes_and_do_not_touch_transport(store, monkeypa
     scene = {"name": "s", "assignments": [
         {"group_id": "g", "effect_id": "red", "priority": 0, "brightness": 1.0}]}
     pv = comp.render_preview(scene, 0.0)
-    assert pv["fixtures"]["f"] == [255, 0, 0]
-    assert pv["pixels"]["f"] == [[255, 0, 0], [255, 0, 0]]
+    red = fx.linear_to_u8(compressed(fx.hex_to_linear("#ff0000"))).tolist()
+    assert pv["fixtures"]["f"] == red
+    assert pv["pixels"]["f"] == [red, red]
     assert pv["t"] == 0.0
+
+
+def _build_targets(store, comp, member_ids, mode, group_id="gx"):
+    pls = store.view()["placements"]
+    ids = [pl["fixture_id"] for pl in pls.values() if pl["fixture_id"] in member_ids]
+    group = {"id": group_id, "members": [{"fixture_id": fid} for fid in ids]}
+    return comp._build_targets(group, ids, mode, store.view()["fixtures"], comp.geometry_map(),
+                               store.view()["spaces"])
+
+
+def test_group_mode_scale_is_stable_when_members_are_added_or_removed(store):
+    setup_two_strips(store)
+    store.put("devices", {"id": "d1", "name": "d1", "protocol": "ddp", "host": "127.0.0.1",
+                          "port": 1, "pixel_count": 6})
+    for fid, start, pos in (("fa", 0, [0.5, 1.5, 2.0]), ("fb", 2, [4.5, 1.5, 2.0])):
+        store.put("fixtures", {"id": fid, "name": fid, "device_id": "d1", "profile": "pixel-rgb",
+                               "pixel_count": 2, "start_pixel": start})
+        store.put("placements", {"id": f"p-{fid}", "fixture_id": fid, "space_id": "room",
+                                 "position": pos, "geometry": {"type": "strip", "length": 0.2}})
+    comp = Compositor(store)
+    alone = _build_targets(store, comp, {"fa"}, "group")
+    both = _build_targets(store, comp, {"fa", "fb"}, "group")
+    ca = alone[0][0].coords
+    ca_both = [t for t in both[0] if t.fixture_id == "fa"][0].coords
+    # group bounds come from the room, not the targeted fixtures, so coords are identical
+    assert np.allclose(ca, ca_both)
+    assert ca[0, 0] < ca[1, 0]
+    assert ca[1, 0] - ca[0, 0] < 0.1  # 0.2 m over 5 m room
+
+
+def test_fixture_mode_is_independent_of_group_range_subset(store):
+    setup_two_strips(store)
+    store.put("devices", {"id": "d1", "name": "d1", "protocol": "ddp", "host": "127.0.0.1",
+                          "port": 1, "pixel_count": 4})
+    store.put("fixtures", {"id": "f1", "name": "f", "device_id": "d1", "profile": "pixel-rgb",
+                           "pixel_count": 4})
+    store.put("placements", {"id": "p1", "fixture_id": "f1", "space_id": "room",
+                             "position": [2.5, 1.5, 2.0], "geometry": {"type": "strip", "length": 2.0}})
+    comp = Compositor(store)
+    # full fixture
+    full = _build_targets(store, comp, {"f1"}, "fixture")
+    # subset of the same fixture via group member range
+    group = {"id": "sub", "members": [{"fixture_id": "f1", "start": 0, "end": 2}]}
+    sub, _ = comp._build_targets(group, ["f1"], "fixture", store.view()["fixtures"],
+                                 comp.geometry_map(), store.view()["spaces"])
+    # the first two coords fill 0..~0.33 of the fixture's own full range in both cases
+    assert np.allclose(full[0][0].coords[:2], sub[0].coords)
+    assert np.isclose(full[0][0].coords[0, 0], 0.0)
+    assert np.isclose(full[0][0].coords[-1, 0], 1.0)
+    # subset coords stay inside the full range and do not re-stretch to 0..1
+    assert sub[0].coords[-1, 0] < 1.0
+
+
+def test_world_mode_is_stable_across_rooms(store):
+    store.put("spaces", {"id": "r1", "name": "r1", "width": 4, "height": 2, "depth": 1})
+    store.put("spaces", {"id": "r2", "name": "r2", "width": 4, "height": 2, "depth": 1,
+                         "origin": [10.0, 0.0, 0.0]})
+    store.put("devices", {"id": "d1", "name": "d1", "protocol": "ddp", "host": "127.0.0.1",
+                          "port": 1, "pixel_count": 4})
+    for fid, start, sid, x in (("fa", 0, "r1", 2.0), ("fb", 2, "r2", 2.0)):
+        store.put("fixtures", {"id": fid, "name": fid, "device_id": "d1", "profile": "pixel-rgb",
+                               "pixel_count": 2, "start_pixel": start})
+        store.put("placements", {"id": f"p-{fid}", "fixture_id": fid, "space_id": sid,
+                                 "position": [x, 1.0, 0.5], "geometry": {"type": "strip", "length": 0.4}})
+    comp = Compositor(store)
+    both = _build_targets(store, comp, {"fa", "fb"}, "world")
+    only_r1 = _build_targets(store, comp, {"fa"}, "world")
+    ca = [t for t in both[0] if t.fixture_id == "fa"][0].coords
+    cb = [t for t in both[0] if t.fixture_id == "fb"][0].coords
+    # world spans 0..14 m: r1 fixture near x=0, r2 fixture near x=0.71
+    assert ca[0, 0] < 0.2 and cb[1, 0] > 0.7
+    # removing the other room from the group does not change fa's world coordinates
+    assert np.allclose(only_r1[0][0].coords, ca)
+    # shorter axes are centred sub-ranges about the world centre (y at 1.0 = 0.5, z at 0.5 = 0.5)
+    assert np.allclose(ca[:, 1], 0.5)
+    assert np.allclose(ca[:, 2], 0.5)
+    # a point half a metre above centre shifts by 0.5/14 in world-normalised units
+    store.put("placements", {"id": "p-fa", "fixture_id": "fa", "space_id": "r1",
+                             "position": [2.0, 1.5, 0.5], "geometry": {"type": "strip", "length": 0.4}})
+    ca2 = [t for t in _build_targets(store, comp, {"fa", "fb"}, "world")[0]
+           if t.fixture_id == "fa"][0].coords
+    assert np.allclose(ca2[:, 1], 0.5 + 0.5 / 14.0, atol=1e-9)
+
+
+def test_device_rgb_gains_and_rgbw_extract_calibration(store):
+    store.put("devices", {"id": "d", "name": "d", "protocol": "ddp", "host": "127.0.0.1",
+                          "port": 1, "pixel_count": 1})
+    comp = Compositor(store)
+    base = {"id": "d", "name": "d", "protocol": "ddp", "host": "127.0.0.1", "port": 1,
+            "pixel_count": 1, "channels": "RGB", "channel_order": "RGB", "gamma": 1.0,
+            "brightness_limit": 1.0, "rgbw_mode": "extract"}
+    white = np.array([fx.hex_to_linear("#ffffff")])
+    # a 2x gain on red doubles linear red before sRGB encoding
+    dev_r = {**base, "rgb_gains": [1.0, 0.5, 0.25]}
+    buf = comp.encode_device_linear(dev_r, np.array([fx.hex_to_linear("#808080")]), 1.0)
+    assert buf[0, 0] == 128 and 90 <= int(buf[0, 1]) <= 93 and 63 <= int(buf[0, 2]) <= 66
+    # zero gain blackens one channel
+    buf_z = comp.encode_device_linear({**base, "rgb_gains": [0.0, 1.0, 1.0]}, white, 1.0)
+    assert buf_z[0, 0] == 0 and buf_z[0, 1] == 255 and buf_z[0, 2] == 255
+    # RGBW extract fraction: 1.0 moves the full min into W; 0.0 leaves RGB untouched (no W)
+    devw = {**base, "channels": "RGBW", "rgbw_extract": 1.0}
+    b1 = comp.encode_device_linear(devw, white, 1.0)
+    assert b1.tolist() == [[0, 0, 0, 255]]
+    devw0 = {**devw, "rgbw_extract": 0.0}
+    b0 = comp.encode_device_linear(devw0, white, 1.0)
+    assert b0.tolist() == [[255, 255, 255, 0]]
+    devw_half = {**devw, "rgbw_extract": 0.5}
+    bh = comp.encode_device_linear(devw_half, white, 1.0)
+    assert 127 <= int(bh[0, 3]) <= 128 and 127 <= int(bh[0, 0]) <= 128  # white = 0.5, rgb = 0.5
+    # validation: wrong length / out of range / non-finite rejected
+    for bad in ([1.0, 1.0], [1.0, 1.0, 2.5], [1.0, -0.1, 1.0]):
+        with pytest.raises(ValidationError):
+            store.put("devices", {**base, "id": f"bad{len(str(bad))}", "rgb_gains": bad})
+    with pytest.raises(ValidationError):
+        store.put("devices", {**base, "id": "badx", "rgbw_extract": 1.5})

@@ -320,6 +320,8 @@ class AudioAnalysis:
         self._samples = 0
         self._seq = 0
         self._agc_peak = 0.0
+        # Per-band independent normalisation trackers (slow decaying peaks per band).
+        self._band_peaks = np.zeros(len(BAND_NAMES))
         self._level = 0.0
         self._peak = 0.0
         self._bands = np.zeros(len(BAND_NAMES))
@@ -358,6 +360,31 @@ class AudioAnalysis:
         prev = np.asarray(prev, dtype=float)
         alpha = np.where(new > prev, a_att, a_rel)
         return prev + (new - prev) * alpha
+
+    # Per-band AGC floor: below this linear amplitude a band is treated as silent (no normalisation).
+    _BAND_SILENCE_AMP = 1e-3
+
+    def _normalize_bands(self, amps: np.ndarray, dt: float, silent: bool) -> np.ndarray:
+        """Independent slow adaptive normalisation for each frequency band.
+
+        Each band tracks its own decaying peak (same ~8 s half-life as the broadband AGC) and is
+        boosted up to a fixed target, never attenuated. This makes quiet and loud recordings
+        produce comparable band dynamics without manual gain, while a band that is silent stays
+        silent (gated by both the block's silence flag and the band's own amplitude floor).
+        """
+        if not self.cfg["agc"]:
+            return amps
+        decay = math.exp(-dt * math.log(2.0) / 8.0)
+        active = (not silent) & (amps > self._BAND_SILENCE_AMP)
+        self._band_peaks = np.where(
+            active,
+            np.maximum(amps, self._band_peaks * decay),
+            self._band_peaks * decay,
+        )
+        # Never lower the tracker below the silence amp so a quiet band does not overshoot.
+        self._band_peaks = np.maximum(self._band_peaks, self._BAND_SILENCE_AMP)
+        gain = np.clip(0.35 / self._band_peaks, 1.0, 40.0)
+        return np.where(active, amps * gain, amps)
 
     @property
     def stream_time(self) -> float:
@@ -416,7 +443,10 @@ class AudioAnalysis:
             raw_flat = self._db_norm(spec_amp, gain)
             raw_spec = self._db_norm(spec_amp, gain, self._tilt_db)
             amps = np.array([math.sqrt(float(np.sum(mag[lo:hi] ** 2)) / self._pad) for lo, hi in self._band_idx])
-            raw_bands = self._db_norm(amps, gain)
+            # Bands use their own per-band adaptive normalisation (independent of broadband AGC).
+            band_gain = float(self.cfg["gain"])
+            norm_amps = self._normalize_bands(amps, dt, silent)
+            raw_bands = self._db_norm(norm_amps, band_gain)
             raw_level = float(self._db_norm(rms, gain))
             raw_peak = float(self._db_norm(sample_peak, gain))
             raw_l = float(self._db_norm(rms_l, gain))

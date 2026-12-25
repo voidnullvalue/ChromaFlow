@@ -439,6 +439,34 @@ def normalize_coords(points: np.ndarray, bounds: tuple[np.ndarray, np.ndarray] |
     return out, (lo, hi)
 
 
+def normalize_coords_uniform(points: np.ndarray, bounds: tuple[np.ndarray, np.ndarray] | None = None
+                             ) -> tuple[np.ndarray, tuple[np.ndarray, np.ndarray]]:
+    """Normalize Nx3 coordinates with one uniform physical scale, preserving aspect ratio.
+
+    A single ``span = max(extent)`` is used for every axis so the centre maps to 0.5 and the
+    shorter axes occupy a centred sub-range (0.5 ± extent/2/span). Degenerate axes (zero extent)
+    become 0.5. The result stays inside 0..1 and is independent of per-axis stretching.
+    """
+    pts = np.asarray(points, dtype=float)
+    if bounds is None:
+        if len(pts) == 0:
+            bounds = (np.zeros(3), np.ones(3))
+        else:
+            bounds = (pts.min(axis=0), pts.max(axis=0))
+    lo, hi = np.asarray(bounds[0], dtype=float), np.asarray(bounds[1], dtype=float)
+    extent = hi - lo
+    span = float(np.max(extent)) if extent.size else 0.0
+    center = 0.5 * (lo + hi)
+    if not math.isfinite(span) or span <= 1e-9:
+        out = np.full_like(pts, 0.5, dtype=float)
+        return out, (lo, hi)
+    out = 0.5 + (pts - center) / span
+    degenerate = extent <= 1e-9
+    if np.any(degenerate):
+        out[:, degenerate] = 0.5
+    return out, (lo, hi)
+
+
 def points_bounds(points_list: list[np.ndarray]) -> tuple[np.ndarray, np.ndarray]:
     nonempty = [np.asarray(p, dtype=float) for p in points_list if len(p) > 0]
     if not nonempty:

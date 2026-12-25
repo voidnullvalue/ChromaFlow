@@ -36,6 +36,17 @@ const PROFILE_LABELS: Record<string, string> = {
 
 const CHANNEL_ORDERS = ["RGB", "GRB", "BRG", "RBG", "GBR", "BGR"];
 
+const FIXTURE_ROLE_OPTIONS = [
+  { value: "auto", label: "Auto" },
+  { value: "addressable", label: "Addressable" },
+  { value: "matrix", label: "Matrix" },
+  { value: "emitter", label: "Emitter" },
+  { value: "wash", label: "Wash" },
+  { value: "projector", label: "Projector" },
+  { value: "accent", label: "Accent" },
+  { value: "decorative", label: "Decorative" },
+];
+
 function profileOptions(channels: string) {
   return [
     { value: channels === "RGBW" ? "pixel-rgbw" : "pixel-rgb", label: PROFILE_LABELS[channels === "RGBW" ? "pixel-rgbw" : "pixel-rgb"] },
@@ -66,6 +77,8 @@ function defaultDevice() {
     termination: "terminate",
     gamma: 1.0,
     brightness_limit: 1.0,
+    rgb_gains: [1.0, 1.0, 1.0],
+    rgbw_extract: 1.0,
     channel_order: "RGB",
     rgbw_mode: "extract",
     release_mode: "release",
@@ -163,6 +176,15 @@ export function openDeviceModal(existing?: any, prefill?: Partial<any>, onSaved?
     ], draft.rgbw_mode, (v) => (draft.rgbw_mode = v)), "Only used when channels = RGBW. Avoid applying extraction twice."));
     body.appendChild(labeled("Gamma", numberInput(draft.gamma, { onInput: (v) => (draft.gamma = v), min: 0.1, max: 4, step: 0.05 }), "Applied after sRGB encoding; 1.0 leaves output unchanged."));
     body.appendChild(labeled("Brightness limit", numberInput(draft.brightness_limit, { onInput: (v) => (draft.brightness_limit = v), min: 0, max: 1, step: 0.05 })));
+    const gains = Array.isArray(draft.rgb_gains) && draft.rgb_gains.length === 3 ? draft.rgb_gains : [1, 1, 1];
+    body.appendChild(labeled("RGB calibration gains (R / G / B)", h("div", { class: "row gap-sm" },
+      ["R", "G", "B"].map((label, i) =>
+        h("span", { class: "row gap-sm", style: { alignItems: "center" } }, h("span", { class: "muted small", text: label }),
+          numberInput(gains[i] ?? 1.0, { onInput: (v) => { const next = [...gains]; next[i] = v; draft.rgb_gains = next; }, min: 0, max: 2, step: 0.05 }))),
+    ), "Linear-light per-channel trim (0–2, 1.0 = unity) applied before sRGB encoding to match LED/lens response.", "span-2"));
+    if (draft.channels === "RGBW") {
+      body.appendChild(labeled("RGBW white extraction", numberInput(draft.rgbw_extract, { onInput: (v) => (draft.rgbw_extract = v), min: 0, max: 1, step: 0.05 }), "Fraction of the RGB minimum moved into the white channel (0–1). Lower values reduce white contamination."));
+    }
     body.appendChild(labeled("Maximum FPS", numberInput(draft.max_fps, { onInput: (v) => (draft.max_fps = v), min: 0, max: 240, step: 1 }), "0 = follow the engine target rate."));
     body.appendChild(labeled("On stop / release", selectEl([
       { value: "release", label: "Release — stop sending, receiver holds last frame" },
@@ -221,6 +243,7 @@ function openFixtureModal(device: any, existing?: any): void {
         start_pixel: 0,
         reverse: false,
         notes: "",
+        role: "auto",
       };
   const errHost = h("div");
   const body = h("div", { class: "form-grid" });
@@ -233,6 +256,14 @@ function openFixtureModal(device: any, existing?: any): void {
         if (v.startsWith("point")) draft.pixel_count = 1;
       }),
       undefined,
+      "span-2",
+    ),
+  );
+  body.appendChild(
+    labeled(
+      "Role (Auto / Addressable / Matrix / Emitter / Wash / Projector / Accent / Decorative)",
+      selectEl(FIXTURE_ROLE_OPTIONS, draft.role || "auto", (v) => (draft.role = v)),
+      "How this fixture is treated spatially. Auto derives it from the profile and placement geometry; only Wash and Projector average a projected coverage area.",
       "span-2",
     ),
   );

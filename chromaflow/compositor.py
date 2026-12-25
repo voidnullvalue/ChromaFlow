@@ -6,9 +6,17 @@ Deterministic rules:
   * Pixels not targeted by any assignment render black for the device.
   * Effects return linear-light RGB; blending, brightness and calibration are
     linear until sRGB encoding in the device encoder.
-  * Coordinate modes: ``fixture`` normalizes each fixture separately,
-    ``group`` normalizes over all targeted samples of the assignment, and
-    ``world`` normalizes each fixture against its room's world bounds.
+  * Coordinate modes (all use one uniform physical scale per axis set, preserving aspect):
+      - ``fixture``: each fixture is normalized against its own full world points,
+        so every fixture fills its long axis regardless of which subset a group selects.
+      - ``group``: normalized against the union of the room/world bounds of the rooms
+        holding the group's fixtures (adding/removing a fixture does not change the scale
+        or velocity). Falls back to the targeted points' bounds when nothing is placed.
+      - ``world``: normalized against the union of all rooms' bounds, so effects flow
+        continuously from room to room.
+  * Fixture roles (see ``capabilities.py``) decide aggregation: only ``wash`` and
+    ``projector`` average a projected coverage area; other single-emitter roles sample the
+    coverage centre so spatial effects keep a distinct color.
 """
 
 from __future__ import annotations
@@ -23,8 +31,8 @@ import numpy as np
 from . import effects as fx
 from . import geometry as geo
 from .audio import SILENT, AudioSnapshot
+from .capabilities import fixture_capabilities
 from .media import MediaLibrary
-from .models import PROFILES
 
 BPP = {"RGB": 3, "RGBW": 4}
 
@@ -195,17 +203,21 @@ class Compositor:
             placement = placements.get(fid)
             space = spaces.get(placement["space_id"]) if placement else None
             full_world = self.fixture_world_points(fixture, placement, space)
-            profile = PROFILES.get(fixture["profile"], {})
-            single = bool(profile.get("single_emitter")) and fixture["pixel_count"] == 1
+            caps = fixture_capabilities(fixture, placement)
+            single = bool(caps["single_emitter"])
             cov = placement.get("coverage") if placement else None
 
             if single and cov and placement is not None and space is not None:
-                if cov.get("sampling", "center") == "area":
+                center = self.coverage_center(placement, space)
+                if len(center) == 0:
+                    center = full_world[selected]
+                if cov.get("sampling", "center") == "area" and caps["area_average"]:
+                    # Only wash/projector roles intentionally average a projected zone.
                     eval_world = self.coverage_points(placement, space)
                     mode_fixture = "aggregate"
                     wire_indices = selected[:1]
                 else:
-                    center = self.coverage_center(placement, space)
+                    # All other roles evaluate the effect at the coverage centre (one point).
                     eval_world = center if len(center) else full_world[selected]
                     mode_fixture = "per_pixel"
                     wire_indices = selected
@@ -224,7 +236,9 @@ class Compositor:
         if not targets:
             return targets, None
 
+        # All three modes normalize with one uniform physical scale (aspect preserved).
         if mode == "fixture":
+            # Each fixture fills its own long axis; independent of group subset selection.
             for t in targets:
                 fixture = fixtures[t.fixture_id]
                 placement = placements.get(t.fixture_id)
@@ -234,7 +248,7 @@ class Compositor:
                     bounds = geo.points_bounds([t.eval_world])
                 else:
                     bounds = geo.points_bounds([full])
-                t.coords, _ = geo.normalize_coords(t.eval_world, bounds)
+                t.coords, _ = geo.normalize_coords_uniform(t.eval_world, bounds)
         elif mode == "world":
             # World mode normalizes across the installation's world range: all
             # rooms combined, so effects flow continuously from room to room.
@@ -252,11 +266,22 @@ class Compositor:
                     else:
                         full = self.fixture_world_points(fixtures[t.fixture_id], placement, space)
                         bounds = geo.points_bounds([full])
-                t.coords, _ = geo.normalize_coords(t.eval_world, bounds)
+                t.coords, _ = geo.normalize_coords_uniform(t.eval_world, bounds)
         else:  # group
-            all_points = geo.points_bounds([t.eval_world for t in targets])
+            # Group mode uses the union of the rooms containing targeted fixtures, not the
+            # targeted points themselves, so adding/removing a fixture never rescales the group.
+            room_spaces: dict[str, dict[str, Any]] = {}
             for t in targets:
-                t.coords, _ = geo.normalize_coords(t.eval_world, all_points)
+                placement = placements.get(t.fixture_id)
+                space = spaces.get(placement["space_id"]) if placement else None
+                if space is not None:
+                    room_spaces[space["id"]] = space
+            if room_spaces:
+                bounds = geo.world_bounds(room_spaces)
+            else:
+                bounds = geo.points_bounds([t.eval_world for t in targets])
+            for t in targets:
+                t.coords, _ = geo.normalize_coords_uniform(t.eval_world, bounds)
         coords = np.concatenate([t.coords for t in targets if t.coords is not None], axis=0)
         coords.setflags(write=False)
         return targets, coords
@@ -371,6 +396,10 @@ class Compositor:
         channels = BPP[device["channels"]]
         gain = max(0.0, float(brightness) * float(device.get("brightness_limit", 1.0)))
         lin = np.clip(lin * gain, 0.0, 1.0)
+        # Per-channel RGB gains are linear-light trims applied before sRGB encoding.
+        rgb_gains = np.asarray(device.get("rgb_gains") or [1.0, 1.0, 1.0], dtype=float)
+        if rgb_gains.shape == (3,) and not np.allclose(rgb_gains, 1.0):
+            lin = np.clip(lin * np.clip(rgb_gains, 0.0, 2.0), 0.0, 1.0)
         srgb = fx.linear_to_srgb(lin)
         gamma = float(device.get("gamma", 1.0))
         if abs(gamma - 1.0) > 1e-9:
@@ -382,7 +411,9 @@ class Compositor:
             out = np.clip(np.rint(reordered * 255.0), 0, 255).astype(np.uint8)
             return out
         if device.get("rgbw_mode", "extract") == "extract":
-            white = reordered.min(axis=1)
+            extract = float(device.get("rgbw_extract", 1.0))
+            extract = min(max(extract, 0.0), 1.0)
+            white = reordered.min(axis=1) * extract
             rgb = reordered - white[:, None]
         else:
             white = np.zeros(len(reordered), dtype=float)

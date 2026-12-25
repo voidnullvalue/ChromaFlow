@@ -211,7 +211,7 @@ def test_engine_control_routes(client, store, monkeypatch):
     assert r.json()["playing"] is True
     eng.tick()
     state = client.get("/api/engine/state").json()
-    assert state["preview"]["f1"] == [255, 0, 0]
+    assert state["preview"]["f1"] == fx.linear_to_u8(fx.compress_highlights(fx.hex_to_linear("#ff0000"))).tolist()
     # activate missing scene -> 404
     assert client.post("/api/engine/scene", json={"scene_id": "nope"}).status_code == 404
     # pause / resume / brightness / blackout
@@ -265,13 +265,14 @@ def test_preview_routes_never_transmit(client, store, monkeypatch):
     assert r.status_code == 200
     body = r.json()
     assert body["origin"] == "preview-only" and body["transmits"] is False
-    assert body["fixtures"]["f1"] == [255, 0, 0]
-    assert body["pixels"]["f1"] == [[255, 0, 0]] * 4
+    red = fx.linear_to_u8(fx.compress_highlights(fx.hex_to_linear("#ff0000"))).tolist()
+    assert body["fixtures"]["f1"] == red
+    assert body["pixels"]["f1"] == [red] * 4
     # draft scene by id-less payload
     draft = {"name": "Draft", "assignments": [
         {"group_id": "g1", "effect_id": "red", "priority": 0, "brightness": 0.5}]}
     r = client.post("/api/preview/render", json={"scene": draft, "t": 0})
-    assert r.status_code == 200 and r.json()["fixtures"]["f1"] == [188, 0, 0]
+    assert r.status_code == 200 and r.json()["fixtures"]["f1"] == fx.linear_to_u8(fx.compress_highlights(fx.hex_to_linear("#ff0000")) * 0.5).tolist()
     # invalid draft references rejected
     bad = {"name": "Bad", "assignments": [{"group_id": "nope", "effect_id": "red"}]}
     assert client.post("/api/preview/render", json={"scene": bad}).status_code == 400
@@ -281,7 +282,7 @@ def test_preview_routes_never_transmit(client, store, monkeypatch):
         {"type": "solid", "params": {"color": "#0000ff"}}]}
     r = client.post("/api/preview/effect", json={"effect": eff, "group_ids": ["g1"], "t": 0})
     assert r.status_code == 200
-    assert r.json()["fixtures"]["f1"] == [0, 0, 255]
+    assert r.json()["fixtures"]["f1"] == fx.linear_to_u8(fx.compress_highlights(fx.hex_to_linear("#0000ff"))).tolist()
     # invalid effect rejected
     assert client.post("/api/preview/effect", json={"effect": {"name": "x", "layers": [
         {"type": "bogus"}]}}).status_code == 400

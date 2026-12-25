@@ -132,6 +132,10 @@ class Device(StrictModel):
     # Calibration and release behaviour
     gamma: float = Field(default=1.0, ge=0.1, le=4.0)
     brightness_limit: float = Field(default=1.0, ge=0.0, le=1.0)
+    # Per-channel linear-light trim (0..2, 1.0 = unity) for matching LED/lens response.
+    rgb_gains: list[float] = Field(default_factory=lambda: [1.0, 1.0, 1.0])
+    # Fraction of the RGB minimum moved into the white channel in RGBW extract mode.
+    rgbw_extract: float = Field(default=1.0, ge=0.0, le=1.0)
     channel_order: str = "RGB"
     rgbw_mode: Literal["none", "extract"] = "extract"
     release_mode: Literal["release", "black", "terminate"] = "release"
@@ -149,6 +153,21 @@ class Device(StrictModel):
         if sorted(v) != ["B", "G", "R"]:
             raise ValueError("channel_order must be a permutation of RGB (e.g. RGB or GRB)")
         return v
+
+    @field_validator("rgb_gains")
+    @classmethod
+    def _gains(cls, v: list[float]) -> list[float]:
+        if not isinstance(v, list) or len(v) != 3:
+            raise ValueError("rgb_gains must be a list of three numbers [r, g, b]")
+        out: list[float] = []
+        for g in v:
+            if isinstance(g, bool) or g is None or not isinstance(g, (int, float)):
+                raise ValueError("rgb_gains entries must be numbers")
+            g = float(g)
+            if not math.isfinite(g) or g < 0.0 or g > 2.0:
+                raise ValueError("rgb_gains entries must be finite and between 0 and 2")
+            out.append(g)
+        return out
 
     @field_validator("source_name")
     @classmethod
@@ -201,6 +220,11 @@ class Device(StrictModel):
         return list(range(self.universe, self.universe + n))
 
 
+FIXTURE_ROLES: tuple[str, ...] = (
+    "auto", "addressable", "matrix", "emitter", "wash", "projector", "accent", "decorative",
+)
+
+
 class Fixture(StrictModel):
     """An independently controllable logical output patched inside a Device."""
 
@@ -212,6 +236,9 @@ class Fixture(StrictModel):
     start_pixel: int = Field(default=0, ge=0)
     reverse: bool = False
     notes: str = ""
+    # Semantic role of the fixture; ``auto`` derives it from profile + placement (see capabilities.py).
+    role: Literal["auto", "addressable", "matrix", "emitter", "wash", "projector", "accent",
+                  "decorative"] = "auto"
 
     @model_validator(mode="after")
     def _profile(self) -> Fixture:

@@ -240,3 +240,101 @@ def test_palettes_survive_export_import_backup_and_old_exports_load(store, tmp_p
         assert "mine" in store.view()["palettes"]
     finally:
         other.close()
+
+
+# --------------------------------------------------------------------------- color science
+
+
+def test_color_srgb_and_oklab_round_trip():
+    from chromaflow import color as col
+
+    lin = np.array([[0.0, 0.0, 0.0], [1.0, 1.0, 1.0], [0.8, 0.2, 0.05], [0.1, 0.6, 0.9]])
+    assert np.allclose(col.srgb_to_linear(col.linear_to_srgb(lin)), lin, atol=1e-6)
+    lab = col.linear_to_oklab(lin)
+    back = col.oklab_to_linear(lab)
+    assert np.allclose(back, lin, atol=1e-6)
+    lch = col.linear_to_oklch(lin)
+    assert np.allclose(col.oklch_to_linear(lch), lin, atol=1e-6)
+    # neutral stays neutral (C ~ 0)
+    neutral = col.linear_to_oklab(np.array([[0.5, 0.5, 0.5]]))[0]
+    assert abs(neutral[1]) < 1e-6 and abs(neutral[2]) < 1e-6
+
+
+def test_palette_oklch_endpoints_and_saturated_midpoint():
+    red_blue = [{"pos": 0.0, "color": "#ff0000"}, {"pos": 1.0, "color": "#0000ff"}]
+    # exact stop colours are returned at stop positions
+    assert np.allclose(fx.sample_palette(red_blue, 0.0), fx.hex_to_linear("#ff0000"))
+    assert np.allclose(fx.sample_palette(red_blue, 1.0), fx.hex_to_linear("#0000ff"))
+    # midpoint passes through a saturated purple/magenta, not a muddy dark gray
+    mid = fx.sample_palette(red_blue, 0.5)
+    srgb = fx.linear_to_srgb(mid)
+    assert srgb[0] > 0.5 and srgb[2] > 0.5 and srgb[1] < 0.15
+    from chromaflow import color as col
+    lch = col.linear_to_oklch(mid)
+    assert lch[1] > 0.2  # clearly chromatic
+    # old linear-light midpoint was dark blue-purple (0.5, 0, 0.5); OKLCH stays brighter/more saturated
+    lin_mid = np.array([0.5, 0.0, 0.5])
+    assert lch[1] > col.linear_to_oklch(lin_mid)[1] - 1e-9
+
+
+def test_palette_gray_endpoints_stay_neutral():
+    # red -> gray -> blue: midpoints into grays have neutral endpoints and stay near-neutral where gray
+    pal = [{"pos": 0.0, "color": "#ff0000"}, {"pos": 0.5, "color": "#808080"},
+           {"pos": 1.0, "color": "#0000ff"}]
+    # exact midpoint is the gray stop
+    assert np.allclose(fx.sample_palette(pal, 0.5), fx.hex_to_linear("#808080"))
+    # just either side of the gray stop the chroma is small (no arbitrary hue swing)
+    for p in (0.45, 0.55):
+        c = fx.sample_palette(pal, p)
+        srgb = fx.linear_to_srgb(c)
+        assert srgb.max() - srgb.min() < 0.35
+    # pure grayscale palette stays neutral at every sample
+    gray = [{"pos": 0.0, "color": "#000000"}, {"pos": 1.0, "color": "#ffffff"}]
+    samples = fx.sample_palette(gray, np.linspace(0, 1, 9))
+    assert np.allclose(samples[:, 0], samples[:, 1], atol=1e-6)
+    assert np.allclose(samples[:, 1], samples[:, 2], atol=1e-6)
+
+
+def test_palette_cyclic_seam_is_continuous():
+    pal = [{"pos": 0.0, "color": "#ff0000"}, {"pos": 0.5, "color": "#00ff00"},
+           {"pos": 1.0, "color": "#0000ff"}]
+    before = fx.sample_palette_cyclic(pal, 0.999)
+    after = fx.sample_palette_cyclic(pal, 0.001)
+    wrap = fx.sample_palette_cyclic(pal, 0.0)
+    assert np.allclose(fx.sample_palette_cyclic(pal, 0.0), fx.hex_to_linear("#ff0000"))
+    # the wrap remains continuous (small jump across the seam)
+    assert np.max(np.abs(before - after)) < 0.25
+    assert np.max(np.abs(wrap - after)) < 0.1
+
+
+def test_highlight_compression_preserves_hue_and_range():
+    from chromaflow import effects as fx2
+    knee = fx2.HIGHLIGHT_KNEE
+    # values at or below the knee are untouched
+    low = np.array([[0.0, 0.0, 0.0], [knee, knee * 0.5, 0.0]])
+    assert np.allclose(fx2.compress_highlights(low), low)
+    # no discontinuity at the knee
+    eps = 1e-6
+    c_lo = fx2.compress_highlights(np.array([[knee - eps, 0.0, 0.0]]))[0, 0]
+    c_hi = fx2.compress_highlights(np.array([[knee + eps, 0.0, 0.0]]))[0, 0]
+    assert abs(c_hi - c_lo) < 1e-4
+    # monotonic, within [0, 1], finite
+    xs = np.linspace(0.0, 1.0, 101)
+    vals = fx2.compress_highlights(np.stack([xs, xs * 0.5, xs * 0.25], axis=1))
+    assert np.all(np.isfinite(vals)) and vals.min() >= 0.0 and vals.max() <= 1.0
+    assert np.all(np.diff(vals[:, 0]) >= -1e-9)
+    # channel ratios are preserved (hue/saturation kept): a bright red stays red, not white
+    bright = np.array([[1.0, 0.2, 0.1]])
+    out = fx2.compress_highlights(bright)
+    r = bright / bright.max()
+    o = out / out.max()
+    assert np.allclose(r, o, atol=1e-6)
+    assert out[0, 0] > out[0, 1] > out[0, 2]
+    # bright layers stay coloured instead of washing to white: a 3-layer additive render of red
+    eff = {"loop_duration": 10, "layers": [
+        {"type": "solid", "params": {"color": "#ff0000"}, "blend_mode": "add", "opacity": 1.0},
+        {"type": "solid", "params": {"color": "#ff0000"}, "blend_mode": "add", "opacity": 1.0},
+        {"type": "solid", "params": {"color": "#ff0000"}, "blend_mode": "add", "opacity": 1.0},
+    ]}
+    layer = fx.render_effect(eff, np.zeros((1, 3)), 0.0)[0]
+    assert layer[0] > 0.8 and layer[1] < 0.05 and layer[2] < 0.05
