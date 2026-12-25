@@ -167,6 +167,10 @@ PALETTES: dict[str, dict[str, Any]] = {
                                           (1.0, "#fff6d6")])},
     "smoke": {"name": "Smoke", "stops": _p([(0.0, "#05060a"), (0.35, "#3a4252"), (0.7, "#97a3b8"),
                                             (1.0, "#f4f1ea")])},
+    "firefly": {"name": "Firefly", "stops": _p([(0.0, "#010a04"), (0.35, "#0a3d16"), (0.62, "#4fbf2a"),
+                                                 (0.82, "#c6f24a"), (1.0, "#fff7c4")])},
+    "pearl": {"name": "Pearl", "stops": _p([(0.0, "#05070c"), (0.35, "#202838"), (0.68, "#8e99ab"),
+                                             (0.88, "#dddcd6"), (1.0, "#fffdf4")])},
 }
 
 
@@ -1751,7 +1755,14 @@ _register(Generator(
 
 # Audio-reactive, kinetic and further spatial generator families register themselves into GENERATORS. They are
 # imported here (after the shared helpers and the registry exist) to avoid a circular import.
-from . import effects_audio, effects_kinetic, effects_ledfx, effects_media, effects_spatial  # noqa: E402,F401
+from . import (  # noqa: E402,F401
+    effects_atmosphere,
+    effects_audio,
+    effects_kinetic,
+    effects_ledfx,
+    effects_media,
+    effects_spatial,
+)
 
 BLEND_MODES = [
     {"value": "normal", "label": "Normal (replace)"},
@@ -2854,6 +2865,58 @@ def _audio_kinetic_presets() -> list[dict[str, Any]]:
                 {**_layer("embers", "gold", blend="add", opacity=0.8, density=9.0, speed=0.2, size=0.14,
                           amount=0.4, flicker=0.7, sway=0.8, glow=0.0, seed=12),
                  "transform": {"rotate_axis": "z", "spin": 0.03}},
+            ],
+        },
+        {
+            "id": "preset-mist-valley", "name": "Mist Valley",
+            "description": "Cold mist banks roll through a moonlit valley while a few bokeh lights drift "
+                           "above them. 90 s loop.",
+            "coordinate_mode": "group", "loop_duration": 90.0,
+            "layers": [
+                _layer("fog_bank", "midnight", axis="y", layers=4, scale=2.2, speed=0.1, density=0.65,
+                       softness=0.5, glow=0.7, base=0.02, seed=7,
+                       keyframes={"density": _kf((0, 0.55), (45, 0.8), (90, 0.55))}),
+                _layer("bokeh", "ice", blend="screen", opacity=0.45, size=0.06, density=5, drift=0.02,
+                       sway=0.5, definition=0.5, depth=0.8, twinkle=0.35, base=0.0, seed=3),
+            ],
+        },
+        {
+            "id": "preset-god-rays-cathedral", "name": "God Rays Cathedral",
+            "description": "Golden sunbeams pour through cathedral haze, with dust motes glittering where "
+                           "they cross the shafts. 60 s loop.",
+            "coordinate_mode": "group", "loop_duration": 60.0,
+            "layers": [
+                _layer("god_rays", "gold", plane="xy", origin=[0.3, 1.25, 0.5], rays=10, spread=85.0,
+                       width=3.2, speed=0.07, flicker=0.4, haze=0.35, falloff=0.7, base=0.02, seed=4,
+                       keyframes={"haze": _kf((0, 0.25), (30, 0.5), (60, 0.25))}),
+                _layer("dust_motes", "warm_white", blend="add", opacity=0.8, amount=0.55, size=0.02,
+                       drift=0.01, shimmer=0.7, beam_width=0.18, beam_strength=0.9, base=0.0, seed=5),
+            ],
+        },
+        {
+            "id": "preset-snowfall-quiet", "name": "Quiet Snowfall",
+            "description": "Soft parallax snow drifting through a still blue night under a faint icy "
+                           "mist. 60 s loop.",
+            "coordinate_mode": "group", "loop_duration": 60.0,
+            "layers": [
+                _layer("fog_bank", "midnight", layers=2, scale=1.6, speed=0.04, density=0.35, softness=0.9,
+                       glow=0.4, base=0.03, seed=11),
+                _layer("snowfall", "ice", blend="add", density=36, speed=0.1, sway=0.9, size=0.013,
+                       depth=0.85, glow=0.25, wind=0.25, base=0.0, seed=2,
+                       keyframes={"wind": _kf((0, 0.1), (30, 0.5), (60, 0.1))}),
+            ],
+        },
+        {
+            "id": "preset-caustic-lagoon", "name": "Caustic Lagoon",
+            "description": "Sunlight rippling on a lagoon floor, with a slow warm shimmer on the horizon "
+                           "above. 80 s loop.",
+            "coordinate_mode": "group", "loop_duration": 80.0,
+            "layers": [
+                _layer("caustics", "ocean", axis="z", scale=1.25, speed=0.6, warp=0.5, complexity=5,
+                       sharpness=1.6, intensity=1.0, base=0.03, seed=9,
+                       keyframes={"warp": _kf((0, 0.5), (40, 1.0), (80, 0.5))}),
+                _layer("heat_haze", "sunset", blend="screen", opacity=0.3, horizon=0.12, scale=2.0,
+                       speed=0.25, shimmer=0.6, glow=0.5, rise=0.8, base=0.0, seed=2),
             ],
         },
         {

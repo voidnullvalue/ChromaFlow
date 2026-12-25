@@ -25,6 +25,9 @@ const GENERATOR_FAMILY: Record<string, Family> = {
   fade: "Atmospheric", pulse: "Motion", strobe: "Party", glitch: "Party",
   // further spatial generators
   concentric: "Motion", smoke: "Atmospheric", soap: "Atmospheric", lava_lamp: "Atmospheric", searchlights: "Party",
+  // atmospheric generators
+  fog_bank: "Atmospheric", god_rays: "Atmospheric", bokeh: "Atmospheric", snowfall: "Nature", caustics: "Nature",
+  storm_ceiling: "Nature", dust_motes: "Atmospheric", heat_haze: "Nature", fireflies: "Nature", eclipse_corona: "Sci-fi",
   // LedFx-gap generators: text/colour grade are classic; the rest react to audio
   number: "Classic", filter: "Classic", magnitude: "Audio", multi_bar: "Audio", bar: "Audio", bleep: "Audio",
   // pictures / GIFs mapped onto a plane, and cellular-automaton simulations
