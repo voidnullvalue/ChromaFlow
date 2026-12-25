@@ -400,7 +400,8 @@ def test_bar_hops_on_every_beat_and_ping_pongs():
     ping = _one("bar", axis="x", motion="step", step=0.4, pingpong=True, size=0.06, size_from_level=0.0, base=0.0,
                 hold=1.0, softness=0.2)
     seen = [_bar_centre(ping, c, line) for c in range(1, 8)]
-    assert all(0.0 <= s <= 1.0 for s in seen) and seen[2] < seen[1]  # reversed after hitting the end
+    assert all(0.0 <= s <= 1.0 for s in seen) and seen[3] < seen[1]  # reversed after hitting the end
+    assert seen[3] == pytest.approx(0.4, abs=0.03)
     rnd = _one("bar", axis="x", motion="random", size=0.06, size_from_level=0.0, base=0.0, hold=1.0, seed=3)
     assert len({round(_bar_centre(rnd, c, line), 2) for c in range(1, 9)}) >= 5
     assert _bar_centre(_one("bar", axis="x", motion="step", step=0.2, pingpong=False, reverse=True, size=0.06,

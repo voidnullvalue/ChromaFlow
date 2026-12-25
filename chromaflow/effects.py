@@ -655,21 +655,48 @@ def _g_breathe(ctx: Ctx) -> np.ndarray:
 
 
 def _g_plasma(ctx: Ctx) -> np.ndarray:
+    """Domain-warped multi-octave plasma with vein detail and slow organic morphing."""
     p = ctx.p
     n = len(ctx.coords)
     if n == 0:
         return np.zeros((0, 3))
     x, y, z = ctx.coords.T
-    s, t, o = p["scale"], ctx.t * p["speed"], p["offset"]
-    v = (
-        np.sin(2.0 * math.pi * (x * s + t + o))
-        + np.sin(2.0 * math.pi * (y * s * 1.3 - t * 0.7 + o * 1.7))
-        + np.sin(2.0 * math.pi * (z * s * 0.8 + t * 0.4 + o * 0.3))
-        + np.sin(2.0 * math.pi * ((x + y + z) * s * 0.6 + t * 1.1))
-    )
-    v = (v + 4.0) / 8.0
-    v = np.clip(0.5 + (v - 0.5) * p["contrast"], 0.0, 1.0)
-    return sample_palette(ctx.palette, v)
+    s = p["scale"]
+    ph = p["offset"] * _TWO_PI
+    tt = ctx.t * p["speed"]
+    seed = 11
+    # Slow drift: the flow field slides gently through the room and morphs by folding time into
+    # the noise coordinates (so it never slides rigidly or lurches).
+    drift = np.array([tt * 0.42, tt * 0.20, tt * 0.34])
+    tm = tt * 0.85
+    q = np.stack([x * s * 2.3, y * s * 2.3, z * s * 2.3], axis=1) + drift
+    # Two-stage domain warp: organic folds instead of concentric sine interference.
+    w1 = fbm(q * 0.9 + np.array([3.1 + tm, 0.0, tm * 0.6]), seed + 2, 2) - 0.5
+    w2 = fbm(q * 0.9 + np.array([-1.7 - tm * 0.7, 2.3 + tm, -4.1]), seed + 7, 2) - 0.5
+    amp = 0.55
+    qq = np.stack([q[:, 0] + amp * w1, q[:, 1] + amp * w2, q[:, 2] + amp * w1], axis=1)
+    # Difference-of-fbm flow: zero-mean, wide spread, several octaves of detail.
+    body = fbm(qq + np.array([0.0, 0.0, tm * 0.9]), seed + 5, 3) - fbm(
+        qq + np.array([17.3, 9.1 + tm * 0.4, 4.4]), seed + 17, 3)
+    swirl = fbm(qq * 1.9 + np.array([2.4 + tm * 0.8, 0.0, 1.3 + tm * 0.5]), seed + 29, 2) - 0.5
+    flow = body + swirl * 0.45
+    # Ridge / vein detail: thin bright filaments following the flow.
+    r = fbm(qq * 1.55 + np.array([7.3 + tm * 0.6, 7.3, 7.3 - tm * 0.4]), seed + 43, 2)
+    veins = (1.0 - np.abs(2.0 * r - 1.0)) ** 3.0 - 0.42
+    r2 = fbm(qq * 2.6 + np.array([-3.1, 5.0 - tm * 0.5, 0.4 + tm * 0.7]), seed + 61, 2)
+    veins2 = (1.0 - np.abs(2.0 * r2 - 1.0)) ** 2.5 - 0.55
+    # Combine, expand around mid-grey with the contrast control, then softly compress extremes.
+    v = flow + 0.42 * veins + 0.16 * veins2
+    v = 0.5 + v * 1.09 * p["contrast"]
+    v = 0.5 + 0.5 * np.tanh((v - 0.5) * 2.3)       # smooth S-curve, no hard saturation
+    v = v + 0.015 * np.sin(ph + _TWO_PI * (0.05 * tt + 0.4 * qq[:, 2]))
+    v = np.clip(v, 0.0, 1.0)
+    # Depth: slightly deeper tone in the lower layer of the flow for parallax-like depth.
+    depth = value_noise(q * 0.55 + np.array([1.1, 0.0, tm * 0.2]), seed + 71)
+    v = np.clip(v * (0.86 + 0.28 * (depth - 0.35)), 0.0, 1.0)
+    pos = np.clip(0.06 + 0.88 * v, 0.0, 1.0)
+    # Leave headroom below full scale so the palette's bright stops never hard-clip channels.
+    return sample_palette(ctx.palette, pos) * 0.84
 
 
 def _g_ocean(ctx: Ctx) -> np.ndarray:
@@ -702,23 +729,60 @@ def _g_ocean(ctx: Ctx) -> np.ndarray:
 
 
 def _g_fire(ctx: Ctx) -> np.ndarray:
+    """Irregular firelight: rising convective tongues, hot cores, dark smoke at the top."""
     p = ctx.p
     n = len(ctx.coords)
     if n == 0:
         return np.zeros((0, 3))
     x, y, z = ctx.coords.T
-    s, t = p["scale"], ctx.t * p["speed"]
-    n1 = value_noise(
-        np.stack([x * s * 1.6, z * s * 1.6, y * s * 1.6 - t * 3.0], axis=1), int(p["seed"])
-    )
-    n2 = value_noise(
-        np.stack([x * s * 3.2 + 5.1, z * s * 3.2, y * s * 3.2 - t * 5.0], axis=1), int(p["seed"]) + 7
-    )
-    # Fire burns from the bottom (low y) upward.
-    base = (1.28 - 1.32 * y) * p["intensity"]
-    turb = (n1 - 0.5) * 0.9 + (n2 - 0.5) * 0.45
-    heat = base + turb * (0.45 + 0.55 * (1.0 - y)) * p["turbulence"]
-    return sample_palette(ctx.palette, np.clip(heat, 0.0, 1.0))
+    yc = np.clip(y, 0.0, 1.0)   # coordinates may lie outside 0..1 in world/group modes
+    s = p["scale"]
+    t = ctx.t * p["speed"]
+    seed = int(p["seed"])
+    turb = p["turbulence"]
+    draft_amt = p["draft"]
+    rise = t * 1.15
+    # Irregular, non-periodic draft: incommensurate sines + noise; licks waver more with height.
+    draft = (0.55 * np.sin(_TWO_PI * (0.137 * t + 0.4 * z + 0.3))
+             + 0.30 * np.sin(_TWO_PI * (0.311 * t + 1.7 * x - 0.2))
+             + 0.15 * np.sin(_TWO_PI * (0.577 * t + 2.3 * x + 0.9)))
+    height_sway = 0.25 + 0.75 * _smooth01(yc * 1.15)
+    sway = draft_amt * draft * height_sway
+    # Rising advection: sample noise at a height that moves down as time advances, so structures rise.
+    wx = x * s * 1.3 + 0.35 * sway * turb
+    wz = z * s * 1.3 + 0.28 * seed
+    wy = y * s * 1.25 - rise
+    n_lo = value_noise(np.stack([wx, wz, wy], axis=1), seed + 3)
+    n_hi = value_noise(np.stack([wx * 2.3 + 5.0, wz * 2.3, wy * 2.6 - rise * 0.7 + 1.3], axis=1), seed + 17)
+    # Fast flicker noise at fixed positions (non-periodic, unlike a single pulse).
+    flick = value_noise(np.stack([x * s * 0.9 + 0.7, z * s * 0.9 + 0.3, np.full(n, t * 2.7)], axis=1), seed + 29)
+    flick2 = value_noise(np.stack([np.full(n, t * 4.3), y * s * 0.8, np.full(n, 2.1)], axis=1), seed + 41)
+    # Convective tongues: noise displaces the sample upward -> elongated rising licks.
+    warp_amt = turb * 0.55 * (0.3 + 0.7 * (1.0 - yc))
+    u_tongue = wx + warp_amt * (n_lo - 0.5) * 2.0
+    v_tongue = wy + 0.35 * turb * (n_hi - 0.5) * (0.4 + 0.6 * yc)
+    body = value_noise(np.stack([u_tongue, wz + 0.4 * (n_hi - 0.5) * turb, v_tongue * 1.35], axis=1), seed + 7)
+    body2 = value_noise(np.stack([u_tongue * 2.1 + 3.1, wz * 2.1, v_tongue * 2.9 + 0.5], axis=1), seed + 23)
+    # Localized hot cores near the base (low-frequency seeded field).
+    core_field = value_noise(
+        np.stack([x * s * 0.55 + 1.3, z * s * 0.55 + 0.2, np.full(n, t * 0.45)], axis=1), seed + 51)
+    cores = _smooth01((core_field - 0.38) / 0.45)
+    base = (1.0 - yc) ** 1.45
+    heat = base * (0.35 + 0.9 * body) * (0.55 + 0.75 * cores)
+    tongue = np.maximum(body - 0.52, 0.0) * 2.4 * (1.0 - 0.65 * yc) ** 0.7
+    heat = heat + warp_amt * 0.9 * tongue
+    heat += 0.11 * (body2 - 0.5) * (0.3 + 0.7 * (1.0 - yc))
+    # Irregular flicker from incommensurate sines plus hash noise (never a pure pulse or beat).
+    flicker = (0.82 + 0.12 * np.sin(_TWO_PI * (0.53 * t + 3.1 * x))
+               + 0.08 * np.sin(_TWO_PI * (0.89 * t + 1.3))
+               + 0.16 * (flick - 0.5) + 0.08 * (flick2 - 0.5))
+    heat = heat * flicker * p["intensity"]
+    # Dark smoke at the top: a wavy ceiling leaves negative space above the flames.
+    smoke_edge = 0.80 + 0.16 * (n_lo - 0.5) * (0.4 + 0.6 * turb) + 0.05 * draft_amt * draft
+    top_cut = 1.0 - _smooth01((yc - (smoke_edge - 0.22)) / 0.34)
+    heat = np.clip(heat * top_cut, 0.0, 1.0)
+    # Warm red->orange->amber->yellow-white: stay inside the palette (fire palette by default).
+    return sample_palette(ctx.palette, np.clip(0.09 + 0.86 * heat ** 0.92, 0.0, 1.0))
 
 
 def _g_lightning(ctx: Ctx) -> np.ndarray:
@@ -925,30 +989,55 @@ def _streak_field(coords: np.ndarray, d: np.ndarray, t: float, lanes: int, speed
 
 
 def _g_aurora_curtains(ctx: Ctx) -> np.ndarray:
+    """Slanted northern-lights ribbons: crisp lower hem, soft upper fade, vertical ray striations."""
     p = ctx.p
     n = len(ctx.coords)
     if n == 0:
         return np.zeros((0, 3))
     x, y, z = ctx.coords.T
-    u = x * 0.85 + z * 0.5
+    u = x * 0.86 + z * 0.48
     seed = int(p["seed"])
     count = int(p["curtains"])
     t = ctx.t * p["speed"]
     thick = p["thickness"]
     out = np.zeros((n, 3))
     for k in range(count):
-        sway = _noise3(u * p["fold"] + k * 3.1, t * 0.6 + k * 1.7, 0.5 + k, seed + k, n)
-        centre = p["altitude"] + (sway - 0.5) * p["ripple"] + (k - (count - 1) / 2.0) * 0.06
-        dy = y - centre
-        below = _gauss(dy, thick * 0.3)
-        above = np.exp(-np.power(np.maximum(dy, 0.0) / thick, 1.5))
-        body = np.where(dy < 0.0, below, above)
-        rays = _noise3(u * p["rays"] + k * 11.0, t * 1.3, y * 0.8, seed + 50 + k, n)
-        rays = 0.15 + 0.85 * np.clip(rays * rays * (1.0 + 0.9 * rays), 0.0, 1.0)
-        level = 0.55 + 0.45 * _hash01(seed, k, 9)
-        b = np.clip(body * rays * level * 1.25, 0.0, 1.0)
-        pos = 0.12 * k + 0.7 * _smooth01(dy / (thick * 2.2))
-        out += _scaled(sample_palette(ctx.palette, np.clip(pos, 0.0, 1.0)), b)
+        # Slow undulating horizontal drift: the fold pattern slides along u with time.
+        u_d = u * p["fold"] + 0.65 * t * (1.0 + 0.17 * k) + k * 3.1
+        sway = value_noise(np.stack([u_d, np.full(n, t * 0.55 + k * 1.7), np.full(n, 0.5 + k)], axis=1), seed + k)
+        sway2 = value_noise(np.stack([u_d * 2.4 + 4.1, np.full(n, t * 0.8 + k), np.full(n, 2.0 + k)], axis=1),
+                            seed + 13 + k)
+        # Lower hem: wavy, slanted along the curtain (leaning with height via the ray shear).
+        base_level = p["altitude"] + (k - (count - 1) / 2.0) * 0.075
+        lower = base_level + (sway - 0.5) * p["ripple"] * 1.35 + (sway2 - 0.5) * p["ripple"] * 0.35
+        dy = y - lower
+        shear = 0.16 * (0.5 + 0.5 * np.sin(_TWO_PI * (0.11 * t + k * 0.27 + 0.6 * u)))
+        y_frac = np.clip(dy / max(thick, 1e-3), 0.0, 1.6)
+        u_s = u + shear * y_frac * 0.55 + 0.05 * (k - (count - 1) / 2.0) * y_frac
+        # Ribbon body: crisp lower boundary, long soft upper fade (no flat horizontal banding).
+        edge_soft = max(thick * 0.085, 0.012)
+        rise = _smooth01((dy + edge_soft * 0.35) / edge_soft)
+        upper = np.exp(-np.power(np.maximum(dy, 0.0) / (thick * 0.72), 2.0))
+        body = rise * upper
+        rim = np.exp(-np.square((dy - edge_soft * 0.9) / (edge_soft * 1.5)))  # bright hem line
+        # Fine vertical ray striations: high frequency along u, stretched down the ribbon.
+        ray_f = p["rays"] * 0.55
+        ray_u = u_s * ray_f + k * 11.0 + 0.25 * t
+        r1 = value_noise(np.stack([ray_u, np.full(n, 0.37 + k * 1.3), np.full(n, 0.0)], axis=1), seed + 50 + k)
+        r2 = value_noise(np.stack([ray_u * 2.3 + 2.2, np.full(n, 1.1 + k * 0.7), np.full(n, 1.5)], axis=1),
+                         seed + 71 + k)
+        rays = np.clip(0.62 * r1 + 0.5 * r2, 0.0, 1.0)
+        rays = 0.05 + 0.95 * (rays ** 1.75)
+        # Slow brightness breathing per curtain.
+        level = (0.62 + 0.38 * _hash01(seed, k, 9)) * (0.82 + 0.18 * np.sin(_TWO_PI * (0.045 * t + k * 0.31)))
+        b = np.clip((body * rays * 1.55 + rim * rays * 0.55) * level, 0.0, 1.0)
+        # Palette: fresh green/cyan at the hem, shifting to blue and violet up the veil.
+        pos = np.clip(0.04 + 0.10 * k + 0.62 * _smooth01(dy / (thick * 0.95)), 0.0, 1.0)
+        out += _scaled(sample_palette(ctx.palette, pos), b)
+    # Faint upper-sky veil so the top is dark but not dead.
+    sky = 0.018 * _smooth01(y * 0.9) * (0.6 + 0.4 * value_noise(
+        np.stack([u * 2.0 + 0.3 * t, np.full(n, 0.5), np.full(n, t * 0.2)], axis=1), seed + 91))
+    out += _scaled(sample_palette(ctx.palette, np.full(n, 0.6)), sky)
     return np.clip(out, 0.0, 1.0)
 
 
@@ -1156,6 +1245,7 @@ def _g_laser_fan(ctx: Ctx) -> np.ndarray:
 
 
 def _g_embers(ctx: Ctx) -> np.ndarray:
+    """Independent rising embers: hashed lifecycles, buoyant drift, varied sizes and sparks."""
     p = ctx.p
     n = len(ctx.coords)
     if n == 0:
@@ -1164,30 +1254,73 @@ def _g_embers(ctx: Ctx) -> np.ndarray:
     x, y, z = ctx.coords.T
     out = np.zeros((n, 3))
     height = np.clip(y, 0.0, 1.0)
-    for layer, (dens_mul, spd_mul) in enumerate(((1.0, 1.0), (0.55, 0.65))):
-        dens = p["density"] * dens_mul
-        s0 = seed + layer * 101
-        q = np.stack([_lanes(x, dens), (y - ctx.t * p["speed"] * spd_mul) * dens, _lanes(z, dens)], axis=1)
-        cell = np.floor(q)
-        frac = q - cell
-        ix, iy, iz = cell[:, 0], cell[:, 1], cell[:, 2]
-        h1 = _lattice_hash(ix, iy, iz, s0 + 1)
-        h2 = _lattice_hash(ix, iy, iz, s0 + 2)
-        h3 = _lattice_hash(ix, iy, iz, s0 + 3)
-        h4 = _lattice_hash(ix, iy, iz, s0 + 4)
-        wobble = np.sin(_TWO_PI * (ctx.t * 0.35 * (0.5 + h3) + h1 * 6.0))
-        cx = 0.5 + 0.2 * (2.0 * h1 - 1.0) + 0.15 * p["sway"] * wobble
-        cy = 0.5 + 0.25 * (2.0 * h2 - 1.0)
-        cz = 0.5 + 0.2 * (2.0 * h3 - 1.0)
-        d2 = (frac[:, 0] - cx) ** 2 + (frac[:, 1] - cy) ** 2 + (0.4 * (frac[:, 2] - cz)) ** 2
-        glow = np.maximum(np.exp(-d2 / (2.0 * p["size"] ** 2)) - 0.03, 0.0)
-        flick = 1.0 - p["flicker"] * (0.5 + 0.5 * np.sin(_TWO_PI * (ctx.t * (2.0 + 4.0 * h2) + h1 * 10.0)))
-        alive = (h4 < p["amount"]) * (0.15 + 0.85 * (1.0 - height) ** 0.8)
-        b = np.clip(glow * flick * alive * 1.3, 0.0, 1.0)
-        pos = 0.3 + 0.7 * np.clip((1.0 - height) * (0.6 + 0.4 * h3) + 0.15 * flick, 0.0, 1.0)
-        out += _scaled(sample_palette(ctx.palette, np.clip(pos, 0.0, 1.0)), b)
-    haze = p["glow"] * (1.0 - height) ** 3 * (0.75 + 0.25 * _noise3(x * 3.0, z * 3.0, ctx.t * 0.6, seed + 9, n))
-    out += _scaled(sample_palette(ctx.palette, np.full(n, 0.32)), haze * 0.5)
+    zero = np.zeros(n)
+
+    def layer(dens_mul: float, spd_mul: float, size_mul: float, amt_mul: float, s0: int) -> np.ndarray:
+        # Denser internal grid -> many independent particles rather than visible cells/rows.
+        dens = max(p["density"] * 2.4 * dens_mul, 2.0)
+        cx = _lanes(x, dens)
+        cz = _lanes(z, dens)
+        ci_x = np.floor(cx).astype(np.int64)
+        ci_z = np.floor(cz).astype(np.int64)
+        fxx = cx - ci_x
+        fzz = cz - ci_z
+        h1 = _lattice_hash(ci_x, ci_z, zero, s0 + 1)
+        h2 = _lattice_hash(ci_x, ci_z, zero, s0 + 2)
+        h3 = _lattice_hash(ci_x, ci_z, zero, s0 + 3)
+        h4 = _lattice_hash(ci_x, ci_z, zero, s0 + 4)
+        h5 = _lattice_hash(ci_x, ci_z, zero, s0 + 5)
+        h6 = _lattice_hash(ci_x, ci_z, zero, s0 + 6)
+        h7 = _lattice_hash(ci_x, ci_z, zero, s0 + 7)
+        # Per-particle speed and phase: independent lifecycles, not locked rows.
+        speed_i = p["speed"] * spd_mul * (0.45 + 1.1 * h1)
+        phase = h2 + ctx.t * speed_i * 0.40
+        u = phase % 1.0                      # 0 = birth below, 1 = death above
+        # Buoyant rise with lateral drift and sway turbulence (sweeps across the lane so thin
+        # strips and single-column fixtures still see every particle pass by).
+        drift_x = (h3 - 0.5) * 0.8
+        drift_z = (h4 - 0.5) * 0.7
+        pos_x = 0.5 + 0.12 * (2.0 * h5 - 1.0) + drift_x * (u - 0.5) * 0.42
+        pos_z = 0.5 + 0.12 * (2.0 * h6 - 1.0) + drift_z * (u - 0.5) * 0.42
+        sway_amp = p["sway"] * 0.16 * (0.5 + 0.9 * h7)
+        pos_x = pos_x + sway_amp * np.sin(_TWO_PI * (ctx.t * (0.14 + 0.3 * h3) + h2 * 5.3 + u * 1.7))
+        pos_z = pos_z + sway_amp * np.cos(_TWO_PI * (ctx.t * (0.11 + 0.25 * h4) + h1 * 4.1 + u * 1.4))
+        # Distances in normalised units (cell fractions divided by density).
+        dx = (fxx - pos_x) / dens
+        dz = (fzz - pos_z) / dens
+        ship_y = u * 1.16 - 0.08             # rises from below the bottom edge to above the top
+        dy = y - ship_y
+        size_i = p["size"] * size_mul * (0.5 + 0.95 * h6)
+        sigma = np.maximum(size_i * 0.15, 0.004)
+        d2 = (dx * dx + dz * dz) / (sigma * sigma) + (dy * dy) / (sigma * 1.45) ** 2
+        glow = np.exp(-0.5 * d2)
+        # Fade in at the bottom, fade out at the top: no popping at the edges. ``amount`` gives
+        # each particle a share of its cycle it is visible for, so every particle (including the
+        # one in the single lane of a thin strip) appears in turn instead of an unlucky hash
+        # leaving a whole column dark.
+        env = _smooth01(u / 0.10) * _smooth01((1.0 - u) / 0.30)
+        start = h3 * 0.75
+        span = max(p["amount"] * amt_mul, 1e-3)
+        duty = _smooth01((u - start) / 0.06) * _smooth01((start + span - u) / 0.08)
+        flicker = 1.0 - p["flicker"] * (0.5 + 0.5 * np.sin(_TWO_PI * (ctx.t * (1.2 + 2.6 * h7) + h1 * 9.0)))
+        spark = np.where(h4 > 0.88, 1.8, 1.0) * (0.65 + 0.55 * h5)   # occasional brighter sparks
+        b = np.clip(glow * flicker * spark * env * duty * 1.5, 0.0, 1.0)
+        heat = np.clip(0.94 - 0.72 * u + 0.07 * flicker, 0.0, 1.0)   # cool yellow-white -> red
+        return _scaled(sample_palette(ctx.palette, heat), b)
+
+    # Two depths: large near embers and smaller, slower far embers (different densities, sizes
+    # and speeds) keep the layout lively without paying for a third palette evaluation.
+    out += layer(0.95, 1.0, 1.0, 1.0, seed)
+    out += layer(0.55, 0.72, 1.55, 0.8, seed + 101)
+    # Warm base glow at the bottom, fading up into the dark room. A single-emitter fixture
+    # samples one coordinate, so the glow is boosted a little to read as a warm ember flicker
+    # rather than going dark.
+    if p["glow"] > 0:
+        boost = 4.5 if n == 1 else 1.0
+        haze = boost * p["glow"] * (0.12 + 0.88 * (1.0 - height) ** 2.6) * (
+            0.55 + 0.45 * value_noise(
+                np.stack([x * 3.0, z * 3.0, np.full(n, ctx.t * 0.5)], axis=1), seed + 9))
+        out += _scaled(sample_palette(ctx.palette, np.full(n, 0.64)), haze * 0.42)
     return np.clip(out, 0.0, 1.0)
 
 
@@ -1489,14 +1622,16 @@ _register(Generator(
     keyframe_params=("period", "min_brightness", "max_brightness", "phase"),
 ))
 _register(Generator(
-    "plasma", "Plasma", "Interfering sine fields in 3D with animated palette.",
+    "plasma", "Plasma",
+    "Domain-warped multi-octave plasma: slowly morphing flow with bright ridge filaments and "
+    "layered depth in a rich palette.",
     [
         P_number("scale", "Scale", 1.5, 0.1, 10.0, 0.1),
-        P_number("speed", "Speed", 0.2, 0.0, 5.0, 0.01),
+        P_number("speed", "Speed", 0.15, 0.0, 5.0, 0.01),
         P_number("offset", "Offset", 0.0, 0.0, 1.0, 0.01),
         P_number("contrast", "Contrast", 1.2, 0.2, 4.0, 0.05),
     ],
-    _g_plasma, palette_default="aurora",
+    _g_plasma, palette_default="nebula",
 ))
 _register(Generator(
     "ocean", "Ocean Water", "Layered swells, churn noise and foam highlights.",
@@ -1510,12 +1645,15 @@ _register(Generator(
     _g_ocean, palette_default="ocean",
 ))
 _register(Generator(
-    "fire", "Fire", "Procedural flame heat noise mapped through a fire palette.",
+    "fire", "Fire",
+    "Firelight: irregular non-periodic flicker, localized hot cores and rising convective "
+    "tongues under a wavy ceiling of dark smoke. Warm palette by default.",
     [
         P_number("scale", "Scale", 2.2, 0.2, 12.0, 0.1),
         P_number("speed", "Speed", 0.8, 0.0, 5.0, 0.05),
         P_number("intensity", "Intensity", 1.0, 0.1, 2.0, 0.05),
         P_number("turbulence", "Turbulence", 1.0, 0.0, 2.0, 0.05),
+        P_number("draft", "Draft/sway", 0.45, 0.0, 1.0, 0.05),
         P_int("seed", "Seed", 1, 0, 9999),
     ],
     _g_fire, palette_default="fire",
@@ -1580,15 +1718,15 @@ _register(Generator(
 
 _register(Generator(
     "aurora_curtains", "Aurora Curtains",
-    "Layered northern-lights curtains: sharp glowing lower edges, long soft upper veils and "
-    "vertical ray streaks that fold and sway horizontally.",
+    "Layered northern-lights curtains: slanted vertical ribbons with a crisp glowing lower hem, "
+    "long soft upper veils and fine ray striations that fold and drift horizontally.",
     [
         P_int("curtains", "Curtain layers", 3, 1, 6),
-        P_number("altitude", "Altitude", 0.62, 0.1, 1.0, 0.01),
-        P_number("thickness", "Veil height", 0.28, 0.05, 0.8, 0.01),
-        P_number("fold", "Fold frequency", 2.0, 0.3, 8.0, 0.1),
-        P_number("ripple", "Fold depth", 0.6, 0.0, 1.5, 0.01),
-        P_number("rays", "Ray density", 9.0, 1.0, 40.0, 0.5),
+        P_number("altitude", "Altitude", 0.55, 0.1, 1.0, 0.01),
+        P_number("thickness", "Veil height", 0.34, 0.05, 0.8, 0.01),
+        P_number("fold", "Fold frequency", 2.6, 0.3, 8.0, 0.1),
+        P_number("ripple", "Fold depth", 1.0, 0.0, 1.5, 0.01),
+        P_number("rays", "Ray density", 26.0, 1.0, 40.0, 0.5),
         P_number("speed", "Drift speed", 0.25, 0.0, 3.0, 0.01),
         P_int("seed", "Seed", 1, 0, 9999),
     ],
@@ -1709,16 +1847,17 @@ _register(Generator(
 ))
 _register(Generator(
     "embers", "Rising Embers",
-    "Glowing sparks drifting upward in two depth layers, cooling from yellow-white to deep red "
-    "as they rise above a warm base glow.",
+    "Many independent rising embers, each with its own hashed speed, sway, size and brightness "
+    "envelope: they fade in below, cool from yellow-white to red as they drift upward and fade "
+    "out above a warm base glow, with occasional brighter sparks.",
     [
-        P_number("density", "Grid density", 7.0, 2.0, 40.0, 0.5),
+        P_number("density", "Grid density", 10.0, 2.0, 40.0, 0.5),
         P_number("speed", "Rise speed", 0.25, 0.0, 2.0, 0.01),
-        P_number("size", "Ember size", 0.14, 0.04, 0.3, 0.01),
+        P_number("size", "Ember size", 0.08, 0.04, 0.3, 0.01),
         P_number("amount", "Active fraction", 0.45, 0.0, 1.0, 0.01),
         P_number("flicker", "Flicker", 0.5, 0.0, 1.0, 0.01),
         P_number("sway", "Sway", 0.6, 0.0, 1.0, 0.01),
-        P_number("glow", "Base glow", 0.4, 0.0, 1.0, 0.01),
+        P_number("glow", "Base glow", 0.25, 0.0, 1.0, 0.01),
         P_int("seed", "Seed", 1, 0, 9999),
     ],
     _g_embers, palette_default="ember",
@@ -2682,9 +2821,220 @@ def preset_effects() -> list[dict[str, Any]]:
     presets.extend(_audio_kinetic_presets())
     presets.extend(_ledfx_gap_presets())
     presets.extend(_media_presets())
+    presets.extend(_reference_presets())
     for e in presets:
         validate_effect(e)
     return presets
+
+
+def _reference_presets() -> list[dict[str, Any]]:
+    """Curated reference looks for the redesigned flagship generators: 2-3 composed layers each,
+    an ambient foundation plus a primary movement plus an optional accent/transient, with keyframed
+    motion and tuned palettes. All idle visibly without audio and stay well below full-scale clip."""
+    return [
+        {
+            "id": "preset-ref-firelight", "name": "Reference: Firelight",
+            "description": "Reference Firelight: irregular, non-periodic flame flicker with rising "
+                           "convective tongues and hot cores under a wavy ceiling of dark smoke, "
+                           "warm drifting embers and a faint smoky haze. 40 s loop.",
+            "coordinate_mode": "group", "loop_duration": 40.0,
+            "layers": [
+                _layer("fire", "fire", scale=2.0, speed=0.8, intensity=0.9, turbulence=1.1, draft=0.5,
+                       seed=3,
+                       keyframes={"intensity": _kf((0, 0.82), (20, 0.98), (40, 0.82)),
+                                  "speed": _kf((0, 0.7), (20, 1.0), (40, 0.7))}),
+                _layer("embers", "ember", blend="add", opacity=0.7, density=6.5, speed=0.28,
+                       size=0.11, amount=0.42, flicker=0.6, sway=0.8, glow=0.18, seed=5),
+                _layer("noise", "smoke", blend="soft_light", opacity=0.3, scale=1.6, speed=0.12,
+                       octaves=3, offset=[0.0, 0.0, 0.0], seed=7),
+            ],
+        },
+        {
+            "id": "preset-ref-thunderstorm", "name": "Reference: Thunderstorm",
+            "description": "Reference Thunderstorm: brooding storm clouds roll over the ceiling, "
+                           "slanted rain sweeps the room and seeded lightning flashes cut through "
+                           "the dark with decaying glow. 40 s loop.",
+            "coordinate_mode": "group", "loop_duration": 40.0,
+            "layers": [
+                _layer("storm_ceiling", "storm", scale=2.0, speed=0.15, swirl=0.8, coverage=0.8,
+                       flash_rate=6.0, flash_strength=0.8, base=0.03, seed=2),
+                _layer("rain", "ice", blend="add", opacity=0.55, direction="custom",
+                       custom_dir=[0.25, -1.0, 0.0], lanes=22, speed=1.8, tail=0.22, density=0.6,
+                       splash=0.4, seed=5),
+                _layer("lightning", "storm", blend="screen", opacity=0.8, rate=0.3, decay=0.12,
+                       radius=0.3, base=0.0, amplitude=0.9, seed=8,
+                       keyframes={"rate": _kf((0, 0.15), (20, 0.55), (40, 0.15))}),
+            ],
+        },
+        {
+            "id": "preset-ref-underwater", "name": "Reference: Underwater",
+            "description": "Reference Underwater: deep ocean swells with foam and churning water "
+                           "lit from above by slow, wavering caustic ribbons, drifting to the rhythm "
+                           "of a slow tide. 60 s loop.",
+            "coordinate_mode": "group", "loop_duration": 60.0,
+            "layers": [
+                _layer("ocean", "ocean", scale=2.2, speed=0.1, foam=0.22, churn=0.9, seed=4),
+                _layer("caustics", "ocean", blend="screen", opacity=0.5, axis="z", scale=1.1,
+                       speed=0.45, warp=0.7, complexity=5, sharpness=1.5, intensity=0.9, base=0.0,
+                       seed=9, keyframes={"warp": _kf((0, 0.4), (30, 0.95), (60, 0.4))}),
+                _layer("gradient", "midnight", blend="multiply", opacity=0.55, axis="y",
+                       reverse=False, center=[0.5, 0.5, 0.5]),
+            ],
+        },
+        {
+            "id": "preset-ref-aurora", "name": "Reference: Aurora",
+            "description": "Reference Aurora: slanted northern-lights ribbons with crisp glowing "
+                           "hems, soft violet veils and fine vertical rays drifting slowly over a "
+                           "dark night sky with faint stars. 60 s loop.",
+            "coordinate_mode": "group", "loop_duration": 60.0,
+            "layers": [
+                _layer("solid", color="#02040c"),
+                _layer("aurora_curtains", "aurora", blend="add", curtains=3, altitude=0.62,
+                       thickness=0.28, fold=2.0, ripple=0.6, rays=9.0, speed=0.22, seed=4,
+                       keyframes={"altitude": _kf((0, 0.56), (30, 0.7), (60, 0.56)),
+                                  "ripple": _kf((0, 0.45), (20, 0.8), (40, 0.5), (60, 0.45))}),
+                _layer("sparkle", "white", blend="add", opacity=0.3, density=48.0, density_ratio=0.06,
+                       rate=0.3, sharpness=3.0, base=0.0, amplitude=0.8, palette_span=0.0,
+                       palette_offset=0.0, seed=21),
+            ],
+        },
+        {
+            "id": "preset-ref-ambient-flow", "name": "Reference: Ambient Flow",
+            "description": "Reference Ambient Flow: a gentle, slowly evolving pearl-and-mist wash "
+                           "for quiet rooms - breathing palette over the room, a slow spatial wave "
+                           "and drifting fog, calm enough to leave on. 90 s loop.",
+            "coordinate_mode": "group", "loop_duration": 90.0,
+            "layers": [
+                _layer("breathe", "pearl", period=18.0, min_brightness=0.28, max_brightness=1.0,
+                       phase=0.0, axis="x", palette_span=0.7, palette_offset=0.1,
+                       palette_cycle_seconds=90.0,
+                       keyframes={"palette_offset": _kf((0, 0.0), (45, 0.35), (90, 0.0))}),
+                _layer("wave", "midnight", blend="add", opacity=0.55, direction="right",
+                       wavelength=1.1, speed=0.16, sharpness=1.4, phase=0.0, base=0.04, amplitude=0.8,
+                       palette_span=0.6, palette_cycle_seconds=90.0,
+                       keyframes={"speed": _kf((0, 0.12), (45, 0.22), (90, 0.12))}),
+                _layer("fog_bank", "midnight", blend="screen", opacity=0.35, layers=3, scale=2.0,
+                       speed=0.12, density=0.45, softness=0.8, glow=0.5, base=0.02, seed=6),
+            ],
+        },
+        {
+            "id": "preset-ref-spatial-chase", "name": "Reference: Spatial Chase",
+            "description": "Reference Spatial Chase: crisp warm-white light packets chase down the "
+                           "room along one axis over a soft deep-blue afterglow, with a second, "
+                           "slower aurora sweep rising back through the space. 12 s loop.",
+            "coordinate_mode": "group", "loop_duration": 12.0,
+            "layers": [
+                _layer("solid", color="#040914"),
+                _layer("chase", "warm_white", blend="add", direction="right", speed=0.5, count=4,
+                       duty=0.3, phase=0.0, base=0.0, amplitude=0.95, palette_span=0.0,
+                       palette_cycle_seconds=0.0,
+                       keyframes={"speed": _kf((0, 0.42), (6, 0.58), (12, 0.42))}),
+                _layer("wipe", "aurora", blend="soft_light", opacity=0.6, direction="up", speed=0.35,
+                       width=0.35, phase=0.0, base=0.1, amplitude=0.9, palette_span=0.7,
+                       palette_cycle_seconds=12.0,
+                       keyframes={"width": _kf((0, 0.25), (6, 0.45), (12, 0.25))}),
+            ],
+        },
+        {
+            "id": "preset-ref-embers", "name": "Reference: Embers",
+            "description": "Reference Embers: many independent embers drift upward at their own "
+                           "speeds, cooling from yellow-white to deep red over a dark room with a "
+                           "warm low glow and an occasional brighter spark. 50 s loop.",
+            "coordinate_mode": "group", "loop_duration": 50.0,
+            "layers": [
+                _layer("solid", color="#050200"),
+                _layer("embers", "ember", blend="add", density=7.5, speed=0.24, size=0.14,
+                       amount=0.5, flicker=0.6, sway=0.75, glow=0.45, seed=11,
+                       keyframes={"speed": _kf((0, 0.18), (25, 0.32), (50, 0.18))}),
+                _layer("fireflies", "gold", blend="add", opacity=0.35, amount=0.14, size=0.01,
+                       drift=0.012, pulse_speed=0.7, glow=0.3, wander=0.15, trail=0.35, base=0.0,
+                       seed=14),
+            ],
+        },
+        {
+            "id": "preset-ref-spectrum", "name": "Reference: Spectrum",
+            "description": "Reference Spectrum: audio-reactive spectrum analyzer - frequency-banded "
+                           "bars rise in spectrum colours over a softly scrolling waterfall, with "
+                           "a gentle brightness breathing even in silence. 24 s loop.",
+            "coordinate_mode": "group", "loop_duration": 24.0,
+            "layers": [
+                _layer("eq2d", "ice", mode="waterfall", axis="x", up="y", flow="up", history_s=2.6,
+                       reactivity=1.4, contrast=1.0, base=0.06),
+                _layer("spectrum_bars", "spectrum", blend="add", opacity=0.9, axis="x", up="y",
+                       bars=32, gap=0.2, contrast=1.1, stub=0.07, reactivity=1.25, base=0.0,
+                       keyframes={"gap": _kf((0, 0.12), (12, 0.3), (24, 0.12))}),
+                _layer("breathe", "white", blend="multiply", opacity=0.25, period=6.0,
+                       min_brightness=0.8, max_brightness=1.0, phase=0.0, axis="none",
+                       palette_span=0.0, palette_offset=0.0, palette_cycle_seconds=0.0),
+            ],
+        },
+        {
+            "id": "preset-ref-bass-impact", "name": "Reference: Bass Impact",
+            "description": "Reference Bass Impact: audio-reactive low-end punch - bass energy blooms "
+                           "from the floor centre in warm ember colours, beat rings ripple outward "
+                           "and a soft deep glow keeps the room alive between hits. 20 s loop.",
+            "coordinate_mode": "world", "loop_duration": 20.0,
+            "layers": [
+                _layer("gradient", "midnight", opacity=0.3, axis="y", reverse=False,
+                       center=[0.5, 0.5, 0.5]),
+                _layer("audio_energy", "ember", blend="add", source="bass", origin=[0.5, 0.0, 0.5],
+                       radius=1.25, softness=0.7, beat_boost=0.4, reactivity=0.9, punch=3.0, base=0.12,
+                       palette_span=1.0, palette_offset=0.15,
+                       keyframes={"radius": _kf((0, 1.05), (10, 1.45), (20, 1.05))}),
+                _layer("bass_ripple", "ember", blend="screen", opacity=0.9, origin=[0.5, 0.1, 0.5],
+                       radius=1.15, speed=0.8, width=0.1, rings=3, life=1.5, bass_gain=0.6, punch=3.0,
+                       base=0.05),
+            ],
+        },
+        {
+            "id": "preset-ref-musical-choreography", "name": "Reference: Musical Choreography",
+            "description": "Reference Musical Choreography: audio-reactive choreography in depth - "
+                           "stereo field washes the left and right edges, beat-locked pings hop over "
+                           "a dim grid of keys and a slow wave pulses with the mix. 16 s loop.",
+            "coordinate_mode": "group", "loop_duration": 16.0,
+            "layers": [
+                _layer("solid", color="#04060e"),
+                _layer("stereo_field", "candy", blend="add", axis="x", spread=0.5, marker=0.7,
+                       reactivity=0.9, punch=2.5, base=0.12, palette_span=1.0),
+                _layer("bleep", "aurora", blend="screen", opacity=0.85, shape="cell", axes="xy",
+                       pings=2, grid=8, decay=0.25, echo=2, echo_decay=0.5, intensity=0.95,
+                       idle_bpm=96.0, base=0.04, seed=5,
+                       keyframes={"grid": _kf((0, 6), (8, 10), (16, 6), easing="step")}),
+            ],
+        },
+        {
+            "id": "preset-ref-organic-plasma", "name": "Reference: Organic Plasma",
+            "description": "Reference Organic Plasma: domain-warped multi-octave plasma in a deep "
+                           "nebula palette, with bright flow filaments and slow hypnotic morphing "
+                           "layered over a drifting silk sheen. 70 s loop.",
+            "coordinate_mode": "group", "loop_duration": 70.0,
+            "layers": [
+                _layer("plasma", "nebula", scale=1.45, speed=0.14, offset=0.0, contrast=1.25,
+                       opacity=0.9,
+                       keyframes={"scale": _kf((0, 1.35), (35, 1.65), (70, 1.35)),
+                                  "contrast": _kf((0, 1.1), (35, 1.4), (70, 1.1))}),
+                _layer("silk", "nebula", blend="screen", opacity=0.22, direction="right", folds=3.0,
+                       speed=0.06, warp=0.9, gloss=0.4, seed=12),
+            ],
+        },
+        {
+            "id": "preset-ref-cinematic-ambience", "name": "Reference: Cinematic Ambience",
+            "description": "Reference Cinematic Ambience: a wide cinematic opening - slow pearl "
+                           "caustics ripple over a deep midnight gradient, faint light rays sweep "
+                           "across the room and the horizon glows softly. 90 s loop.",
+            "coordinate_mode": "group", "loop_duration": 90.0,
+            "layers": [
+                _layer("gradient", "midnight", axis="y", reverse=False, center=[0.5, 0.5, 0.5],
+                       opacity=0.8),
+                _layer("caustics", "pearl", blend="screen", opacity=0.4, axis="x", scale=1.0,
+                       speed=0.3, warp=0.6, complexity=4, sharpness=1.4, intensity=0.8, base=0.02,
+                       seed=5, keyframes={"speed": _kf((0, 0.3), (45, 0.55), (90, 0.3))}),
+                _layer("god_rays", "pearl", blend="soft_light", opacity=0.35, plane="xy",
+                       origin=[0.35, 1.2, 0.5], rays=7, spread=70.0, width=2.6, speed=0.08,
+                       flicker=0.45, haze=0.35, falloff=0.7, base=0.0, seed=4),
+            ],
+        },
+    ]
 
 
 def _media_presets() -> list[dict[str, Any]]:
@@ -2965,7 +3315,7 @@ def _audio_kinetic_presets() -> list[dict[str, Any]]:
             "layers": [
                 _layer("fog_bank", "midnight", layers=2, scale=1.6, speed=0.04, density=0.35, softness=0.9,
                        glow=0.4, base=0.03, seed=11),
-                _layer("snowfall", "ice", blend="add", density=36, speed=0.1, sway=0.9, size=0.013,
+                _layer("snowfall", "ice", blend="add", density=28, speed=0.1, sway=0.9, size=0.013,
                        depth=0.85, glow=0.25, wind=0.25, base=0.0, seed=2,
                        keyframes={"wind": _kf((0, 0.1), (30, 0.5), (60, 0.1))}),
             ],

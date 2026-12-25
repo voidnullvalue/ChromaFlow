@@ -157,4 +157,63 @@ Sample rate, bits and channels must match the stream format (shown in Snapcast a
 - **Snapclient exited** or the Snapcast server went away: effects fall back to silence, the status shows the error and the process is restarted with backoff; fix the server/binary and re-save the audio settings to retry a missing binary immediately.
 - **Audio device lost** (unplugged): effects fall back to silence and ChromaFlow retries with backoff. A device that never opened, or a WAV file that has finished, starts again when you re-apply the audio settings.
 - **Audio punch**: raise `punch` (2-4) on VU meter, energy, stereo and bass-ripple layers when loud music keeps them near full scale.
-- **New presets** are seeded into new databases only. Existing installations keep their effects; add the new generators as layers, or load the demo configuration, which adds any missing presets (the five LedFx-gap presets arrive that way).
+- **New presets** are seeded into new databases only. Existing installations keep their effects; run `python -m chromaflow.preset_migration --db PATH` (dry run) then `--apply` to add any missing built-in presets without touching your own effects — see *Upgrading built-in presets* below.
+
+## Visual evaluation
+
+`chromaflow/visual_eval.py` is a repeatable, deterministic visual-quality harness for effects and presets, usable as a library or a CLI. It builds eight stable fixture layouts in temporary SQLite stores (single RGB emitter, four ambient wash points, horizontal and vertical 48-px strips, a 48-px ring, a dense 16×16 matrix plane, a sparse 3D room with six mixed fixtures and a heterogeneous installation with matrix + strips + emitters + wash + polyline), renders effects through the real compositor (`render_effect_isolated`, so roles, capabilities, coordinate modes and aspect-preserving normalisation are exercised end to end) and draws contact sheets (Pillow optional; falls back to PPM) with per-fixture geometry coloured by the preview pixels and labelled.
+
+```bash
+python -m chromaflow.visual_eval --out /tmp/ve_after --effects fire,plasma --layouts heterogeneous,matrix
+python -m chromaflow.visual_eval --out /tmp/ve_after --effects gradient,fire,embers,aurora_curtains,plasma,fireworks,spectrum_bars --layouts all --frames 5 --fps 8 --width 160
+python -m chromaflow.visual_eval --out /tmp/ve_all --presets --layouts heterogeneous --frames 3
+```
+
+Options: `--out DIR` (output root), `--effects id,id` (generator or preset ids) or `--presets` (every built-in preset), `--layouts all|name,...`, `--frames N` (default 5), `--fps` (default 8), `--width` (frame size in px, default 160), `--no-audio`. Output is `<out>/<effect>/<layout>.png` contact sheets (rows = layouts, columns = time frames), `<out>/metrics.json` and `<out>/summary.md`.
+
+A handful of effects on a couple of layouts runs in a few seconds; avoid `--presets --layouts all` for big batches. Metrics (pure functions in the module, unit-tested in `tests/test_visual_eval.py`):
+
+| Metric | Meaning |
+| --- | --- |
+| `spatial_contrast` | mean over frames of per-frame luminance std across all fixture pixels |
+| `temporal_contrast` | mean over pixels of luminance std over time |
+| `saturation` | mean HSV saturation of sRGB pixels, weighted by sRGB luminance |
+| `highlight_clipping` | fraction of sRGB pixels whose brightest channel exceeds 0.99 |
+| `motion_delta` | mean absolute luminance difference between consecutive frames |
+| `discontinuity_score` | largest single-step mean-luminance jump relative to the median step (and to a 15 % visible-jump reference) |
+| `motion_coherence` | mean spatial correlation between successive frame differences (drift high, flicker/noise ~0) |
+| `fixture_coverage` / `pixel_coverage` | fraction of fixtures / pixels lit above 0.08 sRGB luminance in any frame |
+| `render_ms` | mean `render_effect_isolated` time per frame |
+| `audio_correlation` | optional Pearson r between mean luminance and audio level for a synthetic pulsing music snapshot (`null` when undefined) |
+
+Library use: `build_layout(name)`, `render_frames(effect, layout, times)`, `render_layout_image(frames, layout, out_size)`, `compose_contact_sheet(...)`, `compute_metrics(frames, timings)` and `audio_correlation(effect, layout, times)`, plus `evaluate(effects, layouts, ...)`. Generated images are diagnostics: don't commit them.
+
+## Upgrading built-in presets
+
+Built-in presets (including the 12 curated **Reference** looks and the redesigned `fire`, `embers`, `aurora_curtains` and `plasma` generators) are seeded into **new** databases only, so an existing installation keeps its effects. `chromaflow/preset_migration.py` upgrades an existing database safely:
+
+```bash
+# dry run: lists missing built-in preset ids (and stale ones with --refresh); changes nothing
+python -m chromaflow.preset_migration --db ~/.local/share/chromaflow/chromaflow.db
+# add missing built-in presets (safe, idempotent; existing presets and user data untouched)
+python -m chromaflow.preset_migration --db ~/.local/share/chromaflow/chromaflow.db --apply
+# also replace stored built-in presets whose content differs from the current definition
+python -m chromaflow.preset_migration --db ~/.local/share/chromaflow/chromaflow.db --apply --refresh
+# --db is optional: it defaults to <CHROMAFLOW_DATA_DIR or ~/.local/share>/chromaflow/chromaflow.db
+```
+
+API:
+
+```python
+from chromaflow.preset_migration import plan, apply
+from chromaflow.storage import Store
+
+store = Store("path/to/chromaflow.db", seed_presets=False)
+report = plan(store)                 # dry run: {"missing": [...], "stale": [], ...}
+report = plan(store, refresh=True)   # also lists stale built-in ids in "stale" / "update"
+result = apply(store, refresh=False) # writes missing built-in presets (one transaction)
+result = apply(store, refresh=True)  # also refreshes stale built-in presets
+# apply() also accepts a database path directly: apply("chromaflow.db")
+```
+
+`plan` returns `missing`, `stale` (only with `refresh=True`), `stale_available` (always), `add`, `update`, `changes`, `present` and `unchanged`; `apply` adds `applied`, `added`, `updated` and `changed`. Built-in preset ids are preserved, a stored preset counts as stale only when its normalised document differs from the current `fx.preset_effects()` definition, and only entities of kind `effects` whose ids are built-in presets are ever written: non-built-in user effects, imported LedFx effects, scenes, groups, spaces, playlists, schedules, palettes, devices, fixtures and placements are never touched. Default `refresh=False` is add-missing only and idempotent (a second run reports `changed: false`).

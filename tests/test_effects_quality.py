@@ -435,6 +435,30 @@ def test_preset_budget_at_5k_pixels():
     assert slow == {}
 
 
+REFERENCE_PRESET_IDS = (
+    "preset-ref-firelight", "preset-ref-thunderstorm", "preset-ref-underwater", "preset-ref-aurora",
+    "preset-ref-ambient-flow", "preset-ref-spatial-chase", "preset-ref-embers", "preset-ref-spectrum",
+    "preset-ref-bass-impact", "preset-ref-musical-choreography", "preset-ref-organic-plasma",
+    "preset-ref-cinematic-ambience",
+)
+
+
+def test_reference_preset_budget_at_5k_pixels():
+    """The curated Reference preset pack stays well inside the 60 ms/frame preset budget."""
+    coords = np.random.default_rng(1).random((5000, 3))
+    by_id = {p["id"]: p for p in fx.preset_effects()}
+    timings = {pid: _best_cpu_ms(by_id[pid], coords, MUSIC, 2) for pid in REFERENCE_PRESET_IDS}
+    slow = {pid: round(ms, 1) for pid, ms in timings.items() if ms > 60.0}
+    assert slow == {}
+
+
+def test_flagship_generator_budget_at_5k_pixels():
+    coords = np.random.default_rng(1).random((5000, 3))
+    for name in ("fire", "embers", "aurora_curtains", "plasma"):
+        assert _best_cpu_ms(effect(layer(name)), coords, MUSIC, 3) < 50.0, name
+        assert _best_cpu_ms(effect(layer(name, **worst_case_params(name))), coords, MUSIC, 3) < 60.0, name
+
+
 def test_benchmark_formatting():
     table = format_effects_benchmark({
         "sizes": [1000, 500], "generators": {"a": [1.0, 2.0], "b": [3.0, 4.0]}, "generators_worst_case": {},

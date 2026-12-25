@@ -1377,3 +1377,229 @@ def test_audio_presets_seeded_in_a_fresh_store_and_listed_in_catalog(tmp_path):
     # the LedFx-gap generators (tests/test_ledfx_gap_effects.py) are audio-reactive too
     gap = {"magnitude", "multi_bar", "bar", "bleep"}
     assert {n for n, g in cat.items() if g["audio"]} == set(AUDIO_GENERATORS) | gap
+
+
+# --------------------------------------------------------------------------- flagship generators (visual overhaul)
+
+def _wall(n=33):
+    g = (np.arange(n) + 0.5) / n
+    gx, gy = np.meshgrid(g, g)
+    return np.stack([gx.ravel(), gy.ravel(), np.full(gx.size, 0.5)], axis=1)
+
+
+def _srgb_lum(a):
+    return fx.linear_to_srgb(a) @ np.array([0.2126, 0.7152, 0.0722])
+
+
+FLAGSHIP = ("fire", "embers", "aurora_curtains", "plasma")
+
+
+@pytest.mark.parametrize("name", FLAGSHIP)
+def test_flagship_generators_schema_determinism_and_range(name):
+    gen = fx.GENERATORS[name]
+    assert gen.label and len(gen.description) > 40
+    assert gen.palette_default in fx.PALETTES
+    names = [s["name"] for s in gen.params]
+    assert len(set(names)) == len(names)
+    for spec in gen.params:
+        if spec["type"] in ("number", "int"):
+            assert spec["min"] <= spec["default"] <= spec["max"], (name, spec["name"])
+    coords = _grid(8)
+    effect = _single(name)
+    for t in (0.0, 1.37, 7.71, 1234.5):
+        a = fx.render_effect(effect, coords, t)
+        b = fx.render_effect(effect, coords, t)
+        assert a.shape == (len(coords), 3) and np.array_equal(a, b)
+        assert np.isfinite(a).all() and a.min() >= 0.0 and a.max() <= 1.0
+    # empty and single point inputs are safe
+    assert fx.render_effect(effect, np.zeros((0, 3)), 0.0).shape == (0, 3)
+    one = fx.render_effect(effect, np.array([[0.5, 0.5, 0.5]]), 1.0)
+    assert one.shape == (1, 3) and np.isfinite(one).all()
+
+
+def test_fire_is_irregular_warm_and_darker_at_the_top():
+    wall = _wall(33)
+    frames = [fx.render_effect(_single("fire"), wall, t) for t in np.arange(0.0, 4.0, 0.11)]
+    lum = np.array([_srgb_lum(f) for f in frames])
+    # spatially structured flames rather than a uniform glow
+    assert lum.std(axis=1).min() > 0.08
+    # irregular, non-periodic flicker: the mean-luminance series has no simple dominant pulse
+    series = lum.mean(axis=1)
+    assert series.std() > 0.004
+    ac = np.correlate(series - series.mean(), series - series.mean(), mode="full")[len(series) - 1:]
+    ac = ac / (ac[0] + 1e-12)
+    assert ac[1:].max() < 0.97  # not a pure periodic pulse
+    # dark negative space / smoke at the top, hot at the bottom
+    mean_lum = lum.mean(axis=0)
+    top = mean_lum[wall[:, 1] > 0.86].mean()
+    bottom = mean_lum[wall[:, 1] < 0.25].mean()
+    assert bottom > 2.5 * top and top < 0.25
+    # warm palette by default: red >= green >= blue on average, no rainbow/blue dominance
+    rgb = fx.linear_to_srgb(np.array(frames).reshape(-1, 3)).mean(axis=0)
+    assert rgb[0] > rgb[1] > rgb[2] and rgb[0] > 0.4
+    # on a single emitter it is a warm, visible, flickering point glow
+    pt = np.array([[0.5, 0.5, 0.5]])
+    pseries = np.array([_srgb_lum(fx.render_effect(_single("fire"), pt, t))[0] for t in np.arange(0.0, 4.0, 0.13)])
+    assert pseries.mean() > 0.15 and pseries.std() > 0.01
+
+
+def test_embers_are_independent_sparse_warm_and_fade_without_popping():
+    wall = _wall(41)
+    effect = _single("embers", glow=0.0)
+    frames = np.array([fx.render_effect(effect, wall, t) for t in np.arange(0.0, 8.0, 0.2)])
+    lum = np.array([_srgb_lum(f) for f in frames])
+    # dark background with sparse bright particles, not a full-frame wash
+    assert (lum < 0.02).mean() > 0.55
+    assert lum.max() > 0.45
+    # particles are not locked to a regular grid: neighbouring bright spots vary in spacing
+    peak_frame = lum[int(np.argmax(lum.max(axis=1)))]
+    img = peak_frame.reshape(41, 41)
+    cols = np.where(img.max(axis=0) > 0.2)[0]
+    assert len(np.unique(cols)) >= 2 and len(np.unique(cols)) < 30
+    # multiple independent lifecycles: brightness varies a lot over time across the wall
+    tstd = lum.std(axis=0)
+    assert tstd.max() > 0.08 and (tstd > 0.01).sum() > 20
+    # warm default palette (red > blue) and it moves
+    rgb = fx.linear_to_srgb(np.array(frames).reshape(-1, 3)).mean(axis=0)
+    assert rgb[0] > rgb[2] * 1.5
+    assert np.abs(np.diff(lum, axis=0)).mean() > 0.002
+    # a single emitter still glows as a warm flicker rather than going black
+    pt = np.array([[0.5, 0.5, 0.5]])
+    pseries = np.array([_srgb_lum(fx.render_effect(_single("embers"), pt, t))[0] for t in np.arange(0.0, 12.0, 0.25)])
+    assert pseries.mean() > 0.03 and pseries.max() > 0.08
+    # no popping: turning the base glow off leaves nothing when amount is 0
+    assert fx.render_effect(_single("embers", glow=0.0, amount=0.0), wall, 1.0).max() == 0.0
+
+
+def test_aurora_curtains_are_vertical_slanted_ribbons_over_dark_sky():
+    wall = _wall(49)
+    effect = _single("aurora_curtains")
+    frames = np.array([fx.render_effect(effect, wall, t) for t in np.arange(0.0, 6.0, 0.15)])
+    lum = np.array([_srgb_lum(f) for f in frames])
+    img = lum[0].reshape(49, 49)  # row = y (bottom -> top)
+    # dark sky negative space at the bottom, bright ribbon band in the middle/upper area
+    assert img[:10].mean() < 0.22
+    assert img[18:42].mean() > 1.3 * img[:10].mean() + 0.05
+    # sharper lower boundary than upper fade: vertical gradient is stronger below the hem than above
+    grad = np.abs(np.diff(img, axis=0))
+    rows = grad.mean(axis=1)
+    assert rows.max() > 0.03
+    # vertical ray striations: columns vary (horizontal detail) inside the band
+    band = img[22:38]
+    assert band.std(axis=1).mean() > 0.02
+    # it drifts slowly and smoothly horizontally, no flat horizontal banding
+    assert np.abs(np.diff(lum, axis=0)).mean() > 0.0015
+    # saturated cyan/green/violet default palette
+    srgb = fx.linear_to_srgb(np.array(frames).reshape(-1, 3))
+    lit = srgb[srgb.max(axis=1) > 0.2]
+    assert (lit.max(axis=1) - lit.min(axis=1)).mean() > 0.35
+    # hue variety: green/cyan and violet both appear
+    greenish = ((lit[:, 1] > lit[:, 0]) & (lit[:, 1] >= lit[:, 2] * 0.8)).mean()
+    violet = ((lit[:, 2] > lit[:, 1]) & (lit[:, 0] > 0.1)).mean()
+    assert greenish > 0.15 and violet > 0.15
+
+
+def test_plasma_is_organic_slow_rich_and_does_not_clip():
+    wall = _wall(41)
+    effect = _single("plasma")
+    frames = np.array([fx.render_effect(effect, wall, t) for t in np.arange(0.0, 4.0, 0.1)])
+    lum = np.array([_srgb_lum(f) for f in frames])
+    # rich structure at several scales, changing slowly (not static, not fast rainbow cycling)
+    assert lum[0].std() > 0.05
+    step = np.abs(np.diff(lum, axis=0)).mean()
+    assert 0.0005 < step < 0.05
+    # no clamped white-out / channel clipping in the default look
+    srgb = fx.linear_to_srgb(np.array(frames).reshape(-1, 3))
+    assert (srgb.max(axis=1) > 0.99).mean() < 0.02
+    # saturated palette-driven colour, not muddy grey
+    assert (srgb.max(axis=1) - srgb.min(axis=1)).mean() > 0.25
+    # contrast and scale genuinely change the picture
+    assert not np.allclose(frames[0], fx.render_effect(_single("plasma", contrast=2.5), wall, 0.0))
+    assert not np.allclose(frames[0], fx.render_effect(_single("plasma", scale=3.0), wall, 0.0))
+    # default palette is the rich plasma default
+    assert fx.GENERATORS["plasma"].palette_default in ("nebula", "aurora")
+
+
+@pytest.mark.parametrize("name", FLAGSHIP)
+def test_flagship_generators_fast_for_thousands_of_pixels(name):
+    import time
+
+    coords = np.random.default_rng(3).random((5000, 3))
+    effect = _single(name)
+    fx.render_effect(effect, coords, 0.0)  # warm caches
+    t0 = time.perf_counter()
+    for i in range(3):
+        out = fx.render_effect(effect, coords, 1.1 + i / 30.0)
+        assert out.shape == (5000, 3)
+    assert (time.perf_counter() - t0) / 3 < 0.05
+
+
+# --------------------------------------------------------------------------- curated reference preset pack
+
+REF_PRESET_IDS = (
+    "preset-ref-firelight", "preset-ref-thunderstorm", "preset-ref-underwater", "preset-ref-aurora",
+    "preset-ref-ambient-flow", "preset-ref-spatial-chase", "preset-ref-embers", "preset-ref-spectrum",
+    "preset-ref-bass-impact", "preset-ref-musical-choreography", "preset-ref-organic-plasma",
+    "preset-ref-cinematic-ambience",
+)
+
+
+def test_reference_presets_exist_validate_and_are_composed():
+    from chromaflow.models import Effect
+
+    by_id = {p["id"]: p for p in fx.preset_effects()}
+    assert len(by_id) == len(fx.preset_effects())
+    assert set(REF_PRESET_IDS) <= set(by_id)
+    for pid in REF_PRESET_IDS:
+        p = by_id[pid]
+        fx.validate_effect(p)
+        Effect.model_validate(p)
+        assert p["name"].startswith("Reference: ") and len(p["description"]) > 70, pid
+        assert p["loop_duration"] >= 10.0, pid
+        assert 2 <= len(p["layers"]) <= 3, pid  # ambient foundation + movement (+ accent)
+        assert len({layer["type"] for layer in p["layers"]}) == len(p["layers"]), pid
+        assert len({layer["blend_mode"] for layer in p["layers"]}) >= 2, pid
+        # every keyframed parameter is numeric and within the loop duration
+        for layer in p["layers"]:
+            gen = fx.GENERATORS[layer["type"]]
+            for pname, kfs in (layer.get("keyframes") or {}).items():
+                assert pname in {s["name"] for s in gen.params}, (pid, pname)
+                assert all(k["t"] <= p["loop_duration"] for k in kfs), (pid, pname)
+        # keyframes wrap smoothly (they are cyclic by construction)
+        assert any(layer.get("keyframes") for layer in p["layers"]), pid
+
+
+@functools.lru_cache(maxsize=1)
+def _music_every_1_7_s():
+    """14 snapshots 1.7 s apart through the synthetic music (same cadence as the quality suite)."""
+    core = AudioAnalysis(44100)
+    snaps, pos = [], 0
+    for i in range(14 * 76):
+        core.process(synth_block("music", pos, 980, 44100, bpm=120.0))
+        pos += 980
+        if (i + 1) % 76 == 0:
+            snaps.append(core.snapshot)
+    return tuple(snaps)
+
+
+def test_reference_presets_light_and_animate_a_wall_panel_without_whiteout():
+    g = np.linspace(0.0, 1.0, 21)
+    gx, gy = np.meshgrid(g, g)
+    wall = np.stack([gx.ravel(), gy.ravel(), np.full(gx.size, 0.5)], axis=1)
+    by_id = {p["id"]: p for p in fx.preset_effects()}
+    for pid in REF_PRESET_IDS:
+        p = by_id[pid]
+        snaps = _music_every_1_7_s()
+        frames = np.array([fx.linear_to_u8(fx.render_effect(p, wall, 0.5 + i * 1.7, audio=snap))
+                           for i, snap in enumerate(snaps)], dtype=float) / 255.0
+        assert frames.max() > 0.25, pid
+        assert (frames.max(axis=2) > 0.05).mean() > 0.02, pid
+        # spatially non-flat at some instant and genuinely animating over the sampled loop
+        assert frames.max(axis=0).std(axis=1).max() > 0.05, pid
+        assert frames.std(axis=0).max() > 0.05, pid
+        # no broad white-out/clipping; lit colour stays saturated
+        assert (frames.max(axis=2) > 0.99).mean() < 0.06, pid
+        # reference presets that carry an audio layer react to audio
+        if any(fx.GENERATORS[layer["type"]].audio for layer in p["layers"]):
+            assert np.abs(fx.render_effect(p, wall, 3.3, audio=_on_beat())
+                          - fx.render_effect(p, wall, 3.3)).mean() > 0.005, pid
